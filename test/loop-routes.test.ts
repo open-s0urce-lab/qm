@@ -16,6 +16,7 @@ function fakeRes() {
   const out = { status: 0, body: undefined as unknown };
   return {
     res: {
+      getHeader() {},
       writeHead(status: number) {
         out.status = status;
         return this;
@@ -356,6 +357,18 @@ test("a playbook edit through PATCH versions the playbook", async () => {
   assert.equal(loop.playbook, "triage harder");
 });
 
+test("without the loop_triage flag, triage can be turned off but not on", async () => {
+  const deps = services();
+  const created = await call(deps, "POST", "/v1/loops", CREATE);
+  const id = (created.body as { loop: { id: string } }).loop.id;
+  const on = await call(deps, "PATCH", `/v1/loops/${id}`, { triage: { prioritize: { enabled: true } } });
+  assert.equal(on.status, 403);
+  const off = await call(deps, "PATCH", `/v1/loops/${id}`, { triage: { consolidate: { enabled: false } } });
+  assert.equal(off.status, 200);
+  const read = await call(deps, "GET", `/v1/loops/${id}`);
+  assert.equal((read.body as { triageAvailable: boolean }).triageAvailable, false);
+});
+
 test("deleting a loop deletes its child cron and grants", async () => {
   const deps = services();
   const created = await call(deps, "POST", "/v1/loops", { ...CREATE, schedule: { everyMs: 3_600_000 } });
@@ -388,6 +401,7 @@ test("decisions and grants require verified live-human evidence", async () => {
     sweepStale: async () => {},
     followUp: async () => null,
     itemAction: async () => ({ ok: true }),
+    previewTriage: async () => [],
   };
   const created = await call(deps, "POST", "/v1/loops", CREATE);
   const id = (created.body as { loop: { id: string } }).loop.id;
@@ -596,6 +610,7 @@ test("deciding an output ships or returns through the fire service", async () =>
     sweepStale: async () => {},
     followUp: async () => null,
     itemAction: async () => ({ ok: true }),
+    previewTriage: async () => [],
   };
   const created = await call(deps, "POST", "/v1/loops", CREATE);
   const id = (created.body as { loop: { id: string } }).loop.id;
@@ -617,6 +632,7 @@ test("deciding an output reports an active item decision lease", async () => {
     sweepStale: async () => {},
     followUp: async () => null,
     itemAction: async () => ({ ok: true }),
+    previewTriage: async () => [],
   };
   const created = await call(deps, "POST", "/v1/loops", CREATE);
   const loopId = (created.body as { loop: { id: string } }).loop.id;
@@ -825,4 +841,27 @@ test("loop icons can be set and reset by their owner, reject invalid input and r
     );
   }
   assert.equal((await call(deps, "PATCH", `/v1/loops/${loop.id}`, { icon: "shield" }, "mallory")).status, 403);
+});
+
+test("agent loop reads omit avatar metadata even when source is only in the payload", async () => {
+  const deps = services();
+  const created = await call(deps, "POST", "/v1/loops", CREATE);
+  const loop = (created.body as { loop: Loop }).loop;
+  const payload = {
+    source: "slack",
+    participants: [{ id: "U1", name: "Alex", avatarUrl: "https://example.com/avatar.png" }],
+    slackAvatarsRefreshAt: 12345,
+  };
+  await deps.items.ingest([{ loopId: loop.id, dedupeKey: "D1", sourcePayload: payload }]);
+  for (const mode of ["source", "capability"] as const) {
+    const response = await call(deps, "GET", `/v1/loops/${loop.id}`, undefined, "josh", mode);
+    assert.equal(response.status, 200);
+    const text = JSON.stringify(response.body);
+    if (mode === "source") assert.match(text, /avatar.png/);
+    else {
+      assert.doesNotMatch(text, /avatarUrl|slackAvatarsRefreshAt/);
+      assert.match(text, /Alex/);
+    }
+  }
+  assert.deepEqual((await deps.items.byLoop(loop.id))[0]!.sourcePayload, payload);
 });

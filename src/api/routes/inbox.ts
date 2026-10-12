@@ -1,7 +1,15 @@
 import { migrateInbox } from "../../loops/inbox-migration.ts";
+import { canonicalPerson } from "../../directory/person.ts";
 import { scopeId, type Loop } from "../../types.ts";
 import { ensureDefaultInboxLoops, findInboxLoop } from "../../loops/inbox-loop.ts";
-import { isResolved, ledgerItemView } from "../../loops/ledger-view.ts";
+import {
+  compareKeys,
+  consolidates,
+  isResolved,
+  ledgerItemView,
+  prioritizes,
+  triageKeys,
+} from "../../loops/ledger-view.ts";
 import { uiStateId } from "../../surfaces/ui-state.ts";
 import { sendJson } from "../http.ts";
 import { actingPrincipal, canAdministerLoop, loopDeps } from "./loops.ts";
@@ -61,7 +69,7 @@ async function inbox(ctx: ApiCtx): Promise<void> {
       .filter((item) => !isResolved(item) && (item.source ?? item.sourcePayload?.source) === "gmail");
     await ctx.deps.inboxSourceRefresh(acting.actorId, mail);
   }
-  const summaries = (await deps.items.summaries(selectedIds, { includeEmailClassification: true })).filter(
+  const summaries = (await deps.items.summaries(selectedIds, { includeInboxMetadata: true })).filter(
     (item) => selectedIds.includes(item.loopId) && item.inboxPreview?.sentChat !== true,
   );
   const itemId = ctx.url.searchParams.get("itemId");
@@ -69,7 +77,10 @@ async function inbox(ctx: ApiCtx): Promise<void> {
     const item = await deps.items.get(itemId);
     if (!item || !selectedIds.includes(item.loopId)) return sendJson(ctx.res, 404, { error: "not_found" });
     return sendJson(ctx.res, 200, {
-      item: ledgerItemView(item),
+      item: ledgerItemView(
+        item,
+        selected.find((loop) => loop.id === item.loopId)!,
+      ),
       outputs: (await deps.outputs.byItem(item.id)).filter((output) => output.loopId === item.loopId),
     });
   }
@@ -77,7 +88,7 @@ async function inbox(ctx: ApiCtx): Promise<void> {
   if (requestedFilter !== null && !["all", "human", "triaged"].includes(requestedFilter))
     return sendJson(ctx.res, 400, { error: "invalid_filter" });
   const savedFilter = requestedFilter ?? (await preferences.get(uiStateId(acting.actorId, "inbox-filter")))?.value;
-  const inboxFilter = savedFilter === "all" || savedFilter === "human" ? savedFilter : "triaged";
+  const inboxFilter = savedFilter === "all" || savedFilter === "triaged" ? savedFilter : "human";
   const handled = ctx.url.searchParams.get("view") === "handled";
   const sent = ctx.url.searchParams.get("view") === "sent";
   const filter = ctx.url.searchParams.get("loopId");
@@ -91,22 +102,30 @@ async function inbox(ctx: ApiCtx): Promise<void> {
     }
     return item.status === "ready" || (item.status === "failed" && Boolean(item.parkedReason));
   });
+  const loopsById = new Map(selected.map((loop) => [loop.id, loop]));
+  const attentionIds = new Set(attention.map((item) => item.id));
+  const members = open.filter((item) => {
+    const groupId = item.triage?.groupId;
+    const loop = loopsById.get(item.loopId);
+    return !attentionIds.has(item.id) && groupId && attentionIds.has(groupId) && loop && consolidates(loop);
+  });
   const counts = new Map<string, number>();
   for (const item of open) counts.set(item.loopId, (counts.get(item.loopId) ?? 0) + 1);
-  let candidates = attention;
+  let candidates = [...attention, ...members];
   if (sent)
     candidates = summaries.filter(
       (item) =>
         item.actionKind === "send" && item.status === "shipped" && (item.source === "gmail" || item.source === "slack"),
     );
   else if (handled) candidates = summaries.filter((item) => item.status === "shipped" || item.status === "skipped");
+  const keys = triageKeys(
+    candidates,
+    (item) => loopsById.get(item.loopId),
+    (item) => item.createdAt,
+  );
   let feed = candidates
     .filter((item) => !filter || item.loopId === filter)
-    .sort((a, b) => {
-      if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt;
-      if (a.id === b.id) return 0;
-      return a.id < b.id ? 1 : -1;
-    });
+    .sort((a, b) => compareKeys(keys.get(a.id)!, keys.get(b.id)!));
   const cursor = ctx.url.searchParams.get("cursor");
   if (cursor) {
     let value: unknown;
@@ -115,14 +134,36 @@ async function inbox(ctx: ApiCtx): Promise<void> {
     } catch {
       return sendJson(ctx.res, 400, { error: "invalid_cursor" });
     }
-    if (!isObj(value) || typeof value.at !== "number" || typeof value.id !== "string")
+    if (!Array.isArray(value) || value.some((part) => typeof part !== "number" && typeof part !== "string"))
       return sendJson(ctx.res, 400, { error: "invalid_cursor" });
-    const at = value.at;
-    const key = value.id;
-    feed = feed.filter((item) => item.createdAt < at || (item.createdAt === at && item.id < key));
+    const after = value as Array<number | string>;
+    feed = feed.filter((item) => compareKeys(keys.get(item.id)!, after) > 0);
   }
   const page = feed.slice(0, 40);
   const last = page.at(-1);
+  if (ctx.method === "GET" && ctx.deps.inboxSourceRefresh) {
+    const slack = (
+      await Promise.all(
+        page
+          .filter(
+            (item) =>
+              item.source === "slack" &&
+              loopsById.get(item.loopId)?.owner === acting.actorId &&
+              !(
+                typeof item.inboxPreview?.slackAvatarsRefreshAt === "number" &&
+                Date.now() < item.inboxPreview.slackAvatarsRefreshAt
+              ),
+          )
+          .map((item) => deps.items.get(item.id)),
+      )
+    ).filter((item) => item !== null);
+    await ctx.deps.inboxSourceRefresh(acting.actorId, slack, "avatars");
+    for (const refreshed of await Promise.all(slack.map((item) => deps.items.get(item.id)))) {
+      const summary = page.find((entry) => entry.id === refreshed?.id);
+      if (summary && refreshed && refreshed.sourceAt === summary.sourceAt)
+        summary.inboxPreview = { ...summary.inboxPreview, participants: refreshed.sourcePayload?.participants };
+    }
+  }
   sendJson(ctx.res, 200, {
     selected: await Promise.all(
       selected.map(async (loop) => ({
@@ -143,6 +184,8 @@ async function inbox(ctx: ApiCtx): Promise<void> {
         syncCron: loop.cronId ? cronSummary((await deps.crons?.get(loop.cronId)) ?? null) : null,
         ingestionActive: (await ctx.deps.loopIngress?.list(loop.id))?.some((source) => source.enabled) ?? false,
         source: loop.surface?.startsWith("inbox:") ? loop.sources?.[0] : undefined,
+        prioritize: prioritizes(loop),
+        consolidate: consolidates(loop),
       })),
     ),
     available: available.map((loop) => ({
@@ -157,18 +200,19 @@ async function inbox(ctx: ApiCtx): Promise<void> {
     filter: inboxFilter,
     total: [...counts.values()].reduce((sum, count) => sum + count, 0),
     items: page.map((item) =>
-      ledgerItemView({
-        ...item,
-        sourcePayload: item.inboxPreview ?? {
-          title: item.sourceSummary ?? "Review item",
-          snippet: item.parkedReason ?? item.sourceSummary ?? "",
+      ledgerItemView(
+        {
+          ...item,
+          sourcePayload: item.inboxPreview ?? {
+            title: item.sourceSummary ?? "Review item",
+            snippet: item.parkedReason ?? item.sourceSummary ?? "",
+          },
         },
-      }),
+        loopsById.get(item.loopId)!,
+      ),
     ),
     nextCursor:
-      feed.length > page.length && last
-        ? Buffer.from(JSON.stringify({ at: last.createdAt, id: last.id })).toString("base64url")
-        : null,
+      feed.length > page.length && last ? Buffer.from(JSON.stringify(keys.get(last.id))).toString("base64url") : null,
   });
 }
 
@@ -180,8 +224,29 @@ async function access(ctx: ApiCtx): Promise<void> {
   });
 }
 
+async function viewers(ctx: ApiCtx): Promise<void> {
+  if (ctx.capability || ctx.actor) return sendJson(ctx.res, 403, { error: "forbidden" });
+  const body = isObj(ctx.body) ? ctx.body : {};
+  const loop = typeof body.loopId === "string" ? await loopDeps(ctx)?.store.get(body.loopId) : undefined;
+  if (!loop) return sendJson(ctx.res, 404, { error: "not_found" });
+  const candidates = Array.isArray(body.candidates)
+    ? [...new Set(body.candidates.filter((value): value is string => typeof value === "string"))]
+    : [];
+  const identity = ctx.deps.identity;
+  await identity?.refresh();
+  const allowed = await Promise.all(
+    candidates.map(
+      async (id) =>
+        (!identity || identity.classify(id).type === "internal") &&
+        canAdministerLoop(ctx, loop, { actorId: canonicalPerson(id), liveHuman: false }),
+    ),
+  );
+  sendJson(ctx.res, 200, { viewers: candidates.filter((_, i) => allowed[i]) });
+}
+
 export const inboxRoutes: ReadonlyArray<Route<ApiCtx>> = [
   { method: "GET", path: "/v1/inbox", auth: "source", handle: inbox },
+  { method: "POST", path: "/v1/inbox/viewers", auth: "source", handle: viewers },
   { method: "GET", path: "/v1/inbox/access", auth: "source", handle: access },
   { method: "PUT", path: "/v1/inbox", auth: "source", handle: inbox },
 ];

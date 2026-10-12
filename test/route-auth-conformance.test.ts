@@ -71,10 +71,11 @@ test("every pinned dedicated-audience route actually resolves in the table", () 
   }
 });
 
-test("raw routes keep their declared auth contracts (they self-enforce, so the declaration is the pin)", () => {
+test("raw routes keep their declared auth contracts (front enforces capability audiences, handlers enforce the rest)", () => {
   const pins: Array<[string, string, RouteAuth]> = [
     ["GET", "/healthz", "public"],
     ["GET", "/readyz", "public"],
+    ["GET", "/v1/spend/export", "public"],
     ["GET", "/v1/credentials/git/gitlab/acme/repo.git/info/refs", { aud: CREDENTIAL_BROKER_AUD }],
     ["POST", "/v1/credentials/git/gitlab/acme/repo.git/git-upload-pack", { aud: CREDENTIAL_BROKER_AUD }],
   ];
