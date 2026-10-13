@@ -378,7 +378,16 @@ test("custom providers materialize into the opencode config (enabled + provider 
           name: "LiteLLM",
           protocol: "openai" as const,
           baseUrl: "http://litellm.internal:4000/v1",
-          models: [{ id: "deepseek-chat", name: "DeepSeek", contextWindow: 128000, maxTokens: 8192, reasoning: true }],
+          models: [
+            {
+              id: "deepseek-chat",
+              name: "DeepSeek",
+              contextWindow: 128000,
+              maxTokens: 8192,
+              reasoning: true,
+              supportsImage: true,
+            },
+          ],
         },
         apiKey: "sk-lite",
       },
@@ -407,10 +416,17 @@ test("custom providers materialize into the opencode config (enabled + provider 
     assert.equal(litellm.options.apiKey, "sk-lite");
     assert.deepEqual(litellm.models["deepseek-chat"], {
       name: "DeepSeek",
+      attachment: true,
+      modalities: { input: ["text", "image"], output: ["text"] },
       reasoning: true,
       limit: { context: 128000, output: 8192 },
     });
     assert.equal(config.provider["responses-proxy"].models["responses-model"].reasoning, false);
+    assert.equal(
+      "attachment" in config.provider["responses-proxy"].models["responses-model"],
+      false,
+      "a text-only model must not be told it accepts attachments",
+    );
     assert.equal(config.provider["responses-proxy"].npm, "@ai-sdk/openai");
     assert.equal(config.provider["responses-proxy"].options.apiKey, "sk-responses");
   } finally {

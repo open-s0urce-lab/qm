@@ -126,6 +126,19 @@ test("cold provision creates volume + container, run() execs over the daemon, by
   assert.equal(await sb.readFileBytes(h, "bin/missing.dat"), null);
 });
 
+test("shared docker networks join every new sandbox container", async () => {
+  const fake = installFakeDocker(daemonPort);
+  const sb = makeSandbox(fake, { sharedNetworks: ["agent-sandbox_layer", "agent-sandbox_publish"] });
+  const h = await sb.provision(rw(scopeId("personal", "U3")));
+  const args = fake.containers.get(h.id)!.args;
+  const nets = args.flatMap((arg, i) => (args[i - 1] === "--network" ? [arg] : []));
+  assert.deepEqual(
+    nets,
+    [localNetworkName(h.id), "agent-sandbox_layer", "agent-sandbox_publish"],
+    "a sandbox on its own per-scope bridge cannot resolve a server on the shared compose bridge",
+  );
+});
+
 test("teardown parks the container and the next provision restarts it warm", async () => {
   const fake = installFakeDocker(daemonPort);
   const sb = makeSandbox(fake);

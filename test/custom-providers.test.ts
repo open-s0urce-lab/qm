@@ -254,3 +254,32 @@ test("custom provider reasoning rejects non-boolean capabilities", () => {
     );
   }
 });
+
+for (const protocol of ["openai", "openai-responses", "anthropic"] as const) {
+  for (const supportsImage of [undefined, false, true]) {
+    test(`custom ${protocol} supportsImage=${supportsImage} survives persistence and mirrors the runtime input modality`, async () => {
+      const spec = { ...GATEWAY, protocol, models: [{ ...GATEWAY.models[0]!, supportsImage }] };
+      const backing = createMemoryMap<StoredCustomProvider>();
+      const store = createCustomProviderStore({ backing, keyMaterial: "vision-test" });
+      await store.upsert(spec, "local", "admin@example.com");
+      const reloaded = createCustomProviderStore({ backing, keyMaterial: "vision-test" });
+      setCustomProviders(await reloaded.enabled());
+      const model = resolveCustomModel("acme-large")!;
+      assert.deepEqual(
+        model.input,
+        supportsImage ? ["text", "image"] : ["text"],
+        "the runtime model is the single place a custom model's modality is declared",
+      );
+      assert.deepEqual((await reloaded.statuses())[0]!.models, spec.models);
+    });
+  }
+}
+
+test("custom provider supportsImage rejects non-boolean capabilities", () => {
+  for (const supportsImage of ["true", "false", 0, 1, null, {}]) {
+    assert.throws(
+      () => validateCustomProviderSpec({ ...GATEWAY, models: [{ id: "acme-large", supportsImage } as never] }),
+      /supportsImage must be a boolean/,
+    );
+  }
+});
