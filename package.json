@@ -103,8 +103,8 @@
     "zod": "4.4.3"
   },
   "overrides": {
-    "@hono/node-server": "2.0.10",
-    "hono": "4.13.9",
+    "@hono/node-server": "2.1.5",
+    "hono": "4.13.13",
     "@fastify/ajv-compiler": {
       "fast-uri": "3.1.8"
     },
@@ -121,7 +121,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@modelcontextprotocol/sdk": "1.31.0",
+    "@modelcontextprotocol/sdk": "^1.32.1",
     "@types/node": "^24.0.0",
     "@types/pg": "^8.11.10",
     "@types/tar-stream": "^3.1.4",
