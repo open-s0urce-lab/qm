@@ -12,6 +12,14 @@ export interface DockerDeployProviderOptions {
   docker?: string;
   basePort?: number;
   dockerExec?: DockerExec;
+  /**
+   * Name of the container running qm-core. When set, deployment containers are reached
+   * over a docker network by container name instead of a host loopback port: a core that
+   * runs in a container cannot dial `127.0.0.1:<hostPort>` (that is its own loopback), and
+   * the deployment URL would only ever answer with the proxy's "Starting up…" page.
+   * Mirrors local-sandbox's QM_CORE_CONTAINER handling.
+   */
+  coreContainer?: string;
 }
 
 export interface DockerDaemonProbeOptions {
@@ -57,6 +65,18 @@ export function createDockerDeployProvider(opts: DockerDeployProviderOptions = {
 
   const name = (d: Deployment) => `agent-deploy-${d.id.slice(0, 12)}`;
   const network = (d: Deployment) => `${name(d)}-net`;
+  const core = opts.coreContainer;
+  const connectCore = async (net: string): Promise<void> => {
+    if (!core) return;
+    const r = await dexec(["network", "connect", net, core]);
+    if (r.code !== 0 && !/already (?:exists|connected)/i.test(r.stderr)) {
+      throw new Error(`docker network connect ${net} ${core} failed: ${r.stderr.trim()}`);
+    }
+  };
+  const disconnectCore = async (net: string): Promise<void> => {
+    if (!core) return;
+    await dexec(["network", "disconnect", net, core]).catch(() => undefined);
+  };
   const ensureNetwork = async (net: string): Promise<string> => {
     if ((await dexec(["network", "inspect", net])).code !== 0) {
       const r = await dexec(["network", "create", net]);
@@ -106,7 +126,7 @@ export function createDockerDeployProvider(opts: DockerDeployProviderOptions = {
     async apply(d: Deployment, version: DeploymentVersion): Promise<DeployEndpoint> {
       const net = await ensureNetwork(network(d));
       await dexec(["rm", "-f", name(d)]);
-      const hostPort = allocPort(name(d));
+      const hostPort = core ? null : allocPort(name(d));
       const envArgs = Object.entries(version.env ?? {}).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
       const r = await dexec([
         "run",
@@ -121,8 +141,7 @@ export function createDockerDeployProvider(opts: DockerDeployProviderOptions = {
         "1",
         "--pids-limit",
         "256",
-        "-p",
-        `127.0.0.1:${hostPort}:${APP_PORT}`,
+        ...(hostPort === null ? [] : ["-p", `127.0.0.1:${hostPort}:${APP_PORT}`]),
         "-v",
         `${version.snapshotDir}:/app:ro`,
         "-w",
@@ -137,11 +156,13 @@ export function createDockerDeployProvider(opts: DockerDeployProviderOptions = {
       ]);
       if (r.code !== 0) {
         await dexec(["rm", "-f", name(d)]);
+        await disconnectCore(net);
         await dexec(["network", "rm", net]);
         freePort(name(d));
         throw new Error(`deploy run failed: ${r.stderr.trim()}`);
       }
-      return { host: "127.0.0.1", port: hostPort };
+      await connectCore(net);
+      return core ? { host: name(d), port: APP_PORT } : { host: "127.0.0.1", port: hostPort! };
     },
 
     async logs(d: Deployment, opts: { tailLines: number }): Promise<string | null> {
@@ -154,12 +175,21 @@ export function createDockerDeployProvider(opts: DockerDeployProviderOptions = {
 
     async destroy(d: Deployment): Promise<void> {
       await dexec(["rm", "-f", name(d)]);
-      await dexec(["network", "rm", network(d)]);
+      const net = network(d);
+      await disconnectCore(net);
+      await dexec(["network", "rm", net]);
       freePort(name(d));
     },
 
     async resolveEndpoint(d): Promise<DeployEndpoint | null> {
-      return (await migrateTarget(name(d))) ? d.endpoint : null;
+      if (!(await migrateTarget(name(d)))) return null;
+      // Containerized core reaches apps by docker DNS name on the deployment's network;
+      // this also migrates stored 127.0.0.1:<hostPort> endpoints written by older builds.
+      if (core) {
+        await connectCore(network(d));
+        return { host: name(d), port: APP_PORT };
+      }
+      return d.endpoint;
     },
   };
 }

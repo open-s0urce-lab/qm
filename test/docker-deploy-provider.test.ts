@@ -145,6 +145,85 @@ test("a transient target inspection failure does not report the deployment missi
   await assert.rejects(provider.resolveEndpoint!(running, running.versions[0]!), /daemon unavailable/);
 });
 
+test("a containerized core reaches deployments by docker name on the deployment network", async () => {
+  const calls: string[][] = [];
+  const dockerExec: DockerExec = async (args) => {
+    calls.push(args);
+    if (args[0] === "network" && args[1] === "inspect") return { code: 1, stdout: "", stderr: "missing" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const store = createDeployStore();
+  const deployment = await store.create({
+    ownerScopeId: scopeId("personal", "U1"),
+    createdBy: "U1",
+    entrypoint: "node server.js",
+    snapshotDir: "/snap/containerized",
+  });
+  const provider = createDockerDeployProvider({ dockerExec, coreContainer: "qm-core" });
+  const containerName = `agent-deploy-${deployment.id.slice(0, 12)}`;
+
+  const endpoint = await provider.apply(deployment, deployment.versions[0]!);
+
+  assert.deepEqual(endpoint, { host: containerName, port: 8080 });
+  const run = calls.find((args) => args[0] === "run");
+  assert.ok(run, "docker run was issued");
+  assert.ok(!run.includes("-p"), "a containerized core does not need a host port");
+  assert.ok(calls.some((args) => args.join(" ") === `network connect ${containerName}-net qm-core`));
+});
+
+test("a containerized core migrates stored loopback endpoints to the docker name", async () => {
+  const calls: string[][] = [];
+  let containerName = "";
+  const dockerExec: DockerExec = async (args) => {
+    calls.push(args);
+    if (args[0] === "network" && args[1] === "inspect") return { code: 1, stdout: "", stderr: "missing" };
+    if (args[0] === "inspect") {
+      return { code: 0, stdout: JSON.stringify({ [`${containerName}-net`]: {} }), stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const store = createDeployStore();
+  const deployment = await store.create({
+    ownerScopeId: scopeId("personal", "U1"),
+    createdBy: "U1",
+    entrypoint: "node server.js",
+    snapshotDir: "/snap/legacy-port",
+  });
+  containerName = `agent-deploy-${deployment.id.slice(0, 12)}`;
+  await store.setEndpoint(deployment.id, { host: "127.0.0.1", port: 9203 });
+  const running = (await store.get(deployment.id))!;
+  const provider = createDockerDeployProvider({ dockerExec, coreContainer: "qm-core" });
+
+  const endpoint = await provider.resolveEndpoint!(running, running.versions[0]!);
+
+  assert.deepEqual(endpoint, { host: containerName, port: 8080 });
+  assert.ok(calls.some((args) => args.join(" ") === `network connect ${containerName}-net qm-core`));
+});
+
+test("destroying a deployment detaches the core container before removing its network", async () => {
+  const calls: string[][] = [];
+  const dockerExec: DockerExec = async (args) => {
+    calls.push(args);
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const store = createDeployStore();
+  const deployment = await store.create({
+    ownerScopeId: scopeId("personal", "U1"),
+    createdBy: "U1",
+    entrypoint: "node server.js",
+    snapshotDir: "/snap/teardown",
+  });
+  const containerName = `agent-deploy-${deployment.id.slice(0, 12)}`;
+  const provider = createDockerDeployProvider({ dockerExec, coreContainer: "qm-core" });
+
+  await provider.destroy(deployment);
+
+  const disconnectAt = calls.findIndex((args) => args.join(" ") === `network disconnect ${containerName}-net qm-core`);
+  const rmAt = calls.findIndex((args) => args.join(" ") === `network rm ${containerName}-net`);
+  assert.ok(disconnectAt >= 0, "core is detached");
+  assert.ok(rmAt > disconnectAt, "network removal happens after the detach");
+});
+
 test("the daemon probe reports nothing when Docker answers", async () => {
   const calls: string[][] = [];
   const dockerExec: DockerExec = async (args) => {
