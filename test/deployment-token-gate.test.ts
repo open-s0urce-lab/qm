@@ -1,4 +1,5 @@
 import { after, before, describe, it } from "node:test";
+import { TEST_TENANT } from "./support/test-tenant.ts";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import type { Server } from "node:http";
@@ -14,6 +15,8 @@ import {
 } from "../src/auth/capability-token.ts";
 import type { Deployment } from "../src/deploy/deploy-store.ts";
 import { personalScope } from "../src/types.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 const SECRET = "deployment-token-gate-secret".repeat(2);
 
@@ -67,6 +70,7 @@ describe("a published app's broker token follows the app it was minted for, on e
 
   before(async () => {
     const app = {
+      tenantFor: async () => TEST_TENANT,
       authorizesCapabilityScope: async (claims: unknown) => {
         authorized.push(claims);
         return scopeAuthorized;
@@ -93,7 +97,11 @@ describe("a published app's broker token follows the app it was minted for, on e
       brokerFetch: async () => ({ status: 200, text: async () => "{}" }),
       gitHttpFetch: async () => ({ status: 200, headers: {}, body: Readable.from(["0000"]) }),
     } as unknown as Partial<ServerDeps>;
-    server = createServer(app, { signingSecret: SECRET, ...deps });
+    server = createServer(app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+      signingSecret: SECRET,
+      ...deps,
+    });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
   });

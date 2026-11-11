@@ -8,11 +8,15 @@ import { join } from "node:path";
 import { createCoreSearch, type SearchBackend } from "../src/search/core-search.ts";
 import { createIntersectionBackend } from "../src/search/backends.ts";
 import { createServer } from "../src/api/server.ts";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 import { CAPABILITY_TTL_MS, mintCapabilityToken } from "../src/auth/capability-token.ts";
 import { scopeId } from "../src/types.ts";
 import { artifactPath } from "../src/files/file-artifact-store.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
+import { testTenant as tenant } from "./support/test-tenant.ts";
+
 const principals = [
   { id: "alice@example.com", type: "internal" as const },
   { id: "bob@example.com", type: "internal" as const },
@@ -72,7 +76,11 @@ test("POST /v1/search derives principals from capability and shared scopes fail 
     { container: "C1", ts: "1", text: "pelican launch shared", kind: "channel" },
     { container: "C-ALICE", ts: "2", text: "pelican launch private", kind: "channel" },
   ]);
-  const server = createServer(built.app, { signingSecret: secret, auditLog: built.auditLog });
+  const server = createServer(built.app, {
+    replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+    signingSecret: secret,
+    auditLog: built.auditLog,
+  });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const token = async (members?: typeof principals) =>
@@ -105,7 +113,7 @@ test("POST /v1/search derives principals from capability and shared scopes fail 
     assert.equal(missing.status, 409);
     assert.equal(((await missing.json()) as { error: string }).error, "principal_set_unavailable");
 
-    const events = (await built.auditLog.events()).filter((e) => e.action === "search.query");
+    const events = (await built.auditLog.events(tenant)).filter((e) => e.action === "search.query");
     assert.equal(events.length, 1, "a fail-closed request runs no search and records none");
     assert.match(events[0]!.detail ?? "", /"principals":\["alice@example.com","bob@example.com"\]/);
     assert.doesNotMatch(events[0]!.detail ?? "", /pelican/, "query text is not copied into the audit log");
@@ -180,13 +188,13 @@ test("file search retains common artifact identities when viewers own different 
       createdBy: author.id,
       createdInScope: project,
       name: "pelican.txt",
-      path: id,
+      path: artifactPath(id, "pelican.txt"),
       mimetype: "text/plain",
       data: Buffer.from("pelican launch"),
       direction: "in",
       createdAt: index + 1,
     });
-    await built.acl.grant({
+    await built.acl.grant(tenant, {
       ownerScopeId,
       ref: id,
       granteeScopeId: scopeId("personal", principals[1 - index]!.id),
@@ -194,8 +202,8 @@ test("file search retains common artifact identities when viewers own different 
       grantedBy: author.id,
     });
   }
-  const alice = await built.app.listFilesForViewer(principals[0]!.id);
-  const bob = await built.app.listFilesForViewer(principals[1]!.id);
+  const alice = await built.app.listFilesForViewer(tenant, principals[0]!.id);
+  const bob = await built.app.listFilesForViewer(tenant, principals[1]!.id);
   assert.deepEqual(
     alice.owned.map((f) => f.id),
     [ids[0]],
@@ -221,7 +229,7 @@ test("file search still reaches shared artifacts outside the first document page
     const id = "shared-search-" + n;
     await built.files.put({
       id,
-      path: id,
+      path: artifactPath(id, "pelican.txt"),
       ownerScopeId,
       createdBy: "carol@example.com",
       name: "note.txt",
@@ -231,7 +239,7 @@ test("file search still reaches shared artifacts outside the first document page
       createdAt: n,
     });
     for (const person of principals)
-      await built.acl.grant({
+      await built.acl.grant(tenant, {
         ownerScopeId,
         ref: id,
         granteeScopeId: scopeId("personal", person.id),
@@ -239,7 +247,7 @@ test("file search still reaches shared artifacts outside the first document page
         grantedBy: "carol@example.com",
       });
   }
-  const page = await built.app.listFilesForViewer(principals[0]!.id, { limit: 200 });
+  const page = await built.app.listFilesForViewer(tenant, principals[0]!.id, { limit: 200 });
   assert.equal(page.shared.length, 200);
   assert.ok(page.nextCursor);
   assert.equal(

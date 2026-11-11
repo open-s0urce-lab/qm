@@ -1,87 +1,90 @@
-import { retainedSnapshot } from "../harness/context-snapshot.ts";
-import type { SessionEntry } from "../types.ts";
-import { isMemoryBookkeeping } from "./notebook.ts";
+import { retainedSnapshot } from "../agent/context-snapshot.ts";
+import type { Item } from "../sessions/items.ts";
+import { recallLabel, renderRecall, type RecalledFact } from "./cross-scope.ts";
+import { factHash, renderFacts, type MemoryFact } from "./facts.ts";
+import type { MemoryProviderOutcome } from "./memory-service.ts";
+import { DENIED_CODES } from "./provider-outcome.ts";
+
+interface Shown {
+  scope: string;
+  id?: string;
+  provider?: string;
+  hash: string;
+}
 
 interface RecallRecord {
-  body: string;
+  shown: Shown[];
   anchorSeq?: number;
 }
 
-interface Fact {
-  scope: string;
-  header: string;
-  text: string;
-}
+const shownOf = ({ scope, id, text, source }: RecalledFact): Shown => ({
+  scope,
+  ...(id !== undefined ? { id } : {}),
+  ...(source ? { provider: source.provider } : {}),
+  hash: factHash(text).slice(0, 16),
+});
 
-function facts(body: string): Map<string, Fact> {
-  const result = new Map<string, Fact>();
-  const headings: string[] = [];
-  let scope = "";
-  let pending: string[] = [];
-  const flush = () => {
-    const text = pending.join("\n").trim();
-    if (text) {
-      const header = [scope, ...headings.filter(Boolean)].filter(Boolean).join("\n");
-      result.set(`${header}\n${text}`, { scope: scope.slice(4), header, text });
-    }
-    pending = [];
-  };
-  for (const line of body.split("\n")) {
-    if (/^### [^\s:]+:/.test(line)) {
-      flush();
-      scope = line;
-      headings.length = 0;
-      continue;
-    }
-    const heading = /^(#{1,6})\s/.exec(line);
-    if (heading) {
-      flush();
-      const level = heading[1]!.length;
-      headings.length = level;
-      headings[level - 1] = line;
-    } else if (!line.trim() || isMemoryBookkeeping(line) || /^[-*]\s/.test(line)) {
-      flush();
-      if (line.trim() && !isMemoryBookkeeping(line)) pending.push(line);
-    } else pending.push(line);
-  }
-  flush();
-  return result;
-}
+export const shownFacts = (facts: readonly MemoryFact[]) => new Map(facts.map((fact) => [fact.id, fact]));
 
-function render(list: Iterable<Fact>): string {
-  const groups = new Map<string, string[]>();
-  for (const { header, text } of list) groups.set(header, [...(groups.get(header) ?? []), text]);
-  return [...groups].map(([header, texts]) => [header, ...texts].filter(Boolean).join("\n")).join("\n\n");
-}
+const stillHeld = (fact: MemoryFact | undefined, shown: Shown) =>
+  !!fact && shownOf({ scope: "", id: fact.id, text: renderFacts([fact]) }).hash === shown.hash;
+
+const keyOf = ({ scope, id, provider, hash }: Shown) => JSON.stringify([scope, id ?? null, provider ?? null, hash]);
+
+const sourceOf = ({ scope, provider }: Shown) => JSON.stringify([scope, provider ?? null]);
 
 export function memoryRecallDelta(
-  body: string,
-  history: readonly SessionEntry[],
-  authorizedScopes: readonly string[] = [...body.matchAll(/^### ([^\s:]+:[^\n]+)$/gm)].map((match) => match[1]!),
+  recalled: readonly RecalledFact[],
+  history: readonly Item[],
+  held: ReadonlyMap<string, ReadonlyMap<string, MemoryFact>>,
+  labels: ReadonlyMap<string, string> = new Map(),
+  outcomes: readonly MemoryProviderOutcome[] = [],
 ): { text: string; record: RecallRecord } {
-  const { previous, anchorSeq } = retainedSnapshot(
-    history,
-    (entry) => (entry.payload as { memoryRecall?: RecallRecord } | null)?.memoryRecall,
-  );
-  const record = { body, ...(anchorSeq !== undefined ? { anchorSeq } : {}) };
-  const newFacts = facts(body);
-  if (!previous) return { text: render(newFacts.values()), record };
-  if (previous.body === body) return { text: "", record };
-  const oldFacts = facts(previous.body);
-  const added = [...newFacts].filter(([key]) => !oldFacts.has(key)).map(([, fact]) => fact);
-  const removed = new Map<string, number>();
-  for (const [key, { scope }] of oldFacts) if (!newFacts.has(key)) removed.set(scope, (removed.get(scope) ?? 0) + 1);
-  const withdrawn = [...removed].filter(([scope]) => authorizedScopes.includes(scope));
+  const { previous, anchorSeq } = retainedSnapshot(history, (item) => {
+    const record = item.body.memoryRecall as RecallRecord | undefined;
+    return record?.shown ? record : undefined;
+  });
+  const current = recalled.map(shownOf);
+  const record: RecallRecord = { shown: current, ...(anchorSeq !== undefined ? { anchorSeq } : {}) };
+  if (!previous) return { text: renderRecall(recalled, labels), record };
+  const before = new Map(previous.shown.map((shown) => [keyOf(shown), shown]));
+  const now = new Set(current.map(keyOf));
+  const added = recalled.filter((_, index) => !before.has(keyOf(current[index]!)));
+  const withdrawn = new Map<string, number>();
+  const answered = new Map<string, number>();
+  for (const shown of current)
+    if (shown.id === undefined) answered.set(sourceOf(shown), (answered.get(sourceOf(shown)) ?? 0) + 1);
+  const kept = new Map<string, number>();
+  let unauthorized = false;
+  for (const [key, shown] of before) {
+    if (now.has(key)) continue;
+    if (!held.has(shown.scope)) {
+      unauthorized = true;
+    } else if (shown.id !== undefined) {
+      if (stillHeld(held.get(shown.scope)?.get(shown.id), shown)) record.shown.push(shown);
+      else withdrawn.set(shown.scope, (withdrawn.get(shown.scope) ?? 0) + 1);
+    } else {
+      const outcome = outcomes.find(({ provider, scope }) => provider === shown.provider && scope === shown.scope);
+      const source = sourceOf(shown);
+      const room = outcome?.outcome === "ok" ? Math.max(1, answered.get(source) ?? 0) : Infinity;
+      if (!outcome || ["denied", "disabled"].includes(outcome.outcome) || DENIED_CODES.has(outcome.code ?? ""))
+        unauthorized = true;
+      else if ((kept.get(source) ?? 0) < room) {
+        record.shown.push(shown);
+        kept.set(source, (kept.get(source) ?? 0) + 1);
+      }
+    }
+  }
   return {
     text: [
-      added.length ? `New or updated memory facts:\n\n${render(added)}` : "",
-      withdrawn
+      added.length ? `New or updated memory facts:\n\n${renderRecall(added, labels)}` : "",
+      [...withdrawn]
         .map(
           ([scope, n]) =>
-            `${scope}: ${n} earlier ${n === 1 ? "fact was" : "facts were"} consolidated or removed; rely only on the current list.`,
+            `${recallLabel(labels.get(scope) ?? scope)}: ${n} earlier ${n === 1 ? "fact was" : "facts were"} consolidated or removed; rely only on the current list.`,
         )
         .join("\n"),
-      removed.size > withdrawn.length
+      unauthorized
         ? "Some previously recalled memory sources are no longer included. Do not rely on memory from sources that are not currently authorized."
         : "",
     ]

@@ -1,35 +1,40 @@
+import { loopAdministration } from "./loop-administration.ts";
 import type { ScopeId } from "../types.ts";
 import { orgId as orgIdOf } from "../config.ts";
 import { parseScopeId, scopeId } from "../types.ts";
-import { personKey, personKeys, samePersonInDirectory, samePersonMatcher } from "../directory/person.ts";
-import type { Destination, SurfaceContextRequest, SurfaceContextResult } from "../types.ts";
+import { personIds, personKey, personKeys, samePersonInDirectory, samePersonMatcher } from "../directory/person.ts";
+import type { Destination } from "../types.ts";
+import type { SurfaceContextRequest, SurfaceContextResult } from "../reach/reach.ts";
 import { reportFailureAs } from "../util/errors.ts";
+import { declineUnreachableApproval } from "../core/approval-requester.ts";
+import { tenantListeners } from "../tenants/cache.ts";
 import { adminCronHistoryUrl } from "../util/admin-links.ts";
-import { createMemoryMap } from "../persistence/durable-map.ts";
 import { randomUUID } from "node:crypto";
 import {
   reachEnqueue,
   withSlackUnfurlOption,
   withReact,
   withDelete,
+  withEdit,
   withThread,
   type ReachResolution,
 } from "../reach/reach.ts";
 import { isVisible } from "../directory/visibility.ts";
 import { pickMatch, type DirectoryMember } from "../directory/directory-store.ts";
 import { externalMemberActive } from "../identity/external-members.ts";
-import { hasRevisionEvents, recordMessageRevisions } from "../core/message-revisions.ts";
+import { hasRevisionEvents, recordMessageRevisions } from "../slack/message-revisions.ts";
 import { answerWebContextRequest } from "./web-context.ts";
-import { isOpenScopeMember } from "../resolution/sharing-access.ts";
 import { availableRuntimeError, validateRuntimeChoice } from "./runtime-config.ts";
 import { assertCronRuntime } from "../cron/runtime.ts";
-import type { Cron } from "../types.ts";
+import type { Cron } from "../triggers/types.ts";
 import { validateUserSchedule } from "../cron/schedule.ts";
+import { trialBeforeSave } from "../cron/script.ts";
 
 import type { App, AppDeps, ReachNowResult } from "./app-types.ts";
 import { CONTEXT_REQUEST_EXPIRY_MS } from "./app-types.ts";
 import type { AppHelpers } from "./app-helpers.ts";
 import type { AmbientHelpers } from "./app-ambient.ts";
+import { personLabel } from "../identity/person-names.ts";
 
 export async function cronVisibility(deps: AppDeps, h: AppHelpers, principalId: string) {
   const viewerKeys = personKeys(await deps.directory.get(principalId).catch(() => null), principalId);
@@ -48,11 +53,10 @@ export async function cronVisibility(deps: AppDeps, h: AppHelpers, principalId: 
   return {
     viewersOwn,
     scopeNames,
-    canSee: (c: Pick<import("../types.ts").Cron, "ownerScopeId" | "owner" | "members" | "destination">): boolean =>
+    canSee: (c: Pick<Cron, "ownerScopeId" | "owner" | "destination">): boolean =>
       allowed(c.ownerScopeId) &&
       (viewersOwn(c.owner) ||
         scopeNames.has(c.ownerScopeId) ||
-        c.members?.some((m) => viewersOwn(m.id)) === true ||
         (c.destination?.type === "principal" && viewersOwn(c.destination.target))),
   };
 }
@@ -76,16 +80,16 @@ export function createMessagingMethods(
   | "latestCronFireForThread"
   | "setCronDestination"
   | "setCronRuntime"
-  | "setCronRecipientConsent"
   | "createWebhook"
   | "getWebhook"
   | "listWebhooks"
   | "listWebhookEvents"
   | "setWebhookEnabled"
-  | "setWebhookRecipientConsent"
+  | "updateWebhook"
   | "pendingDeliveries"
   | "enqueueDelivery"
   | "ingestSurfaceEvents"
+  | "surfaceMirrored"
   | "searchSurface"
   | "readSurfaceMessages"
   | "activeSurfaceThreads"
@@ -100,6 +104,7 @@ export function createMessagingMethods(
   | "pendingContextRequests"
   | "fulfillContextRequest"
   | "ackDelivery"
+  | "failDelivery"
   | "ackDeliveryByKey"
   | "setRunDeliveryState"
   | "upsertDirectory"
@@ -113,7 +118,9 @@ export function createMessagingMethods(
   | "resolveChannel"
   | "directoryMembers"
   | "directoryChannels"
+  | "directoryChannelsFor"
   | "directoryMember"
+  | "loopAdministration"
   | "samePerson"
   | "personMatcher"
   | "cronAdminUrl"
@@ -124,20 +131,16 @@ export function createMessagingMethods(
   | "resolveReachTarget"
 > {
   const { adminBase, resolveReachTargetFor } = h;
-  const openMember = (actorId: string, scope: ScopeId) =>
-    isOpenScopeMember({ actorId, scope, config: deps.config, isCurrentSharedScopeMember: h.principalCanWriteScope });
   const { judgeAmbientContainer, ambientSelf } = ambient;
-  const contextRequests = deps.contextRequests ?? createMemoryMap<SurfaceContextRequest>();
-  const contextRequestListeners = new Set<(request: SurfaceContextRequest) => void>();
+  const contextRequests = deps.contextRequests;
+  const contextRequestListeners = tenantListeners<[SurfaceContextRequest]>("context request");
   const contextRequestTokens = new Map<string, string>();
-  // Principals identity knows about that the Slack directory never sees: the email
-  // allow-list, invited external users, and anyone who has signed in. On a Slack-less
-  // deployment these are the only members there are.
   const identityMembers = async (): Promise<DirectoryMember[]> => {
     const [externals, participants] = await Promise.all([
       deps.identity.listExternalMembers(),
       deps.sessions?.distinctParticipants() ?? [],
     ]);
+    const users = await deps.users?.resolve(participants).catch(() => undefined);
     const candidates: DirectoryMember[] = [
       ...(deps.emailAuthMembers ?? []),
       ...externals
@@ -145,7 +148,11 @@ export function createMessagingMethods(
         .map((member) => ({ principalId: member.email, displayName: member.email, type: "internal" as const })),
       ...participants
         .filter((principalId) => deps.identity.classify(principalId).type === "internal")
-        .map((principalId) => ({ principalId, displayName: principalId, type: "internal" as const })),
+        .map((principalId) => ({
+          principalId,
+          displayName: personLabel(principalId, { user: users?.get(principalId) }),
+          type: "internal" as const,
+        })),
     ];
     const byKey = new Map<string, DirectoryMember>();
     for (const member of candidates) {
@@ -170,19 +177,12 @@ export function createMessagingMethods(
   };
 
   return {
-    async createCron(input) {
+    async createCron(input, trial) {
       await validateRuntime(input);
       validateUserSchedule(input.schedule);
-      if (input.runAs === "scopeShared") {
-        if (input.ownerScopeId.startsWith("personal:"))
-          throw new Error("scopeShared requires a shared (channel/group) scope, not a personal one");
-        const open = await openMember(input.owner, input.ownerScopeId);
-        if (!input.members?.length && !open)
-          throw new Error("scopeShared requires a member snapshot or current Open scope membership");
-        if (open) input = { ...input, ownerResourcesRequireOpen: true };
-      }
+      await trialBeforeSave(input.script, input.schedule, trial);
       const cron = await deps.crons.create(input);
-      deps.auditLog.record({
+      h.recordAudit({
         at: Date.now(),
         principalId: cron.createdBy,
         action: "cron_create",
@@ -203,8 +203,8 @@ export function createMessagingMethods(
     latestCronFireForThread(id, threadRef) {
       return deps.crons.latestFireForThread(id, threadRef);
     },
-    listCrons() {
-      return deps.crons.list();
+    listCrons(ids) {
+      return deps.crons.list(ids);
     },
     async listCronsForViewer(principalId) {
       const all = await deps.crons.list();
@@ -219,25 +219,17 @@ export function createMessagingMethods(
         });
       return { owned, visible };
     },
-    async updateCron(id, patch) {
+    async updateCron(id, patch, trial) {
       const before = await deps.crons.get(id);
       if (!before) return null;
       if (patch.runtime !== undefined) await validateRuntime({ ...before, ...patch });
       if (patch.schedule) validateUserSchedule(patch.schedule);
-      if (patch.runAs === "scopeShared") {
-        if (before.ownerScopeId.startsWith("personal:"))
-          throw new Error("scopeShared requires a shared (channel/group) scope, not a personal one");
-        const members = patch.members ?? before.members;
-        const open = await openMember(before.owner, before.ownerScopeId);
-        if (!members?.length && !open)
-          throw new Error("scopeShared requires a member snapshot or current Open scope membership");
-        if (open) patch = { ...patch, ownerResourcesRequireOpen: true };
-      }
+      await trialBeforeSave(patch.script, patch.schedule, trial);
       const grantsReaffirmed = patch.unattendedGrants !== undefined;
       const guardedPatch =
         (before.unattendedGrants?.length ?? 0) > 0 && !grantsReaffirmed ? { ...patch, unattendedGrants: [] } : patch;
       const updated = await deps.crons.update(id, guardedPatch);
-      deps.auditLog.record({
+      h.recordAudit({
         at: Date.now(),
         principalId: before.owner,
         action: "cron_update",
@@ -250,7 +242,7 @@ export function createMessagingMethods(
       const before = await deps.crons.get(id);
       await deps.crons.delete(id);
       if (before)
-        deps.auditLog.record({
+        h.recordAudit({
           at: Date.now(),
           principalId: before.owner,
           action: "cron_delete",
@@ -266,7 +258,7 @@ export function createMessagingMethods(
       if (!before) return "missing";
       const outcome = await deps.crons.setFireNote(id, note);
       if (outcome === "applied") {
-        deps.auditLog.record({
+        h.recordAudit({
           at: Date.now(),
           principalId: note.by ?? before.owner,
           action: "cron_note",
@@ -286,7 +278,7 @@ export function createMessagingMethods(
       const before = await deps.crons.get(id);
       if (!before) return null;
       await deps.crons.setDestination(id, destination);
-      deps.auditLog.record({
+      h.recordAudit({
         at: Date.now(),
         principalId: before.owner,
         action: "cron_retarget",
@@ -295,12 +287,9 @@ export function createMessagingMethods(
       });
       return deps.crons.get(id);
     },
-    setCronRecipientConsent(id, recipientConsent) {
-      return deps.crons.setRecipientConsent(id, recipientConsent);
-    },
     async createWebhook(input) {
       const webhook = await deps.webhooks.create(input);
-      deps.auditLog.record({
+      h.recordAudit({
         at: Date.now(),
         principalId: webhook.createdBy,
         action: "webhook_create",
@@ -328,8 +317,8 @@ export function createMessagingMethods(
     setWebhookEnabled(id, enabled) {
       return deps.webhooks.setEnabled(id, enabled);
     },
-    setWebhookRecipientConsent(id, recipientConsent) {
-      return deps.webhooks.setRecipientConsent(id, recipientConsent);
+    updateWebhook(id, patch) {
+      return deps.webhooks.update(id, patch);
     },
     pendingDeliveries(type, claimMs) {
       return claimMs && claimMs > 0 ? deps.deliveries.claimPending(type, claimMs) : deps.deliveries.pending(type);
@@ -337,12 +326,15 @@ export function createMessagingMethods(
     async enqueueDelivery(input) {
       await deps.deliveries.enqueue(input);
     },
+    surfaceMirrored(kind) {
+      return deps.surfaces.get(kind)?.capabilities.mirrored === true;
+    },
     async ingestSurfaceEvents(events, surface = "slack", self) {
       if (!deps.surfaceCache || !events.length) return { upserted: 0 };
       if (self && (self.name || self.mentionId)) ambientSelf.set(`${orgIdOf()}:${surface}`, self);
       const out = await deps.surfaceCache.ingest(events);
       if (surface === "slack" && hasRevisionEvents(events)) {
-        void recordMessageRevisions(deps.sessions, events).catch(
+        void recordMessageRevisions(deps.sessions, deps.runs, events).catch(
           reportFailureAs("revisions: surface revision record", undefined),
         );
       }
@@ -402,12 +394,11 @@ export function createMessagingMethods(
         );
         return request;
       }
-      for (const l of contextRequestListeners) l(viewerToken ? { ...request, query } : request);
+      contextRequestListeners.emit(viewerToken ? { ...request, query } : request);
       return request;
     },
     onContextRequestCreated(listener) {
-      contextRequestListeners.add(listener);
-      return () => contextRequestListeners.delete(listener);
+      return contextRequestListeners.add(listener);
     },
     getContextRequest(id) {
       return contextRequests.get(id);
@@ -441,6 +432,12 @@ export function createMessagingMethods(
     async ackDelivery(id, slackApiMs) {
       await deps.deliveries.ack(id, Date.now(), slackApiMs);
     },
+    async failDelivery(id, reason) {
+      const approvalId = (await deps.deliveries.get(id))?.destination.commandApprovalId;
+      if (approvalId && deps.approvals)
+        await declineUnreachableApproval({ approvals: deps.approvals, sessions: deps.sessions }, approvalId, reason);
+      return deps.deliveries.fail(id, reason, Date.now());
+    },
     async ackDeliveryByKey(idempotencyKey) {
       await deps.deliveries.ackByKey(idempotencyKey, Date.now());
     },
@@ -453,13 +450,16 @@ export function createMessagingMethods(
     async upsertDirectory(members, syncedAt) {
       const previous = await deps.directory.list();
       if (!(await deps.directory.replace(members, syncedAt))) return false;
+      const apps = members.filter((m) => m.isBot).map((m) => m.principalId);
+      if (apps.length && deps.admin)
+        await deps.admin.users.markApps(apps).catch(reportFailureAs("users: mark apps", 0));
       const present = members.filter((m) => m.type === "internal").map((m) => m.principalId);
       const presentSet = new Set(present);
       const removed = previous.map((m) => m.principalId).filter((id) => !presentSet.has(id));
       const outcome = await deps.identity.recordDirectorySync(removed, present);
       const orgScope = scopeId("org", orgIdOf());
       for (const id of outcome.deactivated) {
-        deps.auditLog.record({
+        h.recordAudit({
           at: Date.now(),
           principalId: id,
           action: "principal.deactivate",
@@ -468,7 +468,7 @@ export function createMessagingMethods(
         });
       }
       for (const id of outcome.reactivated) {
-        deps.auditLog.record({
+        h.recordAudit({
           at: Date.now(),
           principalId: id,
           action: "principal.reactivate",
@@ -531,13 +531,22 @@ export function createMessagingMethods(
     directoryChannels() {
       return deps.directory.listChannels();
     },
+    directoryChannelsFor(principalId) {
+      return deps.directory.listChannelsFor(principalId);
+    },
     async directoryMember(principalId) {
+      const direct = await deps.directory.get(principalId);
+      if (direct) return direct;
+      await deps.identity.refresh();
+      for (const alias of personIds(principalId).filter((id) => id !== principalId)) {
+        const member = await deps.directory.get(alias);
+        if (member) return member;
+      }
       return (
-        (await deps.directory.get(principalId)) ??
-        (await identityMembers()).find((member) => personKey(member.principalId) === personKey(principalId)) ??
-        null
+        (await identityMembers()).find((member) => personKey(member.principalId) === personKey(principalId)) ?? null
       );
     },
+    loopAdministration: (actor, loops) => loopAdministration(deps, actor, loops),
     samePerson(a, b) {
       return samePersonInDirectory(deps.directory, a, b);
     },
@@ -557,7 +566,13 @@ export function createMessagingMethods(
       if (!delivery || delivery.destination.type !== "principal") return;
       const recipientId = delivery.destination.target;
       const recipientScope = scopeId("personal", recipientId);
-      const session = await deps.sessions.getOrCreateByThread(recipientThreadRef, "dm", recipientScope);
+      const session = await deps.sessions.getOrCreateByThread(
+        recipientThreadRef,
+        "dm",
+        recipientScope,
+        undefined,
+        "slack",
+      );
       await deps.deliveries.recordRecipientThread(delivery.id, recipientThreadRef, Date.now());
       await deps.sessions.addParticipant(session.id, recipientId);
     },
@@ -571,14 +586,14 @@ export function createMessagingMethods(
         channel?: { channelId: string; name: string };
         group?: { groupId: string };
       } = {};
-      if (input.delete && !hasNamedTarget) {
+      if ((input.delete || input.edit) && !hasNamedTarget) {
         const dest = input.currentDestination;
         if (!dest?.target)
           return {
             ok: false,
             status: 400,
             error: "no_conversation",
-            message: "this conversation has no message surface to delete from — name a channel or its participants",
+            message: `this conversation has no message surface to ${input.edit ? "edit in" : "delete from"} — name a channel or its participants`,
           };
         baseDestination = dest;
       } else {
@@ -589,13 +604,21 @@ export function createMessagingMethods(
             ...(input.participants !== undefined ? { participants: input.participants } : {}),
           },
           input.senderId,
-          { mayOpenGroup: !input.react && !input.delete },
+          { mayOpenGroup: !input.react && !input.delete && !input.edit },
         );
         if (!r.ok) return r;
         baseDestination = r.destination;
         if (r.recipient) extra.recipient = r.recipient;
         if (r.channel) extra.channel = r.channel;
         if (r.group) extra.group = r.group;
+      }
+      if (input.edit && baseDestination.type !== "slack" && baseDestination.type !== "group") {
+        return {
+          ok: false,
+          status: 400,
+          error: "bad_request",
+          message: "edit rewrites a Slack message in a channel, group DM, or this Slack conversation",
+        };
       }
       if (input.threadTs) {
         if (
@@ -613,18 +636,20 @@ export function createMessagingMethods(
         baseDestination = withThread(baseDestination, input.threadTs);
       }
       const sender = await deps.directory.get(input.senderId).catch(() => null);
+      const persona = input.currentDestination?.persona;
+      if (persona && !input.react && !input.delete) baseDestination = { ...baseDestination, persona };
       const delivery = await reachEnqueue({
         deliveries: deps.deliveries,
-        destination: withDelete(
-          withReact(withSlackUnfurlOption(baseDestination, input.unfurlLinks), input.react),
-          input.delete,
+        destination: withEdit(
+          withDelete(withReact(withSlackUnfurlOption(baseDestination, input.unfurlLinks), input.react), input.delete),
+          input.edit?.messageTs,
         ),
         text: input.text ?? "",
         idempotencyKey: `reach:${randomUUID()}`,
         ...(input.attachments?.length ? { attachments: input.attachments } : {}),
         ...(!input.react && !input.delete && sender?.displayName ? { attributeAs: sender.displayName } : {}),
       });
-      deps.auditLog.record({
+      h.recordAudit({
         at: Date.now(),
         principalId: input.senderId,
         action: "reach_now",

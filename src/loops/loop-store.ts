@@ -1,3 +1,4 @@
+import type { Destination } from "../types.ts";
 import type {
   Loop,
   LoopCaps,
@@ -5,12 +6,10 @@ import type {
   LoopHealth,
   LoopState,
   LoopTriageConfig,
-  Destination,
-  RecipientConsent,
   ShipActionPolicy,
-} from "../types.ts";
-import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
-import { canonicalJson } from "../util/objects.ts";
+} from "./types.ts";
+import type { DurableMap } from "../persistence/durable-map.ts";
+import { canonicalJson } from "../../cli/src/canonical-json.ts";
 import {
   assertNoEscalation,
   buildTriggerBase,
@@ -18,6 +17,7 @@ import {
   type CreateTriggerInput,
 } from "../triggers/trigger-store.ts";
 import { hashId } from "../util/crypto.ts";
+import type { ClaimedRow } from "../tenants/claim.ts";
 
 export interface CreateLoopInput extends CreateTriggerInput {
   name: string;
@@ -32,7 +32,6 @@ export interface CreateLoopInput extends CreateTriggerInput {
   caps?: LoopCaps;
   governor?: LoopGovernorConfig;
   cronId?: string;
-  runAs?: Loop["runAs"];
   schedule?: unknown;
 }
 
@@ -43,13 +42,11 @@ export interface LoopPatch {
   successCondition?: string;
   successChecks?: string[];
   destination?: Destination | null;
-  recipientConsent?: RecipientConsent | null;
   shipActions?: ShipActionPolicy[];
   caps?: LoopCaps;
   governor?: LoopGovernorConfig;
   triage?: LoopTriageConfig;
   cronId?: string;
-  runAs?: Loop["runAs"];
   state?: LoopState;
   playbookEdit?: PlaybookEdit;
   restore?: Loop;
@@ -67,13 +64,22 @@ export interface LoopStore {
   create(input: CreateLoopInput): Promise<{ loop: Loop; created: boolean }>;
   get(id: string): Promise<Loop | null>;
   list(): Promise<Loop[]>;
+  claimTenants(): Promise<ClaimedRow[]>;
   byCron(cronId: string): Promise<Loop | null>;
   update(id: string, patch: LoopPatch): Promise<Loop | null>;
   editPlaybook(id: string, edit: PlaybookEdit): Promise<Loop | null>;
   setState(id: string, state: LoopState): Promise<Loop | null>;
   setHealth(id: string, health: LoopHealth, reason?: string, throttle?: boolean): Promise<Loop | null>;
-  recordFireOutcome(id: string, failed: boolean): Promise<Loop | null>;
+  recordFireOutcome(id: string, outcome: FireOutcome): Promise<Loop | null>;
+  recordScan(id: string, startedAt: number): Promise<Loop | null>;
   delete(id: string): Promise<void>;
+}
+
+export type FireOutcome = "ok" | "failed" | "transient";
+
+function nextFailedFires(previous: number, outcome: FireOutcome): number {
+  if (outcome === "ok") return 0;
+  return outcome === "failed" ? previous + 1 : previous;
 }
 
 const RUNNABLE_STATES: ReadonlySet<LoopState> = new Set<LoopState>(["enabled"]);
@@ -135,8 +141,7 @@ function mergeTriage(current: LoopTriageConfig | undefined, patch: LoopTriageCon
   return next;
 }
 
-export function createLoopStore(backing: DurableMap<Loop> = createMemoryMap<Loop>()): LoopStore {
-  if (!backing.update) throw new Error("loops need atomic durable updates");
+export function createLoopStore(backing: DurableMap<Loop>): LoopStore {
   const atomicUpdate = backing.update.bind(backing);
   const merge = (id: string, fields: Partial<Loop>) => atomicUpdate(id, (loop) => ({ ...loop, ...fields }));
 
@@ -160,9 +165,7 @@ export function createLoopStore(backing: DurableMap<Loop> = createMemoryMap<Loop
         contentPart(input.governor),
         contentPart(input.destination),
         contentPart(input.ownerConsentedAt),
-        contentPart(input.recipientConsent),
         contentPart(input.cronId),
-        contentPart(input.runAs),
         contentPart(input.schedule),
       ]);
       const candidate: Loop = {
@@ -184,17 +187,13 @@ export function createLoopStore(backing: DurableMap<Loop> = createMemoryMap<Loop
         ...(input.caps ? { caps: input.caps } : {}),
         ...(input.governor ? { governor: input.governor } : {}),
         ...(input.cronId ? { cronId: input.cronId } : {}),
-        ...(input.runAs ? { runAs: input.runAs } : {}),
       };
-      if (backing.insertIfAbsent) {
-        const created = await backing.insertIfAbsent(contentId, candidate);
-        return { loop: created ? candidate : ((await backing.get(contentId)) ?? candidate), created };
-      }
-      const loop = await backing.putIfAbsent(contentId, candidate);
-      return { loop, created: loop.createdAt === candidate.createdAt };
+      const created = await backing.insertIfAbsent(contentId, candidate);
+      return { loop: created ? candidate : ((await backing.get(contentId)) ?? candidate), created };
     },
     get: (id) => backing.get(id),
     list: () => backing.all(),
+    claimTenants: () => backing.claimTenants(),
     async byCron(cronId) {
       return (await backing.all()).find((loop) => loop.cronId === cronId) ?? null;
     },
@@ -209,7 +208,6 @@ export function createLoopStore(backing: DurableMap<Loop> = createMemoryMap<Loop
         if (patch.successCondition !== undefined) fields.successCondition = patch.successCondition;
         if (patch.successChecks !== undefined) fields.successChecks = patch.successChecks;
         if (patch.destination !== undefined) fields.destination = patch.destination ?? undefined;
-        if (patch.recipientConsent !== undefined) fields.recipientConsent = patch.recipientConsent ?? undefined;
         if (patch.shipActions !== undefined) {
           const shipActions = normalizeShipActions(patch.shipActions);
           fields.shipActions = shipActions;
@@ -219,7 +217,6 @@ export function createLoopStore(backing: DurableMap<Loop> = createMemoryMap<Loop
         if (patch.governor !== undefined) fields.governor = patch.governor;
         if (patch.triage !== undefined) fields.triage = mergeTriage(loop.triage, patch.triage);
         if (patch.cronId !== undefined) fields.cronId = patch.cronId;
-        if (patch.runAs !== undefined) fields.runAs = patch.runAs;
         if (patch.state !== undefined) Object.assign(fields, stateFields(patch.state));
         if (patch.quarantineClearedBy !== undefined) fields.quarantineClearedBy = patch.quarantineClearedBy;
         if (patch.quarantineClearedAt !== undefined) fields.quarantineClearedAt = patch.quarantineClearedAt;
@@ -253,13 +250,14 @@ export function createLoopStore(backing: DurableMap<Loop> = createMemoryMap<Loop
         ...(throttle ? { throttle: true } : { throttle: undefined }),
       });
     },
-    async recordFireOutcome(id, failed) {
+    async recordFireOutcome(id, outcome) {
       return atomicUpdate(id, (loop) => ({
         ...loop,
-        consecutiveFailedFires: failed ? (loop.consecutiveFailedFires ?? 0) + 1 : 0,
+        consecutiveFailedFires: nextFailedFires(loop.consecutiveFailedFires ?? 0, outcome),
         lastFiredAt: Date.now(),
       }));
     },
+    recordScan: (id, startedAt) => merge(id, { lastScanAt: startedAt }),
     delete: (id) => backing.delete(id),
   };
 }

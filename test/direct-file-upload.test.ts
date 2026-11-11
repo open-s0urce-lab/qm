@@ -1,16 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import {
-  FileUploadError,
-  createDirectFileUploads,
-  multipartChecksum,
-  FILE_UPLOAD_PART_SIZE,
-} from "../src/files/direct-file-upload.ts";
-import type { FileUpload, FileUploadStore } from "../src/files/file-upload-store.ts";
-import { createMemoryFileArtifactStore } from "../src/files/file-artifact-store.ts";
+import { createDirectFileUploads, multipartChecksum, FILE_UPLOAD_PART_SIZE } from "../src/files/direct-file-upload.ts";
+import { FileUploadError, type FileUpload, type FileUploadStore } from "../src/files/file-upload-store.ts";
 import { createMemoryDurableByteStore } from "../src/files/durable-byte-store.ts";
 import { scopeId } from "../src/types.ts";
+import { createPostgresFileArtifactStore } from "../src/files/postgres-file-artifact-store.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
+import { TEST_TENANT } from "./support/test-tenant.ts";
 
 const checksum = (text: string) => createHash("sha256").update(text).digest("base64");
 function fixture() {
@@ -30,13 +27,30 @@ function fixture() {
       row.state = to;
       return true;
     },
-    async expired(now) {
+    async touch(id, at) {
+      const row = rows.get(id);
+      if (row?.state !== "pending") return false;
+      row.lastActivityAt = at;
+      return true;
+    },
+    async active(actorId, now) {
       return [...rows.values()].filter(
-        (r) => r.expiresAt <= now && r.state !== "complete" && r.state !== "aborted" && r.state !== "failed",
+        (r) =>
+          r.actorId === actorId &&
+          !["complete", "aborted", "failed"].includes(r.state) &&
+          !(r.state === "pending" && r.expiresAt <= now),
       );
     },
+    async claimExpired(now) {
+      return [...rows.values()]
+        .filter((r) => r.expiresAt <= now && r.state !== "complete" && r.state !== "aborted" && r.state !== "failed")
+        .map(({ id }) => ({ tenantId: TEST_TENANT, id }));
+    },
+    async claimById(id) {
+      return rows.has(id) ? [{ tenantId: TEST_TENANT, id }] : [];
+    },
   };
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
   const calls: Array<{ name: string; input: Record<string, any> }> = [];
   let head: Record<string, unknown> | undefined;
   let parts: Array<Record<string, unknown>> = [];
@@ -115,11 +129,29 @@ function fixture() {
     loseResponse: () => {
       loseCompleteResponse = true;
     },
-    advance: () => {
-      time += 25 * 60 * 60 * 1000;
+    advance: (ms = 25 * 60 * 60 * 1000) => {
+      time += ms;
     },
   };
 }
+
+test("idle uploads keep their slot until the 24h cap; signing records last activity", async () => {
+  const hour = 60 * 60 * 1000;
+  const f = fixture();
+  const row = await f.service.begin(f.input);
+  f.advance(23 * hour);
+  await f.service.sign(row.id, 1);
+  assert.equal((await f.store.get(row.id))!.lastActivityAt, row.createdAt + 23 * hour);
+  assert.deepEqual(
+    (await f.service.list("U1")).map((r) => r.id),
+    [row.id],
+  );
+  f.advance(hour);
+  await assert.rejects(f.service.sign(row.id, 1), /expired/);
+  assert.deepEqual(await f.service.list("U1"), []);
+  await f.service.sweep();
+  assert.equal((await f.store.get(row.id))!.state, "aborted");
+});
 
 test("signed parts bind the exact size, checksum, upload and number; unpublished parts are invisible", async () => {
   const f = fixture();
@@ -302,7 +334,7 @@ test("missing multipart upload and object become terminal instead of retrying fo
   f.advance();
   await f.service.sweep();
   assert.equal((await f.store.get(row.id))!.state, "failed");
-  assert.equal((await f.store.expired(Date.now())).length, 0);
+  assert.equal((await f.store.claimExpired(Date.now())).length, 0);
   assert.equal(await f.files.get(row.id), null);
   await f.service.abort(row.id);
   await assert.rejects(f.service.complete(row.id), /no longer available/);

@@ -9,6 +9,9 @@ import { createAclStore } from "../src/acl/acl-store.ts";
 import type { DeployProvider } from "../src/deploy/deploy-provider.ts";
 import type { DeployEndpoint } from "../src/deploy/deploy-store.ts";
 import { scopeId } from "../src/types.ts";
+import { singleProcessDeps } from "./support/single-process.ts";
+import { testDeployBackings, testDatabaseUrl } from "./support/test-database.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
 
 function svc(
   opts: {
@@ -16,9 +19,11 @@ function svc(
     resolve?: () => Promise<DeployEndpoint | null>;
     setAlwaysOn?: DeployProvider["setAlwaysOn"];
     apply?: DeployProvider["apply"];
+    rotationDue?: DeployProvider["rotationDue"];
+    park?: DeployProvider["park"];
   } = {},
 ) {
-  const deployStore = createDeployStore();
+  const deployStore = createDeployStore(testDeployBackings());
   let applies = 0;
   let resolves = 0;
   const provider: DeployProvider = {
@@ -30,6 +35,8 @@ function svc(
     },
     destroy: async () => {},
     ...(opts.setAlwaysOn ? { setAlwaysOn: opts.setAlwaysOn } : {}),
+    ...(opts.rotationDue ? { rotationDue: opts.rotationDue } : {}),
+    ...(opts.park ? { park: opts.park } : {}),
     ...(opts.resolve
       ? {
           resolveEndpoint: async () => {
@@ -40,10 +47,11 @@ function svc(
       : {}),
   };
   const deploy = createDeployService({
+    ...singleProcessDeps(),
     deployStore,
     provider,
     auditLog: { record() {}, events: async () => [], tail: async () => [] },
-    acl: createAclStore(),
+    acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
     deployDir: mkdtempSync(join(tmpdir(), "always-on-")),
   });
   return {
@@ -125,7 +133,7 @@ test("deployOrUpdate carries alwaysOn on create and on update", async () => {
 });
 
 test("alwaysOn is visible to the provider at first launch (not applied after the fact)", async () => {
-  const deployStore = createDeployStore();
+  const deployStore = createDeployStore(testDeployBackings());
   const seen: Array<boolean | undefined> = [];
   const provider: DeployProvider = {
     profile: { managedScaleToZero: true },
@@ -136,10 +144,11 @@ test("alwaysOn is visible to the provider at first launch (not applied after the
     destroy: async () => {},
   };
   const deploy = createDeployService({
+    ...singleProcessDeps(),
     deployStore,
     provider,
     auditLog: { record() {}, events: async () => [], tail: async () => [] },
-    acl: createAclStore(),
+    acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
     deployDir: mkdtempSync(join(tmpdir(), "always-on-")),
   });
   await deploy.deployOrUpdate({ ...owner, name: "warm-launch", entrypoint: "x", files: [], alwaysOn: true });
@@ -159,7 +168,7 @@ test("rename and rollback branches carry alwaysOn too", async () => {
 });
 
 test("reaper re-checks alwaysOn under the deploy lock (no stale-snapshot destroy)", async () => {
-  const deployStore = createDeployStore();
+  const deployStore = createDeployStore(testDeployBackings());
   let destroys = 0;
   const provider: DeployProvider = {
     profile: { managedScaleToZero: false },
@@ -169,19 +178,20 @@ test("reaper re-checks alwaysOn under the deploy lock (no stale-snapshot destroy
     },
   };
   const deploy = createDeployService({
+    ...singleProcessDeps(),
     deployStore,
     provider,
     auditLog: { record() {}, events: async () => [], tail: async () => [] },
-    acl: createAclStore(),
+    acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
     deployDir: mkdtempSync(join(tmpdir(), "always-on-")),
   });
   const d = await deploy.deploy({ ...owner, entrypoint: "x", files: [] });
 
   const realList = deployStore.list.bind(deployStore);
   deployStore.list = async () => {
-    const snapshot = (await realList()).map((x) => ({ ...x, alwaysOn: undefined }));
+    const listed = await realList();
     await deployStore.setAlwaysOn(d.id, true);
-    return snapshot;
+    return listed.map((row) => ({ ...row, alwaysOn: undefined }));
   };
   const stopped = await deploy.reapIdleDeployments(1, Date.now() + 1_000_000);
   assert.equal(stopped, 0);
@@ -189,7 +199,7 @@ test("reaper re-checks alwaysOn under the deploy lock (no stale-snapshot destroy
   assert.equal((await deployStore.get(d.id))!.status, "running");
 });
 
-test("keepAlwaysOnWarm re-ensures a live endpoint only for running always-on deployments", async () => {
+test("maintainDeployments re-ensures a live endpoint only for running always-on deployments", async () => {
   const ctx = svc({ resolve: async () => ({ host: "127.0.0.1", port: 5001 }) });
   const { deploy } = ctx;
   const cold = await deploy.deploy({ ...owner, entrypoint: "x", files: [] });
@@ -197,40 +207,63 @@ test("keepAlwaysOnWarm re-ensures a live endpoint only for running always-on dep
   await deploy.setDeploymentAlwaysOn(warm.id, true);
   const resolvesBefore = ctx.resolves;
 
-  const warmed = await deploy.keepAlwaysOnWarm();
+  const warmed = await deploy.maintainDeployments();
   assert.equal(warmed, 1);
   assert.equal(ctx.resolves, resolvesBefore + 1);
   assert.ok(cold.id !== warm.id);
 });
 
-test("keepAlwaysOnWarm skips a deployment whose flag was turned off after the list snapshot", async () => {
+test("maintainDeployments skips a deployment whose flag was turned off after it was claimed", async () => {
   const ctx = svc({ resolve: async () => null });
   const { deploy, deployStore } = ctx;
   const d = await deploy.deploy({ ...owner, entrypoint: "x", files: [] });
   await deploy.setDeploymentAlwaysOn(d.id, true);
   const realList = deployStore.list.bind(deployStore);
   deployStore.list = async () => {
-    const snapshot = await realList();
+    const listed = await realList();
     await deployStore.setAlwaysOn(d.id, false);
-    return snapshot;
+    return listed;
   };
   const appliesBefore = ctx.applies;
-  const warmed = await deploy.keepAlwaysOnWarm();
+  const warmed = await deploy.maintainDeployments();
   assert.equal(warmed, 0);
   assert.equal(ctx.applies, appliesBefore);
 });
 
-test("keepAlwaysOnWarm relaunches when the platform has torn the app down", async () => {
+test("maintainDeployments relaunches when the platform has torn the app down", async () => {
   const ctx = svc({ resolve: async () => null });
   const { deploy, deployStore } = ctx;
   const d = await deploy.deploy({ ...owner, entrypoint: "x", files: [] });
   await deploy.setDeploymentAlwaysOn(d.id, true);
   const appliesBefore = ctx.applies;
 
-  const warmed = await deploy.keepAlwaysOnWarm();
+  const warmed = await deploy.maintainDeployments();
   assert.equal(warmed, 1);
   assert.ok(ctx.applies > appliesBefore, "expected a re-apply when no live endpoint exists");
   assert.equal((await deployStore.get(d.id))!.status, "running");
+});
+
+test("maintainDeployments replaces a due app's machine in the background and parks the replacement", async () => {
+  const due = new Set<string>();
+  const parked: string[] = [];
+  const ctx = svc({
+    rotationDue: async (d) => due.has(d.id),
+    park: async (d) => {
+      parked.push(d.id);
+      due.delete(d.id);
+    },
+  });
+  const { deploy, deployStore } = ctx;
+  const stale = await deploy.deploy({ ...owner, entrypoint: "x", files: [] });
+  await deploy.deploy({ ...owner, entrypoint: "x", files: [] });
+  due.add(stale.id);
+  const appliesBefore = ctx.applies;
+
+  const maintained = await deploy.maintainDeployments();
+  assert.equal(maintained, 1, "only the due app is rotated");
+  assert.equal(ctx.applies, appliesBefore + 1);
+  assert.equal((await deployStore.get(stale.id))!.status, "running");
+  assert.deepEqual(parked, [stale.id], "the replacement is suspended so the next visit is a fast resume");
 });
 
 test("always-on reaches the provider before persisting and retains the flag on failure", async () => {

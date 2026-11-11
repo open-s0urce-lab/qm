@@ -3,18 +3,20 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
-import { documentBlocks, nativeDocumentFormat, withDocumentInputs } from "../src/harness/document-inputs.ts";
+import { documentBlocks, nativeDocumentFormat, withDocumentInputs } from "../src/agent/document-inputs.ts";
 import {
-  documentFallbackText,
   isDocumentAttachment,
-  historicalDocumentMetas,
+  documentFallbackText,
+  documentText,
   loadDocumentInputs,
+  turnDocumentMetas,
   type DocumentInput,
-} from "../src/core/document-inputs.ts";
-import { guardOutputBudget, sanitizeLlmPayload, trimPayloadToByteBudget } from "../src/harness/pi-harness.ts";
+} from "../src/core/documents.ts";
 import { mimeFromName } from "../src/core/attachments.ts";
-import type { AttachmentMeta, SessionEntry } from "../src/types.ts";
+import type { AttachmentMeta } from "../src/types.ts";
+import { storedItem } from "../src/sessions/items.ts";
 import type { FileArtifact, FileArtifactStore } from "../src/files/file-artifact-store.ts";
+import { guardOutputBudget, sanitizeLlmPayload, trimPayloadToByteBudget } from "../src/agent/provider-payload.ts";
 
 const openai = { api: "openai-responses", provider: "openai", input: ["text", "image"] };
 const anthropic = { api: "anthropic-messages", provider: "anthropic", input: ["text", "image"] };
@@ -174,9 +176,77 @@ test("request byte budgets replace all native document wire formats with explici
   }
 });
 
+test("requests clearly under the byte budget are sent without serializing them", (t) => {
+  const payload = {
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(2_000_000) } },
+          { type: "input_file", file_data: `data:application/pdf;base64,${"B".repeat(500_000)}` },
+          { type: "text", text: "notes ".repeat(20_000) },
+        ],
+      },
+    ],
+  };
+  const stringify = t.mock.method(JSON, "stringify");
+  assert.equal(trimPayloadToByteBudget(payload, 3_400_000), payload);
+  assert.equal(stringify.mock.callCount(), 0);
+});
+
+test("chat-completions image URLs over the byte budget are shed like other inline images", () => {
+  const payload = {
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "describe" },
+          { type: "image_url", image_url: { url: `data:image/png;base64,${"A".repeat(400_000)}` } },
+        ],
+      },
+    ],
+  };
+  const trimmed = JSON.stringify(trimPayloadToByteBudget(payload, 100_000));
+  assert.doesNotMatch(trimmed, /AAAA/);
+  assert.match(trimmed, /image removed/);
+  assert.match(trimmed, /describe/);
+});
+
+test("escape-heavy text near the byte budget still sheds inline images", () => {
+  const payload = {
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "\u0001".repeat(10_000) },
+          { type: "toolCall", id: "call", name: "upload", arguments: { file_data: "\u0001".repeat(500_000) } },
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(200_000) } },
+        ],
+      },
+    ],
+  };
+  const trimmed = JSON.stringify(trimPayloadToByteBudget(payload, 1_000_000));
+  assert.doesNotMatch(trimmed, /AAAA/);
+  assert.match(trimmed, /image removed/);
+  assert.match(trimmed, /"upload"/);
+});
+
+test("empty documents restore as empty content on every turn", async () => {
+  const { store, meta } = storeFor(Buffer.alloc(0));
+  for (let turn = 0; turn < 2; turn++) {
+    const result = await loadDocumentInputs(store, [meta], () => true);
+    assert.deepEqual(
+      result.documents.map((document) => document.dataBase64),
+      [""],
+    );
+    assert.deepEqual(result.notices, []);
+  }
+});
+
+let stores = 0;
 function storeFor(data = Buffer.from("QUARTZ-731")) {
   const artifact = {
-    id: "doc1",
+    id: `doc${++stores}`,
     name: "sample.txt",
     mimetype: "text/plain",
     sizeBytes: data.length,
@@ -205,10 +275,10 @@ function storeFor(data = Buffer.from("QUARTZ-731")) {
 test("restores stopped/restarted turns from durable document metadata and deduplicates retries", async () => {
   const { store, meta, opens } = storeFor();
   const history = [
-    { type: "user", payload: { attachments: [meta] } },
-    { type: "assistant", payload: { text: "stopped" } },
-  ] as SessionEntry[];
-  const inputs = await loadDocumentInputs(store, [...historicalDocumentMetas(history), meta], () => true);
+    storedItem({ kind: "UserMessage", body: { attachments: [meta] } }, { sessionId: "s", seq: 0, createdAt: 0 }),
+    storedItem({ kind: "AgentMessage", text: "stopped" }, { sessionId: "s", seq: 1, createdAt: 0 }),
+  ];
+  const inputs = await loadDocumentInputs(store, [...turnDocumentMetas(history, 0), meta], () => true);
   assert.equal(inputs.documents.length, 1);
   assert.equal(opens(), 1);
   assert.match(await documentFallbackText(inputs.documents[0]!), /QUARTZ-731/);
@@ -230,7 +300,7 @@ test("reuploaded identical documents consume the input budget once and retain th
       checked.push(file.id);
       return true;
     },
-    artifact.sizeBytes,
+    { maxBytes: artifact.sizeBytes },
   );
   assert.equal(inputs.documents.length, 1);
   assert.equal(inputs.documents[0]!.artifactId, "new-upload");
@@ -252,36 +322,61 @@ test("steered reuploads already in the turn do not consume another document slot
       checked.push(file.id);
       return true;
     },
-    0,
-    undefined,
-    0,
-    initial.documents,
+    { maxBytes: 0, maxDocuments: 0, existingDocuments: initial.documents },
   );
-  assert.deepEqual(steered, { documents: [], notices: [] });
+  assert.deepEqual(steered, { documents: [], notices: [], tokens: 0 });
   assert.deepEqual(checked, ["steered-upload"]);
   assert.equal(opens(), 1);
 });
 
-test("document replay follows compaction boundaries and excludes security-tainted uploads", () => {
+test("later turns reuse verified document bytes but still check current access", async () => {
+  const { store, meta, artifact, opens } = storeFor(Buffer.from("SAPPHIRE-204"));
+  const first = await loadDocumentInputs(store, [meta], () => true);
+  const second = await loadDocumentInputs(store, [meta], () => true);
+  assert.equal(opens(), 1);
+  assert.deepEqual(second, first);
+  assert.equal(Buffer.from(second.documents[0]!.dataBase64, "base64").toString(), "SAPPHIRE-204");
+  assert.deepEqual((await loadDocumentInputs(store, [meta], () => false)).documents, []);
+  store.get = async () => null;
+  assert.deepEqual((await loadDocumentInputs(store, [meta], () => true)).documents, []);
+  store.get = async () => ({ ...artifact, name: "renamed.txt" });
+  const renamed = await loadDocumentInputs(store, [meta], () => true);
+  assert.equal(renamed.documents[0]!.name, "renamed.txt");
+  assert.equal(opens(), 1);
+  store.get = async () => ({ ...artifact, sha256: "replaced" });
+  assert.deepEqual((await loadDocumentInputs(store, [meta], () => true)).documents, []);
+  assert.equal(opens(), 2);
+});
+
+test("only the current turn's own user messages contribute documents", () => {
   const { meta } = storeFor();
-  const recent = { ...meta, artifactId: "recent" };
+  const doc = (artifactId: string) => ({ ...meta, artifactId });
+  const turn = "00000000-0000-4000-8000-00000000000a";
+  const other = "00000000-0000-4000-8000-00000000000b";
+  const at = (seq: number, turnId = turn) => ({ sessionId: "s", seq, createdAt: 0, turnId });
   const history = [
-    { seq: 0, type: "user", payload: { attachments: [meta] } },
-    { seq: 1, type: "user", payload: { attachments: [recent] } },
-    { seq: 2, type: "system", payload: { kind: "context_summary", text: "Prior upload", throughSeq: 0 } },
-    { seq: 3, type: "user", payload: { attachments: [meta], securityTainted: true } },
-  ] as SessionEntry[];
-  assert.deepEqual(historicalDocumentMetas(history), [recent]);
-  assert.deepEqual((history[0]!.payload as { attachments: AttachmentMeta[] }).attachments, [meta]);
+    storedItem({ kind: "UserMessage", body: { attachments: [doc("earlier")] } }, at(0, other)),
+    storedItem({ kind: "AgentMessage", text: "read it" }, at(1, other)),
+    storedItem({ kind: "UserMessage", body: { attachments: [doc("current")] } }, at(2)),
+    storedItem({ kind: "SteeringMessage", body: { attachments: [doc("steered")] } }, at(3)),
+    storedItem({ kind: "UserMessage", body: { overheard: true, attachments: [doc("overheard")] } }, at(4)),
+    storedItem({ kind: "UserMessage", body: { attachments: [doc("next-turn")] } }, at(5, other)),
+    storedItem({ kind: "UserMessage", body: { attachments: [doc("outside-a-run")] } }, { ...at(6), turnId: undefined }),
+  ];
+  assert.deepEqual(turnDocumentMetas(history, undefined), []);
+  assert.deepEqual(
+    turnDocumentMetas(history, 2).map((file) => file.artifactId),
+    ["current", "steered"],
+  );
 });
 
 test("document restoration checks current access and budgets before opening bytes", async () => {
   const { store, meta, opens } = storeFor();
   assert.equal((await loadDocumentInputs(store, [meta], () => false)).documents.length, 0);
   assert.equal(opens(), 0);
-  const result = await loadDocumentInputs(store, [meta], () => true, 1);
+  const result = await loadDocumentInputs(store, [meta], () => true, { maxBytes: 1 });
   assert.equal(result.documents.length, 0);
-  assert.match(result.notices[0]!, /budget/);
+  assert.match(result.notices[0]!, /not included inline/);
   assert.equal(opens(), 0);
 });
 
@@ -308,14 +403,24 @@ test("fallback text has one aggregate model-aware budget across all attachments"
   assert.match(JSON.stringify(payload), /truncated to fit/);
 });
 
-test("Pi proxy and Bedrock fallback use their actual provider request shapes", async () => {
+test("document text reports truncation as a flag, not from the extracted wording", async () => {
+  const text = (body: string, name = "notes.txt") => ({
+    name,
+    mimeType: name.endsWith(".rtf") ? "application/rtf" : "text/plain",
+    dataBase64: Buffer.from(body).toString("base64"),
+  });
+  const quoted = await documentText(text("[Document text truncated at 5 characters.]"));
+  assert.equal(quoted.truncated, false);
+  const long = await documentText(text("x".repeat(200_001)));
+  assert.equal(long.truncated, true);
+  assert.match(long.text, /\[Document text truncated at 200000 characters\.\]$/);
+  const office = await documentText(text(`{\\rtf1 ${"y".repeat(200_100)}}`, "long.rtf"));
+  assert.equal(office.truncated, true);
+  assert.match(office.text, /\[Document text truncated at 200000 characters\.\]$/);
+});
+
+test("Bedrock fallback uses its actual provider request shape", async () => {
   const documents = [await fixture("txt")];
-  const proxy = await withDocumentInputs(
-    { context: { messages: [{ role: "user", content: "Summarize" }] } },
-    { api: "pi-messages" },
-    documents,
-  );
-  assert.match(JSON.stringify(proxy), /QUARTZ-731/);
   const bedrock = (await withDocumentInputs(
     { messages: [{ role: "user", content: [{ text: "Summarize" }] }] },
     { api: "bedrock-converse-stream" },
@@ -342,7 +447,7 @@ test("document loading aborts active streams promptly", async () => {
   const stream = new Readable({ read() {} });
   store.open = async () => ({ artifact, sizeBytes: artifact.sizeBytes, stream });
   const controller = new AbortController();
-  const pending = loadDocumentInputs(store, [meta], () => true, undefined, controller.signal);
+  const pending = loadDocumentInputs(store, [meta], () => true, { signal: controller.signal });
   setTimeout(() => controller.abort(new Error("cancelled")), 10);
   await assert.rejects(pending, /cancelled/);
   assert.equal(stream.destroyed, true);

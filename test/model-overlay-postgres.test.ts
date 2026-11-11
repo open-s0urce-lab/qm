@@ -7,6 +7,8 @@ import pg from "pg";
 import { test } from "node:test";
 import { createPostgresMapFactory } from "../src/persistence/durable-map.ts";
 import { createModelOverlayStore } from "../src/model/model-overlay-store.ts";
+import { seedTestTenant, TEST_TENANT } from "./support/test-tenant.ts";
+import { withTenant } from "../src/tenants/context.ts";
 
 const databaseUrl = process.env.MODEL_OVERLAY_TEST_DATABASE_URL;
 const headers = { "content-type": "application/json", "x-admin-actor": "admin-alice@default-org" };
@@ -58,6 +60,8 @@ test(
     const url = new URL(databaseUrl);
     url.searchParams.set("options", `${url.searchParams.get("options") ?? ""} -c search_path=${schema}`.trim());
     const isolatedDatabaseUrl = url.toString();
+    await seedTestTenant(databaseUrl);
+    await seedTestTenant(isolatedDatabaseUrl);
     const factory = createPostgresMapFactory(isolatedDatabaseUrl);
     const processes: ChildProcess[] = [];
     try {
@@ -113,20 +117,23 @@ test(
       ]);
       assert.deepEqual(
         raced.map((response) => response.status),
-        raced[0]!.status === 200 ? [200, 400] : [409, 200],
+        [200, 200],
       );
       await read(first.base);
-      await read(second.base);
+      const both = (await read(second.base)).modelCatalog;
+      assert.ok(both["overlay-race-model"]);
+      assert.equal(both["custom/race-gateway/overlay-race-model"]?.name, "overlay-race-model");
       const cold = await start(isolatedDatabaseUrl, upstream.url);
       processes.push(cold.child);
       const coldConfig = await read(cold.base);
       assert.equal(coldConfig.effective.modelId, "overlay-pg-model");
       assert.equal(coldConfig.modelCatalog["overlay-pg-model"]?.contextWindow, 600_000);
       const reloaded = createModelOverlayStore(factory.map("model_registry"));
-      assert.equal(
-        (await reloaded.statuses()).find((m) => m.spec.id === "overlay-pg-model")?.spec.contextWindow,
-        600_000,
-      );
+      const reloadedSpec = (await withTenant(TEST_TENANT, () => reloaded.statuses())).find(
+        (m) => m.spec.id === "overlay-pg-model",
+      )!.spec;
+      assert.ok("contextWindow" in reloadedSpec);
+      assert.equal(reloadedSpec.contextWindow, 600_000);
       assert.equal((await fetch(path, { method: "DELETE", headers })).status, 200);
       for (const instance of [second, cold]) {
         const deleted = await read(instance.base);

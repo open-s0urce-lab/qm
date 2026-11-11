@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { createPostgresMapFactory, type PostgresArtifactMaps } from "../src/persistence/durable-map.ts";
 import { createDeployStore, type Deployment, type DeployStore } from "../src/deploy/deploy-store.ts";
 import { scopeId } from "../src/types.ts";
+import { testBareDatabaseUrl, testDeployBackings } from "./support/test-database.ts";
+import { applyPgMigrations, definePgMigration } from "../src/persistence/pg-pool.ts";
+import { DEPLOYMENT_TABLES } from "../src/deploy/page-views.ts";
 
 const URL = process.env.DATABASE_URL;
 const skip = URL ? false : "set DATABASE_URL (a Postgres) to run the deploy access tests";
@@ -45,12 +48,14 @@ function makeFactory(): PostgresArtifactMaps {
 
 function makeStore(opts: { touchDebounceMs?: number } = {}): { store: DeployStore; factory: PostgresArtifactMaps } {
   const factory = makeFactory();
-  const store = createDeployStore({
-    deployments: factory.map<Deployment>("deployments"),
-    pg: factory.pool,
-    git: { repoRoot: mkdtempSync(join(tmpdir(), "deploy-pg-")) },
-    ...opts,
-  });
+  const store = createDeployStore(
+    testDeployBackings({
+      deployments: factory.map<Deployment>("deployments", undefined, DEPLOYMENT_TABLES),
+      pg: factory.pool,
+      git: { repoRoot: mkdtempSync(join(tmpdir(), "deploy-pg-")) },
+      ...opts,
+    }),
+  );
   return { store, factory };
 }
 
@@ -137,7 +142,9 @@ test("renaming onto a taken name is rejected by the unique index", { skip }, asy
 test("rows never touched since the split fall back to the blob's legacy lastAccessAt", { skip }, async () => {
   const { store, factory } = makeStore({ touchDebounceMs: 0 });
   const d = await store.create(createInput());
-  await factory.map<Deployment>("deployments").merge(d.id, { lastAccessAt: 777 } as Partial<Deployment>);
+  await factory
+    .map<Deployment>("deployments", undefined, DEPLOYMENT_TABLES)
+    .merge(d.id, { lastAccessAt: 777 } as Partial<Deployment>);
   assert.equal((await store.get(d.id))!.lastAccessAt, 777);
   await store.touch(d.id, 9_999);
   assert.equal((await store.get(d.id))!.lastAccessAt, 9_999, "the access table wins once a touch lands");
@@ -145,7 +152,7 @@ test("rows never touched since the split fall back to the blob's legacy lastAcce
 
 test("pre-existing duplicate names degrade gracefully: no index, deterministic getByName", { skip }, async () => {
   await raw("DROP INDEX IF EXISTS deployments_name_unique");
-  const seed = makeFactory().map<Deployment>("deployments");
+  const seed = makeFactory().map<Deployment>("deployments", undefined, DEPLOYMENT_TABLES);
   const dup = (id: string): Deployment => ({
     id,
     ownerScopeId: scopeId("personal", "U1"),
@@ -163,4 +170,85 @@ test("pre-existing duplicate names degrade gracefully: no index, deterministic g
   assert.equal((await store.getByName("doubled"))!.id, "dup-a", "lowest id wins, matching the old all().find order");
   const created = await store.create(createInput("fresh-name"));
   assert.equal((await store.getByName("fresh-name"))!.id, created.id);
+});
+
+test("the name index migration skips a tenant's duplicate names instead of failing", { skip }, async () => {
+  const pg = (await import("pg")).default;
+  for (const duplicated of [true, false]) {
+    const owner = new pg.Pool({ connectionString: testBareDatabaseUrl(), max: 1 });
+    try {
+      const nameIndex = DEPLOYMENT_TABLES.filter((m) => m.id.endsWith("-name-index")).map(definePgMigration);
+      const tables = DEPLOYMENT_TABLES.filter((m) => !m.id.endsWith("-name-index")).map(definePgMigration);
+      await applyPgMigrations(owner, tables);
+      await owner.query("INSERT INTO tenants DEFAULT VALUES");
+      const tenant = (await owner.query("SELECT id FROM tenants LIMIT 1")).rows[0].id;
+      for (const id of duplicated ? ["a", "b"] : ["a"])
+        await owner.query("INSERT INTO deployments (tenant_id, id, json) VALUES ($1, $2, $3)", [
+          tenant,
+          id,
+          { name: "same" },
+        ]);
+      await applyPgMigrations(owner, nameIndex);
+      const index = await owner.query("SELECT to_regclass('deployments_name_unique') AS i");
+      assert.equal(index.rows[0].i === null, duplicated);
+    } finally {
+      await owner.end();
+    }
+  }
+});
+
+test("concurrent field writes and new versions from two instances all land", { skip }, async () => {
+  const a = makeStore().store;
+  const b = makeStore().store;
+  const d = await a.create(createInput());
+  for (let i = 0; i < 25; i++) {
+    const status = i % 2 ? "running" : "stopped";
+    const host = `h${i}.example.test`;
+    await Promise.all([a.setStatus(d.id, status), b.setEndpoint(d.id, { host, port: 443 })]);
+    const blob = (await raw("SELECT json FROM deployments WHERE id = $1", [d.id]))[0]!.json as Deployment;
+    assert.equal(blob.status, status, `status survives a concurrent endpoint write (round ${i})`);
+    assert.equal(blob.endpoint?.host, host, `endpoint survives a concurrent status write (round ${i})`);
+  }
+  for (let i = 0; i < 10; i++) {
+    const status = i % 2 ? "running" : "stopped";
+    await Promise.all([
+      a.addVersion(d.id, { entrypoint: "node s.js", snapshotDir: "/snap" }),
+      b.setStatus(d.id, status),
+    ]);
+    const blob = (await raw("SELECT json FROM deployments WHERE id = $1", [d.id]))[0]!.json as Deployment;
+    assert.equal(blob.status, status, `status survives a concurrent new version (round ${i})`);
+    assert.equal(blob.versions.length, i + 2, `new version survives a concurrent status write (round ${i})`);
+  }
+  await a.setStatus("missing-id", "stopped");
+  assert.equal((await raw("SELECT count(*) c FROM deployments WHERE id = 'missing-id'"))[0]!.c, "0");
+});
+
+test("version setters from two instances keep each other's writes on Postgres", { skip }, async () => {
+  const a = makeStore().store;
+  const b = makeStore().store;
+  const d = await a.create({ ...createInput(), files: [{ path: "s.js", data: "1" }] });
+  await a.addVersion(d.id, { entrypoint: "node s.js", snapshotDir: "/snap", files: [{ path: "s.js", data: "2" }] });
+  const blob = async () => (await raw("SELECT json FROM deployments WHERE id = $1", [d.id]))[0]!.json as Deployment;
+
+  for (let i = 0; i < 10; i++) {
+    const status = i % 2 ? "running" : "stopped";
+    await Promise.all([a.setCurrentVersion(d.id, (i % 2) + 1), b.setStatus(d.id, status)]);
+    assert.equal((await blob()).status, status, `status survives a concurrent current-version write (round ${i})`);
+    assert.equal((await blob()).currentVersion, (i % 2) + 1);
+  }
+
+  await Promise.all([a.setAppliedVersion(d.id, 2), b.setEndpoint(d.id, { host: "x.example.test", port: 443 })]);
+  assert.equal((await blob()).appliedVersion, 2);
+  assert.equal((await blob()).endpoint?.host, "x.example.test");
+  await assert.rejects(a.setAppliedVersion(d.id, 99), /no such version 99/);
+  assert.equal((await blob()).appliedVersion, 2);
+
+  const results = await Promise.allSettled([
+    a.addVersion(d.id, { entrypoint: "node s.js", snapshotDir: "/snap" }),
+    b.addVersion(d.id, { entrypoint: "node s.js", snapshotDir: "/snap" }),
+  ]);
+  const landed = results.filter((r) => r.status === "fulfilled").length;
+  assert.ok(landed >= 1);
+  for (const r of results) if (r.status === "rejected") assert.match(String(r.reason), /gained a version concurrently/);
+  assert.equal((await blob()).versions.length, 2 + landed);
 });

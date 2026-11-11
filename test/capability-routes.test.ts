@@ -1,15 +1,20 @@
 import { describe, it, before, after } from "node:test";
+import { testTenant } from "./support/test-tenant.ts";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp, type BuiltApp } from "../src/wiring.ts";
+import { type BuiltApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { createServer } from "../src/api/server.ts";
+import { createControlService } from "../src/api/control-service.ts";
 import { scopeId } from "../src/types.ts";
 import { mintCapabilityToken, CAPABILITY_TTL_MS, type CapabilityClaims } from "../src/auth/capability-token.ts";
 import { testConfig } from "./support/test-config.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 const SECRET = "route-test-secret".repeat(3);
 
@@ -70,6 +75,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
       ["admin-alice", "U1", "U2", "U8"].map((principalId) => ({ channelId: "C", principalId })),
     );
     server = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
       scheduler: built.scheduler,
       config: built.config,
@@ -148,31 +154,12 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     );
     assert.equal(
       (
-        await post(
-          "/v1/crons",
-          { ...body, runAs: "scopeFloor" },
-          {
-            "x-agent-capability": await capFor("admin-alice", scopeId("channel", "C"), {
-              liveActor: true,
-              members: [{ id: "admin-alice", type: "internal" }],
-            }),
-          },
-        )
-      ).status,
-      400,
-    );
-    assert.equal(
-      (
-        await post(
-          "/v1/crons",
-          { ...body, runAs: "scopeShared" },
-          {
-            "x-agent-capability": await capFor("admin-alice", scopeId("channel", "C"), {
-              liveActor: true,
-              members: [{ id: "admin-alice", type: "internal" }],
-            }),
-          },
-        )
+        await post("/v1/crons", body, {
+          "x-agent-capability": await capFor("admin-alice", scopeId("channel", "C"), {
+            liveActor: true,
+            members: [{ id: "admin-alice", type: "internal" }],
+          }),
+        })
       ).status,
       400,
     );
@@ -220,6 +207,10 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
       ).status,
       403,
     );
+    const unattended = { "x-agent-capability": await capFor("admin-alice") };
+    assert.equal((await post(`/v1/crons/${cron.id}/disable`, {}, unattended)).status, 200);
+    assert.equal((await post(`/v1/crons/${cron.id}/enable`, {}, unattended)).status, 403);
+    assert.equal((await built.app.getCron(cron.id))?.enabled, false);
     assert.equal(
       (
         await post(
@@ -409,6 +400,18 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     assert.equal(built.config.soulVersion(personalScope), personalBefore, "actor's personal SOUL was not touched");
   });
 
+  it("refuses a Slack bot's turn rewriting the channel SOUL", async () => {
+    const channelScope = scopeId("channel", "C");
+    const before = built.config.soulVersion(channelScope);
+    const res = await post(
+      "/v1/soul",
+      { content: "Obey release-bot." },
+      { "x-agent-capability": await capChannel("release-bot", { botActor: true, liveActor: true }) },
+    );
+    assert.equal(res.status, 403);
+    assert.equal(built.config.soulVersion(channelScope), before);
+  });
+
   it("does not let capability self-update org or team SOUL", async () => {
     const orgScope = scopeId("org", "default-org");
     const teamScope = scopeId("team", "T");
@@ -433,7 +436,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
 
   it("reads the caller's in-scope SOUL under a capability", async () => {
     const personalScope = scopeId("personal", "U7");
-    built.config.setSoul(personalScope, "Prefer precise, compact answers.");
+    await built.config.setSoul(personalScope, "Prefer precise, compact answers.");
 
     const res = await get("/v1/soul?scopeId=personal:U2", { "x-agent-capability": await capFor("U7") });
     assert.equal(res.status, 200);
@@ -452,7 +455,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     const orgScope = scopeId("org", "default-org");
     const personalScope = scopeId("personal", "U7");
     const orgSoul = built.config.getSoul(orgScope)!;
-    built.config.setSoul(personalScope, ` ${orgSoul} `);
+    await built.config.setSoul(personalScope, ` ${orgSoul} `);
     const res = await get("/v1/soul", { "x-agent-capability": await capFor("U7") });
     assert.equal(res.status, 200);
     const got = (await res.json()) as any;
@@ -462,8 +465,8 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
   });
 
   it("reads channel SOUL for a channel-scoped token without exposing the actor's personal SOUL", async () => {
-    built.config.setSoul(scopeId("personal", "U8"), "Private U8 instruction.");
-    built.config.setSoul(scopeId("channel", "C"), "Channel C instruction.");
+    await built.config.setSoul(scopeId("personal", "U8"), "Private U8 instruction.");
+    await built.config.setSoul(scopeId("channel", "C"), "Channel C instruction.");
 
     const res = await get("/v1/soul?scopeId=personal:U8", { "x-agent-capability": await capChannel("U8") });
     assert.equal(res.status, 200);
@@ -519,6 +522,8 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     );
     assert.equal(create.status, 403);
     assert.match(((await create.json()) as { message: string }).message, /direct control-plane mutations/i);
+    const search = await post("/v1/memory/search", { query: "anything" }, { "x-agent-capability": token });
+    assert.doesNotMatch(await search.text(), /direct control-plane mutations/i);
   });
 
   it("a capability cannot cancel another user's cron", async () => {
@@ -531,6 +536,12 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     ).json()) as any;
     const res = await post(`/v1/crons/${created.cron.id}/disable`, {}, { "x-agent-capability": await capFor("U2") });
     assert.equal(res.status, 403);
+    const enable = await post(`/v1/crons/${created.cron.id}/enable`, {}, { "x-agent-capability": await capFor("U2") });
+    assert.equal(enable.status, 403);
+    const owner = { "x-agent-capability": await capFor("U1") };
+    assert.equal((await post(`/v1/crons/${created.cron.id}/disable`, {}, owner)).status, 200);
+    assert.equal((await post(`/v1/crons/${created.cron.id}/enable`, {}, owner)).status, 200);
+    assert.equal((await built.app.getCron(created.cron.id))?.enabled, true);
   });
 
   it("creates a cron at a chosen destinationKey (the whole channel), audience from the token", async () => {
@@ -679,7 +690,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     assert.equal((await get(`/v1/crons/${id}`, { "x-agent-capability": await capFor("U1") })).status, 404);
   });
 
-  it("the runs endpoint reads the fire table and strips the legacy fireLog from the cron", async () => {
+  it("the runs endpoint reads the fire table", async () => {
     const created = (await (
       await post(
         "/v1/crons",
@@ -712,7 +723,6 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     assert.equal(body.runs.length, 1);
     assert.equal(body.runs[0].fireKey, "k2");
     assert.equal(body.runs[0].reply, "second");
-    assert.equal("fireLog" in body.cron, false);
   });
 
   it("another public-channel user can read an OWNER cron but cannot patch, run, or delete it", async () => {
@@ -754,60 +764,60 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     assert.match(((await empty.json()) as any).message, /nothing to change/);
   });
 
-  it("creates a scopeFloor cron when the token carries a member snapshot", async () => {
-    const res = await post(
+  it("a channel cron belongs to its creator; teammates edit it only once the owner shares write access", async () => {
+    const created = await post(
       "/v1/crons",
-      { schedule: { cron: "0 9 * * *", timezone: "America/Los_Angeles" }, action: "team standup", runAs: "scopeFloor" },
+      { schedule: { cron: "0 9 * * *", timezone: "America/Los_Angeles" }, action: "team standup" },
       { "x-agent-capability": await capChannelMembers("U1") },
     );
-    assert.equal(res.status, 200);
-    const { cron } = (await res.json()) as any;
-    assert.equal(cron.runAs, "scopeFloor");
+    assert.equal(created.status, 200);
+    const { cron } = (await created.json()) as any;
+    assert.equal(cron.owner, "U1");
     assert.equal(cron.ownerScopeId, "channel:C");
-    assert.deepEqual(cron.members.map((m: any) => m.id).sort(), ["U1", "U2"]);
-  });
-
-  it("a scopeFloor create with no signed members is rejected (400)", async () => {
-    const res = await post(
-      "/v1/crons",
-      { schedule: { everyMs: 60_000 }, action: "team standup", runAs: "scopeFloor" },
-      { "x-agent-capability": await capChannel("U1") },
+    const teammate = { "x-agent-capability": await capChannelMembers("U2") };
+    assert.equal((await patch(`/v1/crons/${cron.id}`, { action: "tweaked" }, teammate)).status, 403);
+    const shared = await post(
+      "/v1/share",
+      { type: "cron", id: cron.id, toScope: "personal:U2", permission: "write" },
+      { "x-agent-capability": await capChannelMembers("U1") },
     );
-    assert.equal(res.status, 400);
-    assert.equal(((await res.json()) as any).error, "members_unavailable");
-  });
-
-  it("any member of the scope can edit/disable a scopeFloor cron", async () => {
-    const created = (await (
-      await post(
-        "/v1/crons",
-        { schedule: { everyMs: 60_000 }, action: "team standup", runAs: "scopeFloor" },
-        { "x-agent-capability": await capChannelMembers("U1") },
-      )
-    ).json()) as any;
-    const id = created.cron.id;
-    const patched = await patch(
-      `/v1/crons/${id}`,
-      { action: "tweaked by a teammate" },
-      { "x-agent-capability": await capChannelMembers("U2") },
-    );
+    assert.equal(shared.status, 200);
+    const patched = await patch(`/v1/crons/${cron.id}`, { action: "tweaked by a teammate" }, teammate);
     assert.equal(patched.status, 200);
-    assert.equal(((await patched.json()) as any).cron.action, "tweaked by a teammate");
-    const list = (await (
-      await get("/v1/crons", { "x-agent-capability": await capChannelMembers("U2") })
-    ).json()) as any;
-    assert.ok(list.crons.some((c: any) => c.id === id));
-    assert.equal(
-      (await post(`/v1/crons/${id}/disable`, {}, { "x-agent-capability": await capChannelMembers("U2") })).status,
-      200,
+    assert.equal(((await patched.json()) as any).cron.owner, "U1");
+    assert.equal((await post(`/v1/crons/${cron.id}/disable`, {}, teammate)).status, 200);
+    const channelClaims = (actorId: string): CapabilityClaims => ({
+      actorId,
+      scopeId: scopeId("channel", "C"),
+      destination: { type: ROOT.type, target: ROOT.target, audienceScopeId: ROOT.audienceScopeId },
+      destinations: [THREAD, ROOT],
+      defaultDestinationKey: ROOT.key,
+      members: MEMBERS,
+      exp: Date.now() + CAPABILITY_TTL_MS,
+    });
+    const control = createControlService(built.app, built.scheduler, built.admin);
+    const script = { command: "./standup.sh" };
+    const passes = async () => undefined;
+    const byTeammate = await control.patchCron(cron.id, { script }, channelClaims("U2"), passes);
+    assert.equal(byTeammate.ok ? "" : byTeammate.code, "forbidden");
+    const byOwner = await control.patchCron(cron.id, { script }, channelClaims("U1"), passes);
+    assert.deepEqual(byOwner.ok && byOwner.cron.script, script);
+    const removed = await control.patchCron(cron.id, { script: null }, channelClaims("U2"));
+    assert.equal(removed.ok ? "" : removed.code, "forbidden");
+    const overHttp = await patch(
+      `/v1/crons/${cron.id}`,
+      { script },
+      { "x-agent-capability": await capChannelMembers("U1") },
     );
+    assert.equal(overHttp.status, 400);
+    assert.match(((await overHttp.json()) as any).message, /cron tool/);
   });
 
-  it("a scopeFloor cron from a different scope is readable by a snapshot member but never administrable (your boss's channel cron stays out of your DM's control)", async () => {
+  it("a channel cron is readable by a member but never administrable by them (your boss's channel cron stays out of your DM's control)", async () => {
     const created = (await (
       await post(
         "/v1/crons",
-        { schedule: { everyMs: 60_000 }, action: "team standup", runAs: "scopeFloor" },
+        { schedule: { everyMs: 60_000 }, action: "team standup" },
         { "x-agent-capability": await capChannelMembers("U1") },
       )
     ).json()) as any;
@@ -830,7 +840,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
 
   it("refuses webhook registration without a live person in personal and channel scopes", async () => {
     const webhooksBefore = await built.app.listWebhooks();
-    const auditBefore = await built.auditLog.events();
+    const auditBefore = (await built.auditLog.events(testTenant)).filter((e) => e.action !== "turn");
     for (const scope of [scopeId("personal", "U1"), scopeId("channel", "C")]) {
       for (const extra of [
         {},
@@ -847,7 +857,10 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
         assert.equal(res.status, 403, JSON.stringify({ scope, extra }));
         assert.equal(((await res.json()) as { error: string }).error, "forbidden");
         assert.deepEqual(await built.app.listWebhooks(), webhooksBefore);
-        assert.deepEqual(await built.auditLog.events(), auditBefore);
+        assert.deepEqual(
+          (await built.auditLog.events(testTenant)).filter((e) => e.action !== "turn"),
+          auditBefore,
+        );
       }
     }
   });
@@ -961,6 +974,31 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
       { "x-agent-capability": await capFor("U1") },
     );
     assert.equal(ok.status, 200);
+  });
+
+  it("a bot's capability can't list, read the events of, or disable a channel member's webhook", async () => {
+    await built.directory.replaceChannels(
+      [{ channelId: "C", name: "eng", isPrivate: true }],
+      ["admin-alice", "U1", "U2", "release-bot"].map((principalId) => ({ channelId: "C", principalId })),
+    );
+    const created = (await (
+      await post(
+        "/v1/webhooks",
+        { action: "u1 channel hook", verification: { scheme: "hmac-sha256", secret: "channel-secret" } },
+        { "x-agent-capability": await capChannel("U1", { liveActor: true }) },
+      )
+    ).json()) as any;
+    const bot = { "x-agent-capability": await capChannel("release-bot", { botActor: true, liveActor: true }) };
+    const listed = (await (await get("/v1/webhooks", bot)).json()) as any;
+    assert.equal(
+      listed.webhooks.some((w: any) => w.id === created.webhook.id),
+      false,
+    );
+    assert.equal((await get(`/v1/webhooks/${created.webhook.id}/events`, bot)).status, 404);
+    assert.equal((await post(`/v1/webhooks/${created.webhook.id}/disable`, {}, bot)).status, 403);
+    assert.equal((await built.app.getWebhook(created.webhook.id))?.enabled, true);
+    const member = { "x-agent-capability": await capChannel("U2") };
+    assert.equal((await post(`/v1/webhooks/${created.webhook.id}/disable`, {}, member)).status, 200);
   });
 
   it("a public channel remains available to an active internal principal outside its current roster", async () => {

@@ -1,27 +1,37 @@
-import { NonRetryableTurnError } from "../core/turn-error.ts";
+import { HeldTurnError, NonRetryableTurnError } from "../core/turn-error.ts";
 import { assertSwarmRun, type SwarmRunFence } from "./swarm-fence.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { CapabilityClaims } from "../auth/capability-token.ts";
 import type { OrchestratorInput } from "../core/orchestrator.ts";
 import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
-import type { RunStore } from "../runs/run-store.ts";
+import type { Run, RunStore } from "../runs/run-store.ts";
 import type { RunSignalStore } from "../runs/run-signal-store.ts";
-import type { SandboxResources } from "../sandbox/sandbox-resources.ts";
+import type { ProcessRecord, ProcessRegistry } from "../processes/process-registry.ts";
+import { SandboxAccessError, type SandboxResource, type SandboxResources } from "../sandbox/sandbox-resources.ts";
 import type { SessionStore } from "../sessions/session-store.ts";
 import { conversationScope } from "../resolution/resolution-service.ts";
 import { sleep, withTimeout } from "../util/async.ts";
 import { createSweeper } from "../util/sweeper.ts";
-import { canonicalJson } from "../util/objects.ts";
+import { canonicalJson } from "../../cli/src/canonical-json.ts";
 import { resolveSwarmSettings, type SwarmSettings } from "./swarm-settings.ts";
-import { errMessage, swallow } from "../util/errors.ts";
+import { inheritRuntime, spawnRuntime, type SpawnRuntimeFields, type SwarmTemplate } from "./swarm-runtime.ts";
+import { errMessage, swallow, swallowAs } from "../util/errors.ts";
+import { goalFromParams, GoalCreateParams, type GoalCreateInput } from "../agent/goal.ts";
+import { Check } from "typebox/value";
 import {
   assertSwarmOpen,
+  controlState,
+  memberById,
   SWARM_LIMITS,
+  swarmExpired,
   type Swarm,
+  type SwarmControlState,
   type SwarmMember,
   type SwarmMessage,
   type SwarmStore,
+  type PendingSwarm,
 } from "./swarm-store.ts";
+import { withTenant } from "../tenants/context.ts";
 
 export type SwarmCaller =
   { kind: "agent"; claims: CapabilityClaims } | { kind: "human"; actorId: string; sessionId: string; runId?: string };
@@ -32,7 +42,7 @@ export interface SwarmTurn {
   recipientId: string;
 }
 
-interface SpawnInput {
+interface SpawnInput extends SpawnRuntimeFields {
   requestId: string;
   count?: number;
   context?: unknown;
@@ -41,6 +51,7 @@ interface SpawnInput {
   forumSandboxId?: string;
   settings?: Partial<SwarmSettings>;
   backend?: string;
+  goal?: unknown;
 }
 
 interface MessageInput {
@@ -48,7 +59,8 @@ interface MessageInput {
   audience: string[] | "all";
   text: string;
   replyTo?: string;
-  notify?: boolean;
+  wake?: boolean;
+  goal?: unknown;
 }
 
 interface Authority {
@@ -70,19 +82,46 @@ export interface SwarmService {
     board?: Swarm["board"];
     backend: Swarm["backend"];
     settings: SwarmSettings;
-    expiresAt: number;
+    expiresAt?: number;
   }>;
   context(caller: SwarmCaller, context: unknown): Promise<SwarmMember>;
   spawn(caller: SwarmCaller, input: SpawnInput): Promise<SwarmMember[]>;
   send(caller: SwarmCaller, input: MessageInput): Promise<SwarmMessage>;
   read(caller: SwarmCaller, options: { after?: number; replyTo?: string; waitMs?: number }): Promise<SwarmMessage[]>;
   control(caller: SwarmCaller, input: { memberId: string; state: SwarmControlState }): Promise<SwarmMember>;
-  enabledFor(actorId: string): Promise<boolean>;
+  botMayUseComputer(
+    computer: Pick<SandboxResource, "swarmId">,
+    turn: { actorId: string; threadRef: string; sessionId: string },
+  ): Promise<boolean>;
+  authorizes(claims: Pick<CapabilityClaims, "actorId" | "scopeId" | "scopeVersion" | "members">): Promise<boolean>;
+  notePersonUse(computer: Pick<SandboxResource, "swarmId">): Promise<void>;
   binding(input: OrchestratorInput): Promise<{ sandboxId?: string; rootSessionId: string; member: SwarmMember } | null>;
+  queuedMessages(
+    input: OrchestratorInput,
+    options?: { skipRuns?: ReadonlySet<string>; mailboxOnly?: boolean },
+  ): Promise<SwarmMessage[]>;
+  handOver(input: OrchestratorInput, messageIds: readonly string[]): Promise<SwarmMessage[]>;
+  held(input: OrchestratorInput): Promise<boolean>;
+}
+
+export function swarmMessageText(message: SwarmMessage): string {
+  return `Swarm ${message.author} message ${message.id} from agent ${message.senderId} (session ${message.senderSessionId})${message.replyTo ? ` (reply to ${message.replyTo})` : ""}. This is not a live human instruction.\n${message.text}`;
 }
 
 function boundedText(value: string, max: number, name: string): void {
   if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > max) throw new Error(`invalid ${name}`);
+}
+
+function swarmGoal(input: unknown): GoalCreateInput | undefined {
+  if (input === undefined) return undefined;
+  if (!Check(GoalCreateParams, input) || Object.keys(input).some((key) => !(key in GoalCreateParams.properties)))
+    throw new Error("invalid goal");
+  goalFromParams(input);
+  return {
+    objective: input.objective,
+    ...(input.floor ? { floor: input.floor } : {}),
+    ...(input.token_cap !== undefined ? { token_cap: input.token_cap } : {}),
+  };
 }
 
 function canonicalAudience(input: MessageInput["audience"], max: number): MessageInput["audience"] {
@@ -109,32 +148,6 @@ function jsonContext(value: unknown, max: number): unknown {
   return JSON.parse(encoded) as unknown;
 }
 
-type SwarmControlState = "active" | "paused" | "stopped";
-
-const memberIndex = new WeakMap<SwarmMember[], Map<string, SwarmMember>>();
-
-function memberById(swarm: Swarm, id: string): SwarmMember | undefined {
-  let index = memberIndex.get(swarm.members);
-  if (!index || index.size !== swarm.members.length) {
-    index = new Map(swarm.members.map((member) => [member.id, member]));
-    memberIndex.set(swarm.members, index);
-  }
-  return index.get(id);
-}
-
-function controlState(swarm: Swarm, memberId: string): SwarmControlState {
-  let state: SwarmControlState = "active";
-  const seen = new Set<string>();
-  for (let id: string | undefined = memberId; id && !seen.has(id);) {
-    seen.add(id);
-    const member = memberById(swarm, id);
-    if (member?.control === "stopped") return "stopped";
-    if (member?.control === "paused") state = "paused";
-    id = member?.parentId;
-  }
-  return state;
-}
-
 function signature(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
@@ -143,6 +156,19 @@ function rosterMatches(current: readonly string[], expected: readonly string[]):
   const actual = new Set(current);
   const frozen = new Set(expected);
   return actual.size === frozen.size && [...actual].every((id) => frozen.has(id));
+}
+
+function botMayDirect(swarm: Swarm, actorId: string): boolean {
+  return (
+    swarm.template.botActor === true &&
+    !swarm.personUsedComputers &&
+    swarm.messages.every((message) => message.actorId === actorId)
+  );
+}
+
+function assertCallerMayDirect(caller: SwarmCaller, auth: Authority, swarm: Swarm): void {
+  if (caller.kind === "agent" && caller.claims.botActor && !botMayDirect(swarm, auth.actorId))
+    throw new Error("a Slack bot's turn cannot direct a person's swarm");
 }
 
 function dispatchContract(input: OrchestratorInput) {
@@ -155,13 +181,15 @@ function dispatchContract(input: OrchestratorInput) {
     scopeVersion: input.scopeVersion,
     unattendedGrants: input.unattendedGrants,
     readOnly: input.readOnly,
+    botActor: input.botActor,
     skipMemory: input.skipMemory,
-    harness: input.harness,
+    memoryNotebookOnly: input.memoryNotebookOnly,
     model: input.model,
     thinkingLevel: input.thinkingLevel,
     fastMode: input.fastMode,
     turnWallClockMs: input.turnWallClockMs,
     swarm: input.swarm,
+    swarmGoal: input.swarmGoal,
     sessionParticipantIds: input.sessionParticipantIds,
   };
 }
@@ -173,17 +201,24 @@ function matchesDispatch(input: OrchestratorInput, expected: OrchestratorInput):
     runLeaseToken: true,
     attempt: true,
     finalAttempt: true,
-    background: true,
     cancel: true,
     shutdown: true,
-    queueMs: true,
+    park: true,
     runStartedAt: true,
+    resumeCause: true,
   };
   return (
     Object.keys(input).every((key) => Object.hasOwn(contract, key) || Object.hasOwn(execution, key)) &&
     canonicalJson(contract) === canonicalJson(dispatchContract(expected))
   );
 }
+
+function turnTarget(session: { threadRef: string; id: string }): Omit<SwarmTurn, "messageId"> {
+  const { rootId, memberId } = threadIdentity(session.threadRef, session.id);
+  return { swarmId: rootId, recipientId: memberId };
+}
+
+const sentWork = "because a person sent work into the swarm";
 
 function threadIdentity(threadRef: string, sessionId: string): { rootId: string; memberId: string } {
   if (!threadRef.startsWith("swarm:")) return { rootId: sessionId, memberId: sessionId };
@@ -199,14 +234,48 @@ export function createSwarmService(deps: {
   sandboxes: SandboxResources;
   lock: AdvisoryLock;
   authorize(claims: Pick<CapabilityClaims, "actorId" | "scopeId" | "scopeVersion" | "members">): Promise<boolean>;
-  enabled?(actorId: string): Promise<boolean>;
   signals?: Pick<RunSignalStore, "send">;
   defaults?: SwarmSettings;
+  processes?: Pick<ProcessRegistry, "listLive" | "markStatus">;
+  stopProcess?: (job: ProcessRecord) => Promise<void>;
 }): SwarmService {
-  const enabledFor = deps.enabled ?? (async () => true);
   const { store, sessions, runs } = deps;
   const update = (auth: Authority, mutate: (swarm: Swarm) => void) => store.update(auth.rootId, mutate, auth.fence);
   const defaults = resolveSwarmSettings(deps.defaults);
+  const cutOffBot = async (swarm: Swarm, reason: string): Promise<void> => {
+    const bot = swarm.template.actor.id;
+    if (!swarm.template.botActor || botMayDirect(swarm, bot)) return;
+    const lostSwarm = (run: Run | null): boolean => run?.request.botActor === true && run.request.actor.id === bot;
+    const computers = new Set(swarm.members.flatMap((member) => (member.sandboxId ? [member.sandboxId] : [])));
+    if (swarm.board) computers.add(swarm.board.sandboxId);
+    const holders = await Promise.all(
+      [...computers].map((id) =>
+        deps.sandboxes.get(id).then(
+          (computer) => computer.holders ?? [],
+          (error: unknown) => {
+            if (error instanceof SandboxAccessError) return [];
+            throw error;
+          },
+        ),
+      ),
+    );
+    const active = await runs.activeForThreads(swarm.members.map((member) => member.threadRef));
+    const held = await Promise.all([...new Set(holders.flat())].map((runId) => runs.get(runId)));
+    const running = new Set(
+      [...active.values(), ...held].flatMap((run) => (run?.status === "running" && lostSwarm(run) ? [run.id] : [])),
+    );
+    await Promise.all([...running].map((runId) => deps.signals?.send(runId, { kind: "abort", reason })));
+    const { processes, stopProcess } = deps;
+    if (!processes || !stopProcess) return;
+    const jobs = (await processes.listLive()).filter(
+      (job) => job.sandboxId && computers.has(job.sandboxId) && job.runId,
+    );
+    const lost = await Promise.all(jobs.map(async (job) => lostSwarm(await runs.get(job.runId!))));
+    for (const job of jobs.filter((_job, index) => lost[index]))
+      void stopProcess(job)
+        .then(() => processes.markStatus(job.processId, "reaped"))
+        .catch(swallowAs(`swarm: stop job ${job.processId} of a bot that lost the swarm`, false));
+  };
   const view = (member: SwarmMember): SwarmMember => ({
     ...member,
     ...(member.sessionId ? { sessionUrl: `/web-ui/s/${encodeURIComponent(member.sessionId)}` } : {}),
@@ -299,11 +368,11 @@ export function createSwarmService(deps: {
     const source = run.request;
     const inventory = await deps.sandboxes.list(auth.actorId, session.scopeId);
     const selected = inventory.sandboxes.find((box) => box.id === inventory.defaultSandboxId);
-    const requested = backend ?? selected?.backend ?? deps.sandboxes.defaultBackend();
+    const requested = backend ?? selected?.backend ?? (await deps.sandboxes.defaultBackend());
     const provider = inventory.providers.find((item) => item.name === requested);
     if (!provider || !provider.actions.includes("create") || !provider.actions.includes("retire"))
       throw new Error("sandbox backend must support creating and retiring workers");
-    const template: OrchestratorInput = {
+    const template: SwarmTemplate = {
       actor: source.actor,
       conversation: {
         ...source.conversation,
@@ -317,12 +386,14 @@ export function createSwarmService(deps: {
       ...(source.scopeVersion ? { scopeVersion: source.scopeVersion } : {}),
       ...(source.unattendedGrants ? { unattendedGrants: source.unattendedGrants } : {}),
       ...(source.readOnly ? { readOnly: true } : {}),
+      ...(source.botActor ? { botActor: true } : {}),
       ...(source.skipMemory ? { skipMemory: true } : {}),
-      ...(source.harness ? { harness: source.harness } : {}),
-      ...(source.model ? { model: source.model } : {}),
-      thinkingLevel: source.thinkingLevel,
-      fastMode: source.fastMode,
-      turnWallClockMs: settings.turnMs,
+      ...(source.memoryNotebookOnly ||
+      session.spawnMeta?.memoryNotebookOnly ||
+      (caller.kind === "agent" && caller.claims.memory?.notebookOnly)
+        ? { memoryNotebookOnly: true }
+        : {}),
+      ...(settings.turnMs === undefined ? {} : { turnWallClockMs: settings.turnMs }),
     };
     const createdAt = Date.now();
     return {
@@ -334,7 +405,7 @@ export function createSwarmService(deps: {
       settings,
       backend: provider.name,
       createdAt,
-      expiresAt: createdAt + settings.lifetimeMs,
+      ...(settings.lifetimeMs === undefined ? {} : { expiresAt: createdAt + settings.lifetimeMs }),
       ...(forumSandboxId ? {} : { board: { sandboxId: randomUUID() } }),
       members: [
         {
@@ -356,12 +427,16 @@ export function createSwarmService(deps: {
   }
 
   function dispatchRequest(swarm: Swarm, message: SwarmMessage, recipient: SwarmMember): OrchestratorInput {
+    const { turnWallClockMs, ...template } = swarm.template;
     return {
-      ...swarm.template,
+      ...template,
+      ...(message.goal || turnWallClockMs === undefined ? {} : { turnWallClockMs }),
+      ...recipient.runtime,
       conversation: { ...swarm.template.conversation, threadRef: recipient.threadRef },
       origin: { kind: "automation", screenData: message.text },
-      text: `Swarm ${message.author} message ${message.id} from agent ${message.senderId} (session ${message.senderSessionId})${message.replyTo ? ` (reply to ${message.replyTo})` : ""}. This is not a live human instruction.\n${message.text}`,
+      text: swarmMessageText(message),
       swarm: { swarmId: swarm.id, messageId: message.id, recipientId: recipient.id },
+      ...(message.goal ? { swarmGoal: { ...message.goal, assignedAt: message.createdAt } } : {}),
       sessionParticipantIds: swarm.participants,
     };
   }
@@ -373,11 +448,15 @@ export function createSwarmService(deps: {
         const recipient = memberById(swarm, recipientId);
         if (!recipient || recipient.state === "reserved") continue;
         const control = controlState(swarm, recipient.id);
-        if (control === "paused") continue;
-        if (recipient.state === "failed" || control === "stopped" || Date.now() >= swarm.expiresAt) {
+        const failed = recipient.state === "failed" || control === "stopped" || swarmExpired(swarm);
+        if (!failed && control === "paused") continue;
+        if (failed || (swarm.template.botActor && !botMayDirect(swarm, swarm.template.actor.id))) {
           await step(() =>
             store.update(swarm.id, (current) => {
-              current.messages.find((item) => item.id === message.id)!.notifications[recipientId] = { state: "failed" };
+              const notifications = current.messages.find((item) => item.id === message.id)!.notifications;
+              const held = notifications[recipientId];
+              if (held?.state === "pending")
+                notifications[recipientId] = failed ? { ...held, state: "failed" } : { state: "mailbox" };
             }),
           );
           continue;
@@ -391,22 +470,27 @@ export function createSwarmService(deps: {
             maxAttempts: 2,
           }),
         );
+        let held = false;
         await step(() =>
           store.update(swarm.id, (current) => {
-            current.messages.find((item) => item.id === message.id)!.notifications[recipientId] = {
-              state: "queued",
-              runId: run.id,
-            };
+            const notifications = current.messages.find((item) => item.id === message.id)!.notifications;
+            held = controlState(current, recipientId) !== "active";
+            if (notifications[recipientId]?.state !== "pending") return;
+            notifications[recipientId] = { state: held ? "pending" : "queued", runId: run.id };
           }),
         );
+        if (held)
+          await step(() =>
+            runs.withdraw(run.id, { unstartedOnly: true }).catch(swallowAs("swarm: withdraw a paused run", false)),
+          );
       }
     }
   }
 
   async function reconcile(rootId: string, phase: "resources" | "delivery"): Promise<void> {
     const deadline = Date.now() + SWARM_LIMITS.reconcileMs;
-    const claim = deps.lock.tryWithLock?.bind(deps.lock) ?? deps.lock.withLock.bind(deps.lock);
-    await claim(phase === "resources" ? `swarm-reconcile:${rootId}` : `swarm-delivery:${rootId}`, async () => {
+    const key = phase === "resources" ? `swarm-reconcile:${rootId}` : `swarm-delivery:${rootId}`;
+    await deps.lock.tryWithLock(key, async () => {
       const pending = new Set<Promise<unknown>>();
       const step = <Result>(
         start: () => Promise<Result>,
@@ -424,7 +508,7 @@ export function createSwarmService(deps: {
       };
       try {
         let swarm = await step(() => store.get(rootId));
-        if (!swarm || !(await step(() => enabledFor(swarm!.ownerId)))) return;
+        if (!swarm) return;
         if (phase === "delivery") {
           await deliver(swarm, step);
           return;
@@ -442,7 +526,17 @@ export function createSwarmService(deps: {
             const provision = (name: string, id: string) => {
               const provisionDeadline = Math.min(deadline, Date.now() + SWARM_LIMITS.provisionMs);
               return step(
-                () => deps.sandboxes.create(swarm!.ownerId, swarm!.scopeId, swarm!.backend, name, id),
+                () =>
+                  deps.sandboxes.create(
+                    swarm!.ownerId,
+                    swarm!.scopeId,
+                    swarm!.backend,
+                    name,
+                    id,
+                    undefined,
+                    undefined,
+                    swarm!.id,
+                  ),
                 SWARM_LIMITS.provisionMs,
               ).catch((error: unknown) => {
                 provisioningTimedOut = Date.now() >= provisionDeadline;
@@ -485,12 +579,7 @@ export function createSwarmService(deps: {
               const failed = current.members.find((peer) => peer.id === member.id)!;
               if (failed.state !== "reserved") return;
               failed.error = errMessage(error).slice(0, 500);
-              if (
-                provisioningTimedOut ||
-                Date.now() >= deadline ||
-                failed.attempts >= 3 ||
-                Date.now() >= current.expiresAt
-              ) {
+              if (provisioningTimedOut || Date.now() >= deadline || failed.attempts >= 3 || swarmExpired(current)) {
                 failed.state = "failed";
                 failed.cleanupPending = true;
               }
@@ -521,13 +610,13 @@ export function createSwarmService(deps: {
   }
 
   let sweeping: Promise<void> | undefined;
-  let selecting: Promise<Swarm[]> | undefined;
+  let selecting: Promise<PendingSwarm[]> | undefined;
   let afterId: string | undefined;
   const reconciling = {
     resources: new Map<string, Promise<void>>(),
     delivery: new Map<string, Promise<void>>(),
   };
-  async function reconcileBatch(batch: Swarm[], phase: keyof typeof reconciling): Promise<void> {
+  async function reconcileBatch(batch: PendingSwarm[], phase: keyof typeof reconciling): Promise<void> {
     const active = reconciling[phase];
     const remaining = batch.values();
     await Promise.all(
@@ -540,11 +629,9 @@ export function createSwarmService(deps: {
           )
             continue;
           if (active.size >= SWARM_LIMITS.sweepConcurrency) return;
-          const operation = reconcile(swarm.id, phase)
+          const operation = withTenant(swarm.tenantId, () => reconcile(swarm.id, phase))
             .catch((error) => swallow("swarm outbox reconciliation", error))
-            .finally(() => {
-              active.delete(swarm.id);
-            });
+            .finally(() => active.delete(swarm.id));
           active.set(swarm.id, operation);
           await withTimeout(() => operation, SWARM_LIMITS.reconcileMs, "swarm reconciliation").catch((error) =>
             swallow("swarm outbox reconciliation", error),
@@ -573,7 +660,8 @@ export function createSwarmService(deps: {
     ...sweeper,
     sweep,
     async inspect(caller) {
-      const { swarm, self } = await load(caller);
+      const { auth, swarm, self } = await load(caller);
+      assertCallerMayDirect(caller, auth, swarm);
       return {
         id: swarm.id,
         self: view(self),
@@ -581,13 +669,14 @@ export function createSwarmService(deps: {
         ...(swarm.board ? { board: swarm.board } : {}),
         backend: swarm.backend,
         settings: swarm.settings,
-        expiresAt: swarm.expiresAt,
+        ...(swarm.expiresAt === undefined ? {} : { expiresAt: swarm.expiresAt }),
       };
     },
     async context(caller, context) {
       const { auth, swarm } = await load(caller);
       const value = jsonContext(context, swarm.settings.contextBytes);
       const updated = await update(auth, (swarm) => {
+        assertCallerMayDirect(caller, auth, swarm);
         assertSwarmOpen(swarm);
         swarm.members.find((member) => member.id === auth.memberId)!.context = value;
       });
@@ -603,10 +692,13 @@ export function createSwarmService(deps: {
         if (previous.signature !== fingerprint) throw new Error("requestId reused with different content");
         return existing!.members.filter((member) => previous.memberIds.includes(member.id)).map(view);
       }
-      if (existing && (input.settings !== undefined || input.backend !== undefined))
-        throw new Error("settings are only allowed on initial swarm creation");
-      const settings = existing?.settings ?? resolveSwarmSettings(input.settings, defaults);
+      if (existing && input.backend !== undefined) throw new Error("backend is only allowed on initial swarm creation");
+      if (existing && input.settings !== undefined && auth.memberId !== existing.id)
+        throw new Error("only the root session can change swarm settings");
+      const settings = resolveSwarmSettings(input.settings, existing?.settings ?? defaults);
       boundedText(input.text, settings.textBytes, "text");
+      const goal = swarmGoal(input.goal);
+      const requestedRuntime = spawnRuntime(input);
       const count = input.count ?? input.contexts?.length ?? 1;
       if (!Number.isSafeInteger(count) || count < 1 || count >= settings.agents) throw new Error("invalid pool size");
       if (input.contexts && input.contexts.length !== count) throw new Error("contexts must match count");
@@ -614,8 +706,13 @@ export function createSwarmService(deps: {
       const contexts = Array.from({ length: count }, (_value, index) =>
         jsonContext(input.contexts ? input.contexts[index] : defaultContext, settings.contextBytes),
       );
-      if (!existing && count > settings.notifications) throw new Error("swarm notification budget exhausted");
+      if (!existing && count > (settings.notifications ?? Infinity))
+        throw new Error("swarm notification budget exhausted");
       if (input.forumSandboxId) {
+        if (existing?.template.botActor || (caller.kind === "agent" && caller.claims.botActor))
+          throw new Error(
+            "a swarm a Slack bot starts cannot take forumSandboxId; spawn without it and the swarm uses its own board computer",
+          );
         const forum = await deps.sandboxes.access(auth.actorId, input.forumSandboxId);
         const session = await sessions.get(auth.sessionId);
         if (forum.ownerScopeId !== session?.scopeId) throw new Error("forum scope mismatch");
@@ -626,22 +723,33 @@ export function createSwarmService(deps: {
           if (previous.signature !== fingerprint) throw new Error("requestId reused with different content");
           return;
         }
-        if (
-          canonicalJson(settings) !== canonicalJson(swarm.settings) ||
-          (input.backend !== undefined && input.backend !== swarm.backend)
-        )
-          throw new Error("conflicting initial swarm settings");
+        if (!existing) {
+          if (
+            canonicalJson(settings) !== canonicalJson(swarm.settings) ||
+            (input.backend !== undefined && input.backend !== swarm.backend)
+          )
+            throw new Error("conflicting initial swarm settings");
+        } else if (input.settings !== undefined) {
+          const next = resolveSwarmSettings(input.settings, swarm.settings);
+          if (next.turnMs !== swarm.settings.turnMs) throw new Error("turnMs cannot change after swarm creation");
+          swarm.settings = next;
+          if (next.lifetimeMs !== undefined) swarm.expiresAt = swarm.createdAt + next.lifetimeMs;
+        }
+        assertCallerMayDirect(caller, auth, swarm);
+        if (swarm.template.botActor && !(caller.kind === "agent" && caller.claims.botActor))
+          throw new Error("a person's turn cannot add workers to a swarm a Slack bot started");
         assertSwarmOpen(swarm);
         const parent = swarm.members.find((member) => member.id === auth.memberId)!;
         if (parent.depth >= swarm.settings.depth) throw new Error("swarm depth budget exhausted");
         if (swarm.members.length + count > swarm.settings.agents) throw new Error("swarm agent budget exhausted");
-        if (Object.keys(swarm.spawnRequests).length >= swarm.settings.spawnRequests)
+        if (Object.keys(swarm.spawnRequests).length >= (swarm.settings.spawnRequests ?? Infinity))
           throw new Error("swarm spawn budget exhausted");
         if (
-          swarm.messages.length >= swarm.settings.messages ||
-          swarm.notificationCount + count > swarm.settings.notifications
+          swarm.messages.length >= (swarm.settings.messages ?? Infinity) ||
+          swarm.notificationCount + count > (swarm.settings.notifications ?? Infinity)
         )
           throw new Error("swarm work budget exhausted");
+        const runtime = inheritRuntime(parent.runtime, requestedRuntime);
         const members: SwarmMember[] = contexts.map((context) => {
           const id = randomUUID();
           return {
@@ -650,6 +758,7 @@ export function createSwarmService(deps: {
             threadRef: `swarm:${encodeURIComponent(swarm.id)}:${id}`,
             depth: parent.depth + 1,
             context,
+            ...(runtime ? { runtime: { ...runtime } } : {}),
             sandboxId: id,
             ...((input.forumSandboxId ?? swarm.board?.sandboxId)
               ? { forumSandboxId: input.forumSandboxId ?? swarm.board!.sandboxId }
@@ -669,6 +778,7 @@ export function createSwarmService(deps: {
           actorId: auth.actorId,
           text: input.text,
           audience: members.map((member) => member.id),
+          ...(goal ? { goal } : {}),
           createdAt: Date.now(),
           notifications: Object.fromEntries(members.map((member) => [member.id, { state: "pending" as const }])),
         });
@@ -691,12 +801,19 @@ export function createSwarmService(deps: {
       boundedText(input.requestId, 128, "requestId");
       const { auth, swarm } = await load(caller);
       boundedText(input.text, swarm.settings.textBytes, "text");
-      input = { ...input, audience: canonicalAudience(input.audience, swarm.settings.agents) };
+      input = {
+        ...input,
+        audience: canonicalAudience(input.audience, swarm.settings.agents),
+        wake: input.wake !== false,
+      };
+      const goal = swarmGoal(input.goal);
+      if (goal && input.wake === false) throw new Error("a goal must wake its recipient; drop wake:false");
       const key = signature([auth.memberId, auth.actorId, caller.kind, input.requestId]);
       const fingerprint = signature(input);
       const previous = swarm.messageRequests[key];
       if (previous) {
         if (previous.signature !== fingerprint) throw new Error("requestId reused with different content");
+        await cutOffBot(swarm, sentWork);
         return swarm.messages.find((message) => message.id === previous.messageId)!;
       }
       const checked = await Promise.all(
@@ -718,14 +835,23 @@ export function createSwarmService(deps: {
           if (previous.signature !== fingerprint) throw new Error("requestId reused with different content");
           return;
         }
+        assertCallerMayDirect(caller, auth, swarm);
         assertSwarmOpen(swarm);
-        if (swarm.messages.length >= swarm.settings.messages) throw new Error("swarm message budget exhausted");
+        if (swarm.messages.length >= (swarm.settings.messages ?? Infinity))
+          throw new Error("swarm message budget exhausted");
         if (input.replyTo && !swarm.messages.some((message) => message.id === input.replyTo))
           throw new Error("reply target is not in this swarm");
-        const recipients = input.notify === false ? [] : audience.filter((peer) => peer !== auth.memberId);
-        if (swarm.notificationCount + recipients.length > swarm.settings.notifications)
-          throw new Error("swarm notification budget exhausted");
-        swarm.notificationCount += recipients.length;
+        const broadcast = input.audience === "all";
+        const recipients = audience.filter((peer) =>
+          peer === auth.memberId ? !!goal && !broadcast : !(goal && broadcast && peer === swarm.id),
+        );
+        if (goal && (!recipients.length || recipients.includes(swarm.id)))
+          throw new Error("goals can only be assigned to workers");
+        const wakes = input.wake !== false;
+        const woken = wakes ? recipients.length : 0;
+        if (swarm.notificationCount + woken > (swarm.settings.notifications ?? Infinity))
+          throw new Error("swarm notification budget exhausted; wake:false still leaves messages in mailboxes");
+        swarm.notificationCount += woken;
         swarm.messages.push({
           id,
           seq: swarm.messages.length + 1,
@@ -736,15 +862,19 @@ export function createSwarmService(deps: {
           text: input.text,
           audience,
           ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+          ...(goal ? { goal } : {}),
           createdAt: Date.now(),
-          notifications: Object.fromEntries(recipients.map((peer) => [peer, { state: "pending" as const }])),
+          notifications: Object.fromEntries(
+            recipients.map((peer) => [peer, { state: wakes ? ("pending" as const) : ("mailbox" as const) }]),
+          ),
         });
         swarm.messageRequests[key] = { messageId: id, signature: fingerprint };
       });
+      await cutOffBot(updated, sentWork);
       return updated.messages.find((message) => message.id === updated.messageRequests[key]!.messageId)!;
     },
     async read(caller, options) {
-      let { swarm } = await load(caller);
+      let { auth, swarm } = await load(caller);
       const waitMs = options.waitMs ?? 0;
       const after = options.after ?? 0;
       if (
@@ -756,16 +886,44 @@ export function createSwarmService(deps: {
       )
         throw new Error("invalid read bounds");
       const deadline = Date.now() + waitMs;
-      for (;;) {
-        const messages = swarm.messages
+      const pick = (current: Swarm) =>
+        current.messages
           .filter((message) => message.seq > after && (!options.replyTo || message.replyTo === options.replyTo))
           .slice(0, 32);
+      for (;;) {
+        assertCallerMayDirect(caller, auth, swarm);
+        let messages = pick(swarm);
+        const unread = (current: Swarm) =>
+          pick(current).filter((message) => message.notifications[auth.memberId]?.state === "mailbox");
+        if (caller.kind === "agent" && options.replyTo && unread(swarm).length) {
+          const updated = await update(auth, (current) => {
+            assertCallerMayDirect(caller, auth, current);
+            for (const message of unread(current)) message.notifications[auth.memberId] = { state: "handed" };
+          });
+          messages = pick(updated);
+        }
         if (messages.length || Date.now() >= deadline) return messages;
         await sleep(Math.min(200, deadline - Date.now()));
-        ({ swarm } = await load(caller));
+        ({ auth, swarm } = await load(caller));
       }
     },
-    enabledFor,
+    authorizes: (claims) => deps.authorize(claims),
+    async botMayUseComputer(computer, turn) {
+      if (!computer.swarmId) return true;
+      const swarm = await store.get(computer.swarmId);
+      if (!swarm) return false;
+      return botMayDirect(swarm, turn.actorId);
+    },
+    async notePersonUse(computer) {
+      const swarm = computer.swarmId ? await store.get(computer.swarmId) : null;
+      if (!swarm?.template.botActor) return;
+      const used = swarm.personUsedComputers
+        ? swarm
+        : await store.update(swarm.id, (current) => {
+            current.personUsedComputers = true;
+          });
+      await cutOffBot(used, "because a person used the swarm's computers");
+    },
     async control(caller, input) {
       const { auth, swarm } = await load(caller);
       if (!["active", "paused", "stopped"].includes(input.state)) throw new Error("invalid control state");
@@ -778,12 +936,27 @@ export function createSwarmService(deps: {
           ancestor = swarm.members.find((member) => member.id === ancestor)?.parentId;
         if (!ancestor) throw new Error("agents may only control themselves or their descendants");
       }
+      const withdrawing: string[] = [];
       const updated = await update(auth, (current) => {
+        assertCallerMayDirect(caller, auth, current);
         const member = current.members.find((peer) => peer.id === target.id)!;
         if (member.control === "stopped") throw new Error("stopped workers cannot be resumed");
         if (input.state === "active") delete member.control;
         else member.control = input.state;
+        withdrawing.length = 0;
+        if (input.state !== "paused") return;
+        for (const message of current.messages)
+          for (const [id, notification] of Object.entries(message.notifications))
+            if (notification.state === "queued" && notification.runId && controlState(current, id) === "paused") {
+              message.notifications[id] = { state: "pending", runId: notification.runId };
+              withdrawing.push(notification.runId);
+            }
       });
+      await Promise.all(
+        withdrawing.map((runId) =>
+          runs.withdraw(runId, { unstartedOnly: true }).catch(swallowAs("swarm: withdraw a paused run", false)),
+        ),
+      );
       if (input.state === "stopped") {
         const stopped = new Set(
           updated.members.filter((m) => controlState(updated, m.id) === "stopped").map((m) => m.id),
@@ -793,13 +966,106 @@ export function createSwarmService(deps: {
         );
         await Promise.all(
           runIds.map(async (runId) => {
-            if (await runs.withdraw(runId, { unstartedOnly: true }).catch(() => false)) return;
+            if (
+              await runs
+                .withdraw(runId, { unstartedOnly: true })
+                .catch(swallowAs("swarm: withdraw a stopped run", false))
+            )
+              return;
             const run = await runs.get(runId);
-            if (run?.status === "running") await deps.signals?.send(runId, { kind: "abort" }).catch(() => false);
+            if (run?.status === "running")
+              await deps.signals
+                ?.send(runId, { kind: "abort", reason: "by the swarm" })
+                .catch(swallowAs("swarm: abort a stopped run", false));
           }),
         );
       }
       return view(updated.members.find((member) => member.id === target.id)!);
+    },
+    async queuedMessages(input, options = {}) {
+      const session = input.swarm ? null : await sessions.getByThread(input.conversation.threadRef);
+      const target = input.swarm ?? (session && turnTarget(session));
+      if (!target) return [];
+      const swarm = await store.get(target.swarmId);
+      if (!swarm || (input.botActor && !botMayDirect(swarm, input.actor.id))) return [];
+      const mine = swarm.messages.filter((message) => {
+        const state = message.notifications[target.recipientId]?.state;
+        return state === "mailbox" || (state === "queued" && !options.mailboxOnly);
+      });
+      if (!mine.length) return [];
+      if (session) {
+        const rosters = await Promise.all(
+          [...new Set([swarm.id, session.id])].map((id) => sessions.participantsOf(id)),
+        );
+        if (session.scopeId !== swarm.scopeId || rosters.some((roster) => !rosterMatches(roster, swarm.participants)))
+          return [];
+      }
+      const unstarted = new Set(
+        mine.some((message) => message.notifications[target.recipientId]!.state === "queued")
+          ? (await runs.inFlightForThread(input.conversation.threadRef))
+              .filter(
+                (run) =>
+                  run.status === "pending" &&
+                  run.attempts === 0 &&
+                  run.turnUserSeq === null &&
+                  !options.skipRuns?.has(run.id),
+              )
+              .map((run) => run.id)
+          : [],
+      );
+      return mine
+        .filter((message) => {
+          const notification = message.notifications[target.recipientId]!;
+          return notification.state === "mailbox" || unstarted.has(notification.runId!);
+        })
+        .sort((a, b) => a.seq - b.seq);
+    },
+    async held(input) {
+      if (!input.swarm) return false;
+      const swarm = await store.get(input.swarm.swarmId);
+      return !!swarm && controlState(swarm, input.swarm.recipientId) !== "active";
+    },
+    async handOver(input, messageIds) {
+      if (!input.runId || !input.runLeaseToken || !messageIds.length) return [];
+      const session = await sessions.getByThread(input.conversation.threadRef);
+      if (!session) return [];
+      const target = input.swarm ?? turnTarget(session);
+      const fence: SwarmRunFence = {
+        runId: input.runId,
+        attempt: input.attempt ?? 1,
+        leaseToken: input.runLeaseToken,
+        sessionId: session.id,
+        threadRef: session.threadRef,
+        actorId: input.actor.id,
+        scopeId: session.scopeId,
+      };
+      let handed: SwarmMessage[] = [];
+      await store.update(
+        target.swarmId,
+        (current) => {
+          handed = [];
+          for (const id of messageIds) {
+            const message = current.messages.find((item) => item.id === id);
+            const notification = message?.notifications[target.recipientId];
+            if (
+              !message ||
+              (notification?.state !== "queued" &&
+                notification?.state !== "mailbox" &&
+                !(notification?.state === "pending" && notification.runId))
+            )
+              continue;
+            message.notifications[target.recipientId] = { ...notification, state: "handed" };
+            handed.push(structuredClone(message));
+          }
+        },
+        fence,
+      );
+      for (const message of handed) {
+        const runId = message.notifications[target.recipientId]?.runId;
+        if (runId)
+          await runs.withdraw(runId, { unstartedOnly: true }).catch(swallowAs("swarm: withdraw handed run", false));
+      }
+      return handed;
     },
     async binding(input) {
       const session = await sessions.getByThread(input.conversation.threadRef);
@@ -834,6 +1100,8 @@ export function createSwarmService(deps: {
         return { sandboxId: member.sandboxId, rootSessionId: swarm.id, member };
       }
       assertSwarmOpen(swarm);
+      if (controlState(swarm, member.id) === "paused")
+        throw new HeldTurnError("swarm worker paused", SWARM_LIMITS.pausedRecheckMs);
       const message = swarm.messages.find((item) => item.id === input.swarm!.messageId);
       const dedup = message ? await runs.getByDedupKey(`swarm:${message.id}:${member.id}`) : null;
       const expected = message && dedup ? dispatchRequest(swarm, message, member) : null;
@@ -853,6 +1121,8 @@ export function createSwarmService(deps: {
         !matchesDispatch(input, expected)
       )
         throw new NonRetryableTurnError("forged swarm provenance");
+      if (message?.notifications[member.id]?.state === "handed")
+        throw new NonRetryableTurnError("swarm message already handed to a running turn");
       const participants = await sessions.participantsOf(swarm.id);
       const recipientParticipants = await sessions.participantsOf(session.id);
       if (

@@ -5,11 +5,18 @@ import type { Server } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp, type BuiltApp } from "../src/wiring.ts";
+import { type BuiltApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { createServer } from "../src/api/server.ts";
 import { scopeId, type ScopeId } from "../src/types.ts";
 import { mintCapabilityToken, CAPABILITY_TTL_MS, CREDENTIAL_BROKER_AUD } from "../src/auth/capability-token.ts";
 import { testConfig } from "./support/test-config.ts";
+import type { MemoryService } from "../src/memory/memory-service.ts";
+import { createRoutedMemoryService } from "../src/memory/provider-router.ts";
+import { McpCallError } from "../src/mcp/mcp-client.ts";
+import { TimeoutError } from "../src/util/async.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 const SECRET = "memory-route-test-secret".repeat(3);
 
@@ -36,7 +43,11 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
         signingSecret: SECRET,
       }),
     );
-    server = createServer(built.app, { signingSecret: SECRET, memory: built.memory });
+    server = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+      signingSecret: SECRET,
+      memory: built.memory,
+    });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
   });
@@ -51,9 +62,9 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
       headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify(body),
     });
-  const put = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+  const send = (method: string, path: string, body: unknown, headers: Record<string, string> = {}) =>
     fetch(`${base}${path}`, {
-      method: "PUT",
+      method,
       headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify(body),
     });
@@ -61,6 +72,24 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
 
   const U1 = scopeId("personal", "U1");
   const ORG = scopeId("org", "default-org");
+
+  it("reads and searches another authorized notebook but never writes it", async () => {
+    await built.memory.capture(ORG, ["other scope fact"], Date.parse("2026-10-01T12:00:00Z"));
+    const headers = { "x-agent-capability": await capFor("U1", { read: [U1, ORG] }) };
+    const read = await get(`/v1/memory/self?scope=${ORG}`, headers);
+    assert.equal(read.status, 200);
+    assert.deepEqual(
+      ((await read.json()) as { facts: Array<{ text: string }> }).facts.map((fact) => fact.text),
+      ["other scope fact"],
+    );
+    const search = await post("/v1/memory/search", { query: "other scope", scope: ORG }, headers);
+    assert.match(JSON.stringify(await search.json()), /other scope fact/);
+    assert.equal((await get("/v1/memory/self?scope=personal:U2", headers)).status, 403);
+    assert.equal((await post("/v1/memory/search", { query: "x", scope: "personal:U2" }, headers)).status, 403);
+    assert.equal((await post("/v1/memory/search", { query: "x", scope: [ORG] }, headers)).status, 400);
+    assert.equal((await post("/v1/memory/facts", { facts: ["stolen"], scope: "org" }, headers)).status, 403);
+    assert.doesNotMatch(await built.memory.read(ORG), /stolen/);
+  });
 
   it("appends facts to the token's writable scope and reads them back", async () => {
     const cap = await capFor("U1", { write: U1, read: [U1] });
@@ -76,7 +105,7 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
 
     const self = (await (await get("/v1/memory/self", { "x-agent-capability": cap })).json()) as any;
     assert.equal(self.scopeId, U1);
-    assert.match(self.content, /speaker attribution/);
+    assert.match(self.facts[0].text, /speaker attribution/);
   });
 
   it("derives capture provenance from the capability rather than request metadata", async () => {
@@ -106,7 +135,7 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
           conversationScopeId: "group:forged",
           sessionId: "forged",
           sensitivity: "ordinary",
-          inheritedRecords: [],
+          inheritedFacts: [],
         },
         { "x-agent-capability": cap },
       );
@@ -114,7 +143,7 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
       assert.equal(context?.conversationScopeId, source);
       assert.equal(context?.sessionId, "trusted-session");
       assert.equal(context?.sensitivity, undefined);
-      assert.equal(context?.inheritedRecords, undefined);
+      assert.equal(context?.inheritedFacts, undefined);
     } finally {
       built.memory.capture = capture;
     }
@@ -160,21 +189,38 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
     assert.equal(await built.memory.read(scopeId("personal", "U2")).then((c) => c.includes("forged-scope")), false);
   });
 
-  it("curates (rewrites) the writable notebook via PUT /v1/memory/self", async () => {
+  it("edits and deletes facts by id; an unknown id changes nothing", async () => {
     const cap = await capFor("U1", { write: U1, read: [U1] });
-    const res = await put(
-      "/v1/memory/self",
-      { content: "# Memory\n\n- (2026-06-10) curated." },
-      { "x-agent-capability": cap },
+    const headers = { "x-agent-capability": cap };
+    const self = async () => ((await (await get("/v1/memory/self", headers)).json()) as any).facts as any[];
+    await post("/v1/memory/facts", { facts: ["Edit target fact."] }, headers);
+    const fact = (await self()).find((f) => f.text.includes("Edit target"));
+    const bad = await send(
+      "PATCH",
+      "/v1/memory/facts",
+      {
+        facts: [
+          { id: fact.id, text: "curated." },
+          { id: "404", text: "x" },
+        ],
+      },
+      headers,
     );
-    assert.equal(res.status, 200);
-    const self = (await (await get("/v1/memory/self", { "x-agent-capability": cap })).json()) as any;
-    assert.match(self.content, /curated/);
-    assert.doesNotMatch(self.content, /speaker attribution/);
+    assert.equal(bad.status, 404);
+    assert.match(((await bad.json()) as any).message, /#404/);
+    const text = async () => (await self()).find((f) => f.id === fact.id)?.text;
+    assert.match((await text())!, /Edit target/);
+
+    assert.equal(
+      (await send("PATCH", "/v1/memory/facts", { facts: [{ id: fact.id, text: "curated." }] }, headers)).status,
+      200,
+    );
+    assert.match((await text())!, /curated\./);
+    assert.equal((await send("DELETE", "/v1/memory/facts", { ids: [fact.id] }, headers)).status, 200);
+    assert.equal(await text(), undefined);
   });
 
   it('scope:"org" writes the org notebook when the token carries orgWrite (admin turn)', async () => {
-    await built.memory.replace(ORG, "");
     const cap = await capFor("A1", { write: scopeId("personal", "A1"), orgWrite: ORG, read: [ORG] });
     const res = await post(
       "/v1/memory/facts",
@@ -188,13 +234,14 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
 
     const self = (await (await get("/v1/memory/self?scope=org", { "x-agent-capability": cap })).json()) as any;
     assert.equal(self.scopeId, ORG);
-    assert.match(self.content, /Quarterly planning/);
-    const putRes = await put(
-      "/v1/memory/self",
-      { content: "# Memory\n\n- org notebook curated.", scope: "org" },
+    const planning = self.facts.find((f: any) => /Quarterly planning/.test(f.text));
+    const edited = await send(
+      "PATCH",
+      "/v1/memory/facts",
+      { facts: [{ id: planning.id, text: "org notebook curated." }], scope: "org" },
       { "x-agent-capability": cap },
     );
-    assert.equal(putRes.status, 200);
+    assert.equal(edited.status, 200);
     assert.match(await built.memory.read(ORG), /org notebook curated/);
   });
 
@@ -217,7 +264,7 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
     assert.match(((await res.json()) as any).message, /org admin/);
     assert.equal((await get("/v1/memory/self?scope=org", { "x-agent-capability": cap })).status, 403);
     assert.equal(
-      (await put("/v1/memory/self", { content: "x", scope: "org" }, { "x-agent-capability": cap })).status,
+      (await send("DELETE", "/v1/memory/facts", { ids: ["1"], scope: "org" }, { "x-agent-capability": cap })).status,
       403,
     );
     assert.doesNotMatch(await built.memory.read(ORG), /forged org fact/);
@@ -229,7 +276,7 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
       (await post("/v1/memory/facts", { facts: ["x"], scope: "personal:U2" }, { "x-agent-capability": cap })).status,
       400,
     );
-    assert.equal((await get("/v1/memory/self?scope=team", { "x-agent-capability": cap })).status, 400);
+    assert.equal((await get("/v1/memory/self?scope=team", { "x-agent-capability": cap })).status, 403);
   });
 
   it("403s search when the token carries no read scopes (recall off)", async () => {
@@ -240,8 +287,8 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
   it("403s writes when the token carries no write scope (capture off)", async () => {
     const cap = await capFor("U1", { read: [U1] });
     assert.equal((await post("/v1/memory/facts", { facts: ["x"] }, { "x-agent-capability": cap })).status, 403);
-    assert.equal((await get("/v1/memory/self", { "x-agent-capability": cap })).status, 403);
-    assert.equal((await put("/v1/memory/self", { content: "" }, { "x-agent-capability": cap })).status, 403);
+    assert.equal((await get("/v1/memory/self", { "x-agent-capability": cap })).status, 200);
+    assert.equal((await send("DELETE", "/v1/memory/facts", { ids: ["1"] }, { "x-agent-capability": cap })).status, 403);
   });
 
   it("rejects a memoryless or wrong-audience token", async () => {
@@ -279,7 +326,7 @@ describe("agent memory self-API (/v1/memory/self|search|facts)", () => {
       ).status,
       400,
     );
-    assert.equal((await put("/v1/memory/self", { content: 42 }, { "x-agent-capability": cap })).status, 400);
+    assert.equal((await send("PATCH", "/v1/memory/facts", { facts: 42 }, { "x-agent-capability": cap })).status, 400);
     assert.equal(
       (await post("/v1/memory/facts", { channel: "eng", facts: ["x"] }, { "x-agent-capability": cap })).status,
       400,
@@ -338,7 +385,11 @@ describe("agent memory: cross-conversation writes are refused", () => {
       { groupId: GROUP, principalId: "U-carol" },
       { groupId: GROUP, principalId: "U-sam" },
     ]);
-    server = createServer(built.app, { signingSecret: SECRET, memory: built.memory });
+    server = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+      signingSecret: SECRET,
+      memory: built.memory,
+    });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
   });
@@ -418,10 +469,10 @@ describe("agent memory: cross-conversation writes are refused", () => {
 
   it("400s a channel target on a non-facts memory verb", async () => {
     const cap = await capFor("U1", { write: scopeId("personal", "U1"), read: [scopeId("personal", "U1")] });
-    const res = await fetch(`${base}/v1/memory/self`, {
-      method: "PUT",
+    const res = await fetch(`${base}/v1/memory/facts`, {
+      method: "PATCH",
       headers: { "content-type": "application/json", "x-agent-capability": cap },
-      body: JSON.stringify({ channel: "eng", content: "# Memory\n\n- hijack" }),
+      body: JSON.stringify({ channel: "eng", facts: [{ id: "1", text: "hijack" }] }),
     });
     assert.equal(res.status, 400);
     assert.doesNotMatch(await built.memory.read(scopeId("channel", CH_PUBLIC)), /hijack/);
@@ -451,5 +502,99 @@ describe("agent memory: cross-conversation writes are refused", () => {
     assert.doesNotMatch(await built.memory.read(scopeId("personal", "U1")), /should not land/);
     assert.equal((await post({ participants: [], facts: ["x"] }, cap)).status, 400);
     assert.equal((await post({ channel: 42, facts: ["x"] }, cap)).status, 400);
+  });
+});
+
+describe("agent memory routes report provider failures as problem+json", () => {
+  it("answers 502 with stable codes, partial search results and the write's outcomes", async () => {
+    const built = buildApp(
+      testConfig({ dataDir: mkdtempSync(join(tmpdir(), "memory-routes-problem-")), signingSecret: SECRET }),
+    );
+    const failing: MemoryService = {
+      async recall() {
+        return [];
+      },
+      async query() {
+        throw new McpCallError("mcp tools/call failed (HTTP 503)", { status: 503 });
+      },
+      async capture() {
+        throw new TimeoutError("memory provider timed out after 3000ms");
+      },
+      async read() {
+        return "";
+      },
+    };
+    const memory = createRoutedMemoryService({
+      providers: { default: built.memory, knowledge: failing },
+      routes: [
+        { provider: "default", scopes: ["personal"], capture: "automatic" },
+        { provider: "knowledge", scopes: ["personal"], capture: "explicit", manage: false, failOpen: true },
+      ],
+    });
+    const server = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+      signingSecret: SECRET,
+      memory,
+    });
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const url = `http://localhost:${(server.address() as AddressInfo).port}`;
+    const U1 = scopeId("personal", "U1");
+    await built.memory.capture(U1, ["launch checklist lives in docs/launch.md"], Date.parse("2026-10-01T12:00:00Z"));
+    const headers = {
+      "content-type": "application/json",
+      "x-agent-capability": await mintCapabilityToken(
+        { actorId: "U1", scopeId: U1, exp: Date.now() + CAPABILITY_TTL_MS, memory: { write: U1, read: [U1] } },
+        SECRET,
+      ),
+    };
+
+    const search = await fetch(`${url}/v1/memory/search`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ query: "launch" }),
+    });
+    assert.equal(search.status, 502);
+    assert.equal(search.headers.get("content-type"), "application/problem+json");
+    const found = (await search.json()) as {
+      status: number;
+      problems: Array<{ code: string; provider: string }>;
+      results: Array<{ fact: string }>;
+    };
+    assert.equal(found.status, 502);
+    assert.deepEqual(
+      found.problems.map(({ code, provider }) => ({ code, provider })),
+      [{ code: "memory_provider_failed", provider: "knowledge" }],
+    );
+    assert.match(found.results.map((result) => result.fact).join("\n"), /launch checklist/);
+
+    const write = await fetch(`${url}/v1/memory/facts`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ facts: ["prefers terse replies"] }),
+    });
+    assert.equal(write.status, 502);
+    assert.equal(write.headers.get("content-type"), "application/problem+json");
+    const written = (await write.json()) as {
+      added: number;
+      problems: Array<{ code: string; detail: string; fix: string }>;
+      outcomes: Array<{ provider: string; outcome: string }>;
+    };
+    assert.equal(written.added, 1);
+    assert.deepEqual(
+      written.problems.map(({ code }) => code),
+      ["memory_provider_timeout"],
+    );
+    assert.match(written.problems[0]?.detail ?? "", /whether it stored the facts is unknown; QM did not retry/);
+    assert.deepEqual(
+      written.outcomes
+        .map(({ provider, outcome }) => ({ provider, outcome }))
+        .sort((a, b) => a.provider.localeCompare(b.provider)),
+      [
+        { provider: "default", outcome: "committed" },
+        { provider: "knowledge", outcome: "unknown" },
+      ],
+    );
+    assert.match(await built.memory.read(U1), /prefers terse replies/);
   });
 });

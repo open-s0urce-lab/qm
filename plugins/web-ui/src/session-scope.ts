@@ -1,13 +1,10 @@
-import { sessionStatusMark } from "./session-status.ts";
-import type { CoreSession } from "./core-bridge.ts";
 import { html, nothing, type TemplateResult } from "lit";
 import { ArrowUpLeft, Box, Brain, Clock3, Ellipsis, Files, GitFork, KeyRound, Rocket } from "lucide";
 import { api } from "./core-bridge";
-import { closeFormMenus, icon, toggleFormMenu } from "./ui";
+import { closeFormMenus, toggleFormMenu } from "./ui";
+import { icon } from "./icons";
 import { tip } from "./tooltip";
 
-/** A session's context carried into the crons/files/memory views so the whole
- * view stays scoped to that project and keeps the session top bar. */
 export interface ScopedSessionInfo {
   scopeId: string;
   sessionId: string | null;
@@ -54,8 +51,6 @@ const TOOL_COUNTERS: Partial<Record<SessionTool, (scope: string) => Promise<numb
   },
 };
 
-/** Cached count of a tool's items in a scope; kicks off a refresh and calls
- * onReady when a fresh count lands. Tools without a counter return null. */
 export function scopeToolCount(tool: SessionTool, scope: string, onReady: () => void): number | null {
   const counter = TOOL_COUNTERS[tool];
   if (!counter || !scope) return null;
@@ -78,7 +73,6 @@ export function scopeToolCount(tool: SessionTool, scope: string, onReady: () => 
 export type SessionTool = "crons" | "files" | "memory" | "apps" | "skills" | "keychain";
 
 export interface SessionTopbarOpts {
-  status?: CoreSession["status"];
   sessionId?: string | null;
   crumb: string | null;
   title: string;
@@ -86,6 +80,7 @@ export interface SessionTopbarOpts {
   toolCount?: ((tool: SessionTool) => number | null) | null;
   parent?: { title: string; onClick: () => void } | null;
   fork?: { title: string; onClick?: (() => void) | null } | null;
+  persona?: TemplateResult | typeof nothing;
   onTitle?: (() => void) | null;
   onCrumb?: (() => void) | null;
   onTool: (tool: SessionTool) => void;
@@ -125,6 +120,7 @@ export function sessionTopbarTpl(o: SessionTopbarOpts): TemplateResult {
           </button>`
         : nothing
     }
+    ${o.persona ?? nothing}
   `;
   const tool = (t: SessionTool, glyph: Parameters<typeof icon>[0], hint: string) => {
     const count = t === "crons" || t === "apps" ? (o.toolCount?.(t) ?? null) : null;
@@ -181,7 +177,6 @@ export function sessionTopbarTpl(o: SessionTopbarOpts): TemplateResult {
             </button>`
           : html`<div class="session-heading">${heading}</div>`
       }
-      ${sessionStatusMark(o.status)}
       <div class="topbar-actions session-tools">
         ${tool("crons", Clock3, "Crons")} ${tool("apps", Rocket, "Apps")} ${tool("files", Files, "Files")}
         ${tool("skills", Box, "Skills")} ${tool("memory", Brain, "Memory")}
@@ -214,8 +209,6 @@ export function openProjectPage(scopeId: string): void {
   void import("./contexts").then(({ openProjectDetail }) => openProjectDetail(scopeId));
 }
 
-/** Top bar for the scoped crons/files/memory views: same bar, title links back
- * to the session, tools swap views while keeping the scope. */
 export function scopedViewTopbar(current: SessionTool, redraw: () => void): TemplateResult | typeof nothing {
   const active = scopedSession.active;
   if (!active) return nothing;

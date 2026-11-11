@@ -3,12 +3,16 @@ import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
-import { buildApp, type BuiltApp } from "../src/wiring.ts";
+import { type BuiltApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { createServer } from "../src/api/server.ts";
-import { scopeId, type TurnRequest, type SessionStatus } from "../src/types.ts";
+import { scopeId, type TurnRequest } from "../src/types.ts";
 import { startSession } from "../src/api/start-session.ts";
 import { mintCapabilityToken, CAPABILITY_TTL_MS, CONTROL_PLANE_AUD } from "../src/auth/capability-token.ts";
 import { testConfig } from "./support/test-config.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
+import type { Item } from "../src/sessions/items.ts";
 
 const SECRET = "agent-conversations-secret".repeat(2);
 
@@ -41,6 +45,7 @@ describe("agent conversations self-API", async () => {
   before(async () => {
     built = buildApp(testConfig({ signingSecret: SECRET }));
     server = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
       portalUrl: "https://portal.example/",
       sessions: built.sessions,
@@ -57,66 +62,15 @@ describe("agent conversations self-API", async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it("sets, replaces, lists and clears a shared session status", async () => {
-    const token = await capFor("U1");
-    await built.sessions.addParticipant(mineId, "U3");
-    for (const status of [{ emoji: "✅", text: "PR merged" }, { emoji: "🚀", text: "Live in production" }, null]) {
-      const res = await post(`/v1/conversations/${mineId}`, { status }, token);
-      assert.equal(res.status, 200);
-      assert.deepEqual(
-        ((await res.json()) as { conversation: { status: SessionStatus | null } }).conversation.status,
-        status,
-      );
-      assert.deepEqual((await built.app.getSessionForViewer(mineId, "U3"))?.session.status ?? null, status);
-      const list = await get("/v1/conversations", token);
-      assert.deepEqual(
-        (
-          (await list.json()) as { conversations: Array<{ id: string; status: SessionStatus | null }> }
-        ).conversations.find((s) => s.id === mineId)?.status ?? null,
-        status,
-      );
-    }
-  });
-
-  it("rejects malformed status and unauthorized status updates", async () => {
-    const token = await capFor("U1");
-    for (const status of [
-      {},
-      { emoji: "abc", text: "Merged" },
-      { emoji: "✅🚀", text: "Merged" },
-      { emoji: "✅", text: " " },
-      { emoji: "✅", text: "x".repeat(201) },
-      { emoji: "✅", text: "a\u0000b" },
-      "merged",
-    ]) {
-      assert.equal((await post(`/v1/conversations/${mineId}`, { status }, token)).status, 400);
-    }
-    assert.equal(
-      (await post(`/v1/conversations/${theirsId}`, { status: { emoji: "✅", text: "Merged" } }, token)).status,
-      404,
-    );
-    assert.equal((await post(`/v1/conversations/${mineId}`, { status: null })).status, 401);
-  });
-
-  it("refuses conversation status from Slack turns while other updates still apply", async () => {
-    const slack = await mintCapabilityToken(
-      {
-        actorId: "U1",
-        scopeId: scopeId("personal", "U1"),
-        aud: CONTROL_PLANE_AUD,
-        exp: Date.now() + CAPABILITY_TTL_MS,
-        liveActor: true,
-        surface: "slack",
-      },
-      SECRET,
-    );
-    const before = (await built.app.getSessionForViewer(mineId, "U1"))?.session.status ?? null;
-    const refused = await post(`/v1/conversations/${mineId}`, { status: { emoji: "👍", text: "Cleared" } }, slack);
-    assert.equal(refused.status, 403);
-    assert.deepEqual((await built.app.getSessionForViewer(mineId, "U1"))?.session.status ?? null, before);
-    const renamed = await post(`/v1/conversations/${mineId}`, { title: "Launch plan" }, slack);
-    assert.equal(renamed.status, 200);
-    assert.equal(((await renamed.json()) as { conversation: { title: string } }).conversation.title, "Launch plan");
+  it("web conversations go unread on an agent reply until read; other threads never do", async () => {
+    const unread = async (id: string) => (await built.app.listSessions("U1")).find((s) => s.id === id)?.unread === true;
+    assert.equal(await unread(mineId), true);
+    await built.app.updateSession(mineId, "U1", { readAt: Date.now() });
+    assert.equal(await unread(mineId), false);
+    await built.app.updateSession(mineId, "U1", { readAt: 0 });
+    assert.equal(await unread(mineId), true);
+    const slackId = (await built.app.turn(dm("U1", "from slack", "dm:D1")))!.sessionId!;
+    assert.equal(await unread(slackId), false);
   });
 
   it("new sessions start clean with only the seed text", async () => {
@@ -131,10 +85,56 @@ describe("agent conversations self-API", async () => {
     const [run] = await built.runs.inFlightForThread(out.session.threadRef);
     assert.equal(run?.request.text, "investigate the flaky test");
     assert.equal(run?.request.surface, "web");
-    const entries = await built.sessions.getEntries(out.session.id);
-    assert.ok(!entries.some((e) => JSON.stringify(e.payload).includes("plan the launch")));
+    const entries = await built.sessions.getItems(out.session.id);
+    assert.ok(!entries.some((e) => e.text?.includes("plan the launch")));
     const listed = await built.app.listSessions("U1");
     assert.ok(listed.some((s) => s.id === out.session.id));
+  });
+
+  it("new sessions and forks seeded by a person's turn keep that person's origin and provenance", async () => {
+    const source = await built.runs.list({ threadRef: "web:U1:c1", limit: 1 }).then(([run]) => run);
+    const provenance = {
+      origin: { kind: "human" as const, messageTs: "1700000000.000100" },
+      sessionSenderId: mineId,
+      ...(source ? { delegatingRunId: source.id } : {}),
+    };
+    for (const extra of [{}, { forkOf: mineId }]) {
+      const out = await startSession(built.app, built.sessions, "U1", {
+        scopeId: scopeId("personal", "U1"),
+        text: "follow up on the launch",
+        ...extra,
+        ...provenance,
+      });
+      assert.ok("session" in out);
+      const [run] = await built.runs.inFlightForThread(out.session.threadRef);
+      assert.deepEqual(run?.request.origin, { kind: "human" });
+      assert.equal(run?.request.sessionSenderId, mineId);
+      assert.equal(run?.request.delegatingRunId, source?.id);
+    }
+  });
+
+  it("a blank fork starts no turn", async () => {
+    const out = await startSession(built.app, built.sessions, "U1", {
+      scopeId: scopeId("personal", "U1"),
+      forkOf: mineId,
+      origin: { kind: "human" },
+      sessionSenderId: mineId,
+    });
+    assert.ok("session" in out);
+    assert.deepEqual(await built.runs.inFlightForThread(out.session.threadRef), []);
+  });
+
+  it("spawned provenance fields stay out of public turns", async () => {
+    await built.app.turn({
+      ...dm("U1", "pretend", "web:U1:c9"),
+      sessionSenderId: mineId,
+      delegatingRunId: "run-forged",
+      async: true,
+    });
+    const [run] = await built.runs.inFlightForThread("web:U1:c9");
+    assert.ok(run);
+    assert.equal(run.request.sessionSenderId, undefined);
+    assert.equal(run.request.delegatingRunId, undefined);
   });
 
   it("new sessions in a channel seed their turn on that channel", async () => {
@@ -235,23 +235,18 @@ describe("agent conversations self-API", async () => {
     const token = await capFor("U1");
     const bounded = await get(`/v1/conversations/${mineId}`, token);
     assert.equal(bounded.status, 200);
-    const boundedBody = (await bounded.json()) as {
-      entries: Array<{ type: string; payload: { text?: string } }>;
-      earlierEntries?: number;
-    };
-    assert.ok(!boundedBody.entries.some((entry) => entry.payload.text === "plan the launch"));
-    assert.ok(boundedBody.entries.some((entry) => entry.payload.text === "launch question 21"));
-    assert.ok((boundedBody.earlierEntries ?? 0) > 0);
+    const boundedBody = (await bounded.json()) as { items: Item[]; earlierItems?: number };
+    assert.ok(!boundedBody.items.some((item) => item.text === "plan the launch"));
+    assert.ok(boundedBody.items.some((item) => item.text === "launch question 21"));
+    assert.ok((boundedBody.earlierItems ?? 0) > 0);
 
     const tail = await get(`/v1/conversations/${mineId}?tailTurns=1`, token);
     assert.equal(tail.status, 200);
-    const tailBody = (await tail.json()) as {
-      entries: Array<{ type: string; payload: { text?: string } }>;
-      earlierEntries?: number;
-    };
-    assert.ok(tailBody.entries.some((entry) => entry.payload.text === "launch question 21"));
-    assert.ok(!tailBody.entries.some((entry) => entry.payload.text === "launch question 20"));
-    assert.ok((tailBody.earlierEntries ?? 0) > 0);
+    const tailBody = (await tail.json()) as { items: Item[]; earlierItems?: number };
+    assert.ok(tailBody.items.some((item) => item.text === "launch question 21"));
+    assert.ok(!tailBody.items.some((item) => item.text === "launch question 20"));
+    assert.ok(tailBody.items.every((item) => Object.values(item).every((value) => value !== null)));
+    assert.ok((tailBody.earlierItems ?? 0) > 0);
     assert.equal((await get(`/v1/conversations/${mineId}?sinceSeq=0`, token)).status, 400);
   });
 
@@ -262,8 +257,8 @@ describe("agent conversations self-API", async () => {
     });
     assert.ok("session" in out);
     assert.notEqual(out.session.id, mineId);
-    const entries = await built.sessions.getEntries(out.session.id);
-    assert.ok(entries.some((e) => JSON.stringify(e.payload).includes("plan the launch")));
+    const entries = await built.sessions.getItems(out.session.id);
+    assert.ok(entries.some((e) => e.text?.includes("plan the launch")));
     assert.ok((await built.app.listSessions("U1")).some((s) => s.id === out.session.id));
   });
 
@@ -278,6 +273,16 @@ describe("agent conversations self-API", async () => {
     assert.equal((await post(`/v1/conversations/${mineId}`, { archived: "yes" }, token)).status, 400);
     assert.equal((await post(`/v1/conversations/${mineId}`, { title: 5 }, token)).status, 400);
     assert.equal((await post(`/v1/conversations/${mineId}`, { color: "red" }, token)).status, 400);
+    assert.equal((await post(`/v1/conversations/${mineId}`, { unread: "no" }, token)).status, 400);
+  });
+
+  it("marks a conversation read and unread", async () => {
+    const token = await capFor("U1");
+    const read = await post(`/v1/conversations/${mineId}`, { unread: false }, token);
+    assert.equal(read.status, 200);
+    assert.equal(((await read.json()) as { conversation: { unread: boolean } }).conversation.unread, false);
+    const back = await post(`/v1/conversations/${mineId}`, { unread: true }, token);
+    assert.equal(((await back.json()) as { conversation: { unread: boolean } }).conversation.unread, true);
   });
 
   it("sets and clears the sidebar color", async () => {

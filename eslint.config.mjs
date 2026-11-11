@@ -2,6 +2,34 @@ import js from "@eslint/js";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 
+const rawErrorRule = {
+  selector: "CallExpression[callee.object.name='console'] > Identifier.arguments[name=/^(e|err|error)$/]",
+  message:
+    "Pass errMessage(e), not the raw error object, to console.* — raw errors can leak response bodies or secrets into logs.",
+};
+
+const rawPipeRule = {
+  selector: "CallExpression[callee.property.name='pipe']:not([arguments.0.callee.object.name='z'])",
+  message:
+    "Relay streams with relayStream() (plugins/chassis/src/http.ts) — a raw .pipe() leaves upstream errors unhandled and crashes the process.",
+};
+
+const noComments = {
+  create(context) {
+    return {
+      Program() {
+        for (const comment of context.sourceCode.getAllComments())
+          if (comment.type !== "Shebang")
+            context.report({
+              loc: comment.loc,
+              message:
+                "Comments are not allowed (AGENTS.md). Delete it; rationale goes in the commit message or PR description.",
+            });
+      },
+    };
+  },
+};
+
 export default tseslint.config(
   {
     ignores: [
@@ -11,7 +39,6 @@ export default tseslint.config(
       "**/dist-web/",
       "data/",
       "deploy/layers/",
-      "docs/",
       "plugins/web-ui/public/",
       ".claude/",
       ".context/",
@@ -21,11 +48,22 @@ export default tseslint.config(
   js.configs.recommended,
   tseslint.configs.recommended,
   {
-    files: ["desktop/preload.cjs", "desktop/workspace-preload.cjs"],
+    files: [
+      "desktop/preload.cjs",
+      "desktop/workspace-preload.cjs",
+      "desktop/permissions-preload.cjs",
+      "desktop/runtime-preload.cjs",
+    ],
     rules: { "@typescript-eslint/no-require-imports": "off" },
   },
   {
-    files: ["desktop/setup.js", "desktop/workspace-preload.cjs"],
+    files: [
+      "desktop/setup.js",
+      "desktop/cursor.js",
+      "desktop/workspace-preload.cjs",
+      "desktop/permissions.js",
+      "desktop/runtime.js",
+    ],
     languageOptions: { globals: globals.browser },
   },
   {
@@ -33,7 +71,14 @@ export default tseslint.config(
     languageOptions: { globals: globals.node },
   },
   {
+    files: ["plugins/web-ui/src/admin/controller.js"],
+    languageOptions: { globals: globals.browser },
+  },
+  {
+    plugins: { qm: { rules: { "no-comments": noComments } } },
+    linterOptions: { noInlineConfig: true },
     rules: {
+      "qm/no-comments": "error",
       "no-empty": ["error", { allowEmptyCatch: false }],
 
       "@typescript-eslint/no-unused-vars": [
@@ -69,14 +114,8 @@ export default tseslint.config(
           message:
             "Read configuration through loadConfig() (src/config.ts) and pass it down — process.env is parsed exactly once at the boundary.",
         },
-        {
-          // Never dump a raw error object to the console: an error can carry HTTP
-          // response bodies, connection strings, or credential material. Wrap it in
-          // errMessage(...) (src/util/errors.ts) so only the message is logged.
-          selector: "CallExpression[callee.object.name='console'] > Identifier.arguments[name=/^(e|err|error)$/]",
-          message:
-            "Pass errMessage(e), not the raw error object, to console.* — raw errors can leak response bodies or secrets into logs.",
-        },
+        rawErrorRule,
+        rawPipeRule,
         {
           selector: "VariableDeclarator[init.name='process'] ObjectPattern Property[key.name='env']",
           message:
@@ -105,18 +144,24 @@ export default tseslint.config(
     },
   },
   {
-    // Same raw-error rule for plugin server code and the src files the env-boundary
-    // block above deliberately skips (local scripts/ and test/ CLIs keep full stacks).
     files: ["plugins/**/*.ts", "src/config.ts", "src/index.ts", "src/runs/worker-main.ts", "src/egress-authz-main.ts"],
     rules: {
-      "no-restricted-syntax": [
-        "error",
-        {
-          selector: "CallExpression[callee.object.name='console'] > Identifier.arguments[name=/^(e|err|error)$/]",
-          message:
-            "Pass errMessage(e), not the raw error object, to console.* — raw errors can leak response bodies or secrets into logs.",
-        },
-      ],
+      "no-restricted-syntax": ["error", rawErrorRule, rawPipeRule],
     },
+  },
+  {
+    files: [
+      "src/api/routes/**/*.ts",
+      "src/loops/**/*.ts",
+      "src/persistence/**/*.ts",
+      "src/runs/**/*.ts",
+      "src/util/event-bus.ts",
+    ],
+    languageOptions: { parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname } },
+    rules: { "@typescript-eslint/no-floating-promises": ["error", { ignoreVoid: false }] },
+  },
+  {
+    files: ["plugins/chassis/src/http.ts"],
+    rules: { "no-restricted-syntax": ["error", rawErrorRule] },
   },
 );

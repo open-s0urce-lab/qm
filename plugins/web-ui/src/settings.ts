@@ -1,16 +1,29 @@
 import "./onboarding-welcome";
 import "./slack-account";
 import { openModelConnectManager, type StatusResponse } from "./model-connect";
-import { api, fetchUiState, putUiState, withBase } from "./core-bridge";
+import {
+  alwaysSteer,
+  api,
+  fetchUiState,
+  pinLatestPrompt,
+  putUiState,
+  setAlwaysSteer,
+  setPinLatestPrompt,
+  withBase,
+} from "./core-bridge";
 import { html, nothing, render, type TemplateResult } from "lit";
-import { Download, ExternalLink, LogOut, Monitor, Moon, ShieldUser, Sun, type IconNode } from "lucide";
-import { icon } from "./ui";
-import { ADMIN_HOME_URL, appState, can, signOut } from "./shell";
-import { sessionsState, setWebOnly } from "./sessions";
-import { errMessage } from "../../chassis/src/errors";
+import { Download, LogOut, Monitor, Moon, Sun, type IconNode } from "lucide";
+import { icon } from "./icons";
+import { appState, can, signOut } from "./shell";
+import { isPlainLeftClick, UI_BASE } from "./deep-link";
+import { brandName } from "./ui";
+import { ADMIN_SECTIONS, VIEW_TITLE, adminMounter, settingsRoute } from "./admin/sections";
+import { sessionsState, setGroupByActivity, setWebOnly } from "./sessions";
+import { errMessage, swallowAs } from "../../chassis/src/errors";
 import { importTheme, isPalette, themeCss, themeTokens, type Palette } from "./theme-import";
+import { answerEmbedder, hasEmbedder, tellEmbedder } from "./embedder";
 
-export type ThemeChoice = "light" | "dark" | "system" | "custom";
+type ThemeChoice = "light" | "dark" | "system" | "custom";
 
 const THEME_KEY = "theme";
 const CUSTOM_THEME_KEY = "theme:custom";
@@ -28,7 +41,7 @@ const THEME_OPTIONS: Array<{ value: ThemeChoice; label: string; glyph: IconNode 
 let settingsHost: HTMLElement | null = null;
 let themeImportError: string | null = null;
 
-export function storedTheme(): ThemeChoice {
+function storedTheme(): ThemeChoice {
   try {
     const stored = localStorage.getItem(THEME_KEY);
     if (stored === "light" || stored === "dark") return stored;
@@ -39,7 +52,7 @@ export function storedTheme(): ThemeChoice {
   return "system";
 }
 
-export function storedCustomTheme(): Palette | null {
+function storedCustomTheme(): Palette | null {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(CUSTOM_THEME_KEY) ?? "null");
     return isPalette(parsed) ? parsed : null;
@@ -57,10 +70,8 @@ function storeCustomTheme(palette: Palette | null): void {
   }
 }
 
-let themeParentOrigin: string | null = null;
-
 function publishTheme(): void {
-  if (!themeParentOrigin) return;
+  if (!hasEmbedder()) return;
   const root = document.documentElement;
   const style = getComputedStyle(root);
   const colors = Object.fromEntries(
@@ -69,7 +80,7 @@ function publishTheme(): void {
       style.getPropertyValue(key).trim(),
     ]),
   );
-  window.parent.postMessage({ type: "qm:theme", dark: root.classList.contains("dark"), colors }, themeParentOrigin);
+  tellEmbedder({ type: "qm:theme", dark: root.classList.contains("dark"), colors });
 }
 
 export function applyTheme(): void {
@@ -95,7 +106,7 @@ export function applyTheme(): void {
   publishTheme();
 }
 
-export function setTheme(choice: ThemeChoice): void {
+function setTheme(choice: ThemeChoice): void {
   themeImportError = null;
   try {
     if (choice === "system") localStorage.removeItem(THEME_KEY);
@@ -107,12 +118,12 @@ export function setTheme(choice: ThemeChoice): void {
   drawSettings();
 }
 
-export function installCustomTheme(palette: Palette): void {
+function installCustomTheme(palette: Palette): void {
   storeCustomTheme(palette);
   setTheme("custom");
 }
 
-export function removeCustomTheme(): void {
+function removeCustomTheme(): void {
   const wasActive = storedTheme() === "custom";
   storeCustomTheme(null);
   setTheme(wasActive ? "system" : storedTheme());
@@ -132,12 +143,7 @@ async function onThemeFileChosen(e: Event): Promise<void> {
 }
 
 export function watchSystemTheme(): void {
-  window.addEventListener("message", (event) => {
-    if (window.parent === window || event.source !== window.parent || event.origin === "null") return;
-    if (event.data?.type !== "qm:theme-request") return;
-    themeParentOrigin = event.origin;
-    publishTheme();
-  });
+  answerEmbedder("qm:theme-request", publishTheme);
   window.addEventListener("storage", (event) => {
     if (event.key === null || event.key === THEME_KEY || event.key === CUSTOM_THEME_KEY) applyTheme();
   });
@@ -260,7 +266,9 @@ function setOpenNewChat(value: boolean): void {
   openNewChatTouched = true;
   openNewChat = value;
   drawSettings();
-  void putUiState(OPEN_NEW_CHAT_KEY, value, Date.now()).catch(() => void 0);
+  void putUiState(OPEN_NEW_CHAT_KEY, value, Date.now()).catch(
+    swallowAs("web-ui: save open-new-chat setting", undefined),
+  );
 }
 
 const OPEN_OPTIONS: Array<{ newChat: boolean; label: string }> = [
@@ -292,6 +300,67 @@ function openBehaviorRow(): TemplateResult {
       </div>
     </div>
   `;
+}
+
+function choiceRow(
+  title: string,
+  note: string,
+  options: Array<{ value: boolean; label: string }>,
+  current: boolean,
+  choose: (value: boolean) => void,
+): TemplateResult {
+  return html`
+    <div class="settings-row">
+      <div class="settings-row-copy">
+        <div class="settings-row-title">${title}</div>
+        <div class="settings-row-note">${note}</div>
+      </div>
+      <div class="settings-choice" role="radiogroup" aria-label=${title}>
+        ${options.map(
+          (option) => html`
+            <button
+              class="settings-choice-option ${current === option.value ? "selected" : ""}"
+              type="button"
+              role="radio"
+              aria-checked=${current === option.value ? "true" : "false"}
+              @click=${() => {
+                choose(option.value);
+                drawSettings();
+              }}
+            >
+              <span>${option.label}</span>
+            </button>
+          `,
+        )}
+      </div>
+    </div>
+  `;
+}
+
+function pinPromptRow(): TemplateResult {
+  return choiceRow(
+    "Pin my last message",
+    "Keeps your latest message at the top of the chat while you scroll its reply.",
+    [
+      { value: true, label: "Pinned" },
+      { value: false, label: "Off" },
+    ],
+    pinLatestPrompt(),
+    setPinLatestPrompt,
+  );
+}
+
+function sendWhileWorkingRow(): TemplateResult {
+  return choiceRow(
+    "Sending while QM is working",
+    "Steer folds your message into the running task instead of waiting for it to finish.",
+    [
+      { value: false, label: "Queue" },
+      { value: true, label: "Steer" },
+    ],
+    alwaysSteer(),
+    setAlwaysSteer,
+  );
 }
 
 const SURFACE_OPTIONS: Array<{ webOnly: boolean; label: string }> = [
@@ -326,6 +395,19 @@ function sidebarSurfaceRow(): TemplateResult {
       </div>
     </div>
   `;
+}
+
+function sidebarGroupingRow(): TemplateResult {
+  return choiceRow(
+    "Sidebar grouping",
+    "By activity lists every conversation newest first instead of under its scope.",
+    [
+      { value: false, label: "By scope" },
+      { value: true, label: "By activity" },
+    ],
+    sessionsState.groupByActivity,
+    setGroupByActivity,
+  );
 }
 
 let aiStatus: StatusResponse | null = null;
@@ -438,20 +520,6 @@ function aiAccountsRow(): TemplateResult {
   `;
 }
 
-function adminRow(): TemplateResult {
-  return html`
-    <div class="settings-row">
-      <div class="settings-row-copy">
-        <div class="settings-row-title">Admin</div>
-        <div class="settings-row-note">Org settings, people, and policy.</div>
-      </div>
-      <a class="btn settings-row-action" href=${ADMIN_HOME_URL}>
-        ${icon(ShieldUser, 15)}<span>Open admin</span>${icon(ExternalLink, 14)}
-      </a>
-    </div>
-  `;
-}
-
 function desktopRow(): TemplateResult {
   return html`
     <div class="settings-row">
@@ -473,7 +541,7 @@ function accountRow(): TemplateResult {
       <div class="settings-row-copy">
         <div class="settings-row-title">Account</div>
         <div class="settings-row-note">
-          ${me?.displayName?.trim() || me?.user || "Not signed in"}${me?.org ? ` · ${me.org}` : ""}
+          ${me?.displayName?.trim() || me?.user || "Not signed in"}${me?.workspace || me?.org ? ` · ${me?.workspace || me?.org}` : ""}
         </div>
       </div>
       <button class="btn settings-row-action" type="button" @click=${() => void signOut()}>
@@ -483,14 +551,88 @@ function accountRow(): TemplateResult {
   `;
 }
 
-function settingsPane(): TemplateResult {
+const SETTINGS_BASE = `${UI_BASE}/settings`;
+
+let adminHost: HTMLElement | null = null;
+let adminView = "";
+
+const PERSONAL_SECTIONS = ["general", "my-spend"];
+
+function settingsSection(): string {
+  const view = settingsRoute(SETTINGS_BASE).view;
+  return can("admin") || PERSONAL_SECTIONS.includes(view) ? view : "general";
+}
+
+function settingsGo(url: string, replace = false): void {
+  history[replace ? "replaceState" : "pushState"](null, "", url);
+  renderSettings();
+}
+
+function followSettingsLink(e: MouseEvent): void {
+  const link = (e.target as Element).closest?.("a[href]") as HTMLAnchorElement | null;
+  if (!link || link.target || !isPlainLeftClick(e) || link.origin !== location.origin) return;
+  if (!link.pathname.startsWith(SETTINGS_BASE)) return;
+  e.preventDefault();
+  settingsGo(link.pathname + link.search);
+}
+
+const mountAdmin = adminMounter({
+  base: SETTINGS_BASE,
+  apiBase: withBase("/api/admin"),
+  org: () => appState.me?.org ?? "",
+  go: settingsGo,
+  host: (view) => {
+    if (view !== adminView || !adminHost) {
+      adminView = view;
+      adminHost = Object.assign(document.createElement("div"), { id: "app-view", className: "admin-app" });
+      adminHost.dataset.subview = view;
+      adminHost.innerHTML = '<div class="admin-main"><div class="admin-inner"></div></div>';
+      drawSettings();
+    }
+    return adminHost.querySelector<HTMLElement>(".admin-inner")!;
+  },
+});
+
+function navItem(view: string, section: string): TemplateResult {
+  const href = view === "general" ? SETTINGS_BASE : `${SETTINGS_BASE}/${encodeURIComponent(view)}`;
+  const active =
+    view === section ||
+    (view === "judgments" && section === "ackemoji") ||
+    (view === "users" && (section === "user" || section === "keychain"));
   return html`
-    <div class="list-page-head">
-      <h1 class="pane-title">Settings</h1>
-    </div>
+    <a
+      class="settings-nav-item ${active ? "active" : ""}"
+      href=${href}
+      aria-current=${active ? "page" : nothing}
+      @click=${(e: MouseEvent) => {
+        if (!isPlainLeftClick(e)) return;
+        e.preventDefault();
+        settingsGo(href);
+      }}
+      >${VIEW_TITLE[view] ?? view}</a
+    >
+  `;
+}
+
+function settingsNav(section: string): TemplateResult {
+  return html`
+    <nav class="settings-nav" aria-label="Settings sections">
+      ${PERSONAL_SECTIONS.map((view) => navItem(view, section))}
+      ${(can("admin") ? ADMIN_SECTIONS : []).map(
+        (group) => html`
+          <div class="settings-nav-label">${group.label}</div>
+          ${group.views.map((view) => navItem(view, section))}
+        `,
+      )}
+    </nav>
+  `;
+}
+
+function generalPane(): TemplateResult {
+  return html`
     <div class="settings-group">
-      ${aiAccountsRow()} ${themeRow()} ${openBehaviorRow()} ${sidebarSurfaceRow()}
-      ${can("admin") ? adminRow() : nothing} ${desktopRow()} ${accountRow()}
+      ${aiAccountsRow()} ${themeRow()} ${openBehaviorRow()} ${pinPromptRow()} ${sendWhileWorkingRow()}
+      ${sidebarSurfaceRow()} ${sidebarGroupingRow()} ${desktopRow()} ${accountRow()}
       <div class="settings-row settings-slack-account">
         <qm-slack-account .user=${`${appState.me?.org}:${appState.me?.user}`}></qm-slack-account>
       </div>
@@ -507,6 +649,28 @@ function settingsPane(): TemplateResult {
   `;
 }
 
+function settingsPane(): TemplateResult {
+  const section = settingsSection();
+  const general = section === "general";
+  return html`
+    <h1 class="settings-page-title">Settings</h1>
+    ${
+      can("admin")
+        ? html`<p class="settings-tip">
+            Tip: the easiest way to change settings is usually to ask ${brandName()} in a DM. It can make the edit for
+            you and confirm what changed.
+          </p>`
+        : nothing
+    }
+    <div class="settings-layout with-nav">
+      ${settingsNav(section)}
+      <div class="settings-content" @click=${followSettingsLink}>
+        ${general ? generalPane() : (adminHost ?? nothing)}
+      </div>
+    </div>
+  `;
+}
+
 function drawSettings(): void {
   if (appState.currentView !== "settings" || !appState.mainEl) return;
   if (!settingsHost || settingsHost.parentElement !== appState.mainEl) {
@@ -518,6 +682,9 @@ function drawSettings(): void {
 }
 
 export function renderSettings(): void {
+  const section = settingsSection();
+  if (section !== settingsRoute(SETTINGS_BASE).view) history.replaceState(null, "", SETTINGS_BASE);
   drawSettings();
+  if (section !== "general") void mountAdmin();
   void loadAiStatus();
 }

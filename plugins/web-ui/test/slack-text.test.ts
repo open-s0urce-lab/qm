@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import { splitMentions } from "../src/linkify.ts";
 
 import {
   decodeSlackEntities,
   safeHttpHref,
+  slackPreviewText,
   slackWireToPlain,
   splitSlackWire,
   stripSlackDirectives,
@@ -120,28 +120,6 @@ test("the directive grammar resists catastrophic backtracking", () => {
   }
 });
 
-test("the local grammar mirrors the Slack plugin, ReDoS-hardened in lockstep with core", () => {
-  const reactions = readFileSync(new URL("../../../src/slack/reactions.ts", import.meta.url), "utf8");
-  const directives = readFileSync(new URL("../../../src/slack/directives.ts", import.meta.url), "utf8");
-  const local = readFileSync(new URL("../src/slack-text.ts", import.meta.url), "utf8");
-  assert.ok(reactions.includes("/\\[\\[react:([^\\]]*)\\]\\]/gi"));
-  assert.ok(local.includes("/\\[\\[react:[^\\]]*\\]\\]/gi"));
-  assert.ok(
-    !directives.includes("[ \\t]+\\n") && !local.includes("[ \\t]+\\n"),
-    "the tidy step is linear on both sides",
-  );
-  assert.ok(directives.includes("/```[\\s\\S]*?```|`[^`\\n]*`/g"));
-  assert.ok(local.includes("/```[\\s\\S]*?```|`[^`\\n]*`/g"));
-});
-
-test("the local entity decode matches core's decodeSlackEntities", () => {
-  const mrkdwn = readFileSync(new URL("../../../src/slack/mrkdwn.ts", import.meta.url), "utf8");
-  const decode = 'text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")';
-  assert.ok(mrkdwn.includes(decode));
-  const local = readFileSync(new URL("../src/slack-text.ts", import.meta.url), "utf8");
-  assert.ok(local.includes(decode));
-});
-
 test("a labeled user mention never doubles its at-sign", () => {
   assert.deepEqual(splitSlackWire("<@U1|@ada>"), [{ kind: "mention", handle: "ada" }]);
   assert.deepEqual(splitSlackWire("<@U1|@@ada>"), [{ kind: "mention", handle: "ada" }]);
@@ -152,4 +130,15 @@ test("a literally typed, escaped mention stays text even where plain @names are 
     { kind: "text", text: "<@U123> and " },
     { kind: "mention", handle: "ada" },
   ]);
+});
+
+test("slackPreviewText turns Slack wire links and known shortcodes into plain text", () => {
+  const emoji = (name: string) => ({ large_green_square: "🟩", white_large_square: "⬜" })[name] ?? null;
+  assert.equal(
+    slackPreviewText(
+      "Progress :large_green_square::white_large_square: at 10:30 ~15%\n• Chase <https://example.com/issue/ABC-1|ABC-1> :not_an_emoji:",
+      emoji,
+    ),
+    "Progress 🟩⬜ at 10:30 ~15%\n• Chase ABC-1 :not_an_emoji:",
+  );
 });

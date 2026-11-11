@@ -1,37 +1,39 @@
-import type { Delivery, ScopeId, SessionEntry } from "../types.ts";
+import type { Delivery, ScopeId } from "../types.ts";
 import type { DeliveryStore } from "./delivery-store.ts";
-import {
-  appendEntryOutsideTurn,
-  entryDeliveryKey,
-  type SessionStore,
-  type TranscriptAppendSessions,
-} from "../sessions/session-store.ts";
-import { messageTag } from "../util/message-tag.ts";
+import type { SessionStore } from "../sessions/session-store.ts";
+import { hasRunningRun, type RunStore } from "../runs/run-store.ts";
+import { isAgentReply, isUserItem, type Item, type NewItem } from "../sessions/items.ts";
+import { turnFailureItem } from "../core/turn-error.ts";
 import { reportFailure, swallow } from "../util/errors.ts";
+import { withTenant } from "../tenants/context.ts";
+import { claimThenBind } from "../tenants/claim.ts";
+import type { SessionStateBus } from "../runs/session-state-bus.ts";
 
 const DEDUPE_SCAN_LIMIT = 200;
 const RECORDED_CACHE_CAP = 1000;
 const WRITE_GIVEUP_MS = 10 * 60_000;
 
-type WebTranscriptSessions = TranscriptAppendSessions &
-  Pick<SessionStore, "getByThread" | "acquireLease" | "releaseLease" | "getEntries">;
+type WebTranscriptSessions = Pick<
+  SessionStore,
+  "appendMany" | "hasDeliveryEntry" | "get" | "getByThread" | "getItems" | "participantsOf"
+>;
 
-export function turnRecordedFailure(
-  tail: readonly SessionEntry[],
-  note: { notBefore: number; runId?: string },
-): boolean {
-  return tail.some((entry) => {
-    if (entry.type !== "system") return false;
-    const payload = entry.payload as { kind?: unknown; runId?: unknown } | null;
-    if (payload?.kind !== "turn_failure") return false;
-    if (typeof payload.runId === "string") return payload.runId === note.runId;
-    return entryDeliveryKey(entry) === undefined && entry.createdAt >= note.notBefore;
+export function turnRecordedFailure(tail: readonly Item[], note: { notBefore: number; runId?: string }): boolean {
+  return tail.some((item) => {
+    if (item.kind !== "Error" || item.errorCode !== "turn_failure") return false;
+    if (item.turnId !== null) return item.turnId === note.runId;
+    return item.createdAt >= note.notBefore;
   });
 }
 
 type Disposition = "deliver" | "record" | "settle";
 
 function classify(d: Delivery): Disposition {
+  if (d.destination.type === "webhook") {
+    const recorded =
+      d.provenance?.sourceThreadRef === d.destination.target && d.provenance.sourceAssistantEntrySeq !== undefined;
+    return d.text.trim() && !recorded ? "record" : "deliver";
+  }
   if (d.destination.type !== "web") return "deliver";
   if (d.destination.webTranscript && d.text.trim()) return "record";
   if (!d.provenance) return "deliver";
@@ -40,56 +42,66 @@ function classify(d: Delivery): Disposition {
   return "settle";
 }
 
-export function withWebTranscriptDeliveries(store: DeliveryStore, sessions: WebTranscriptSessions): DeliveryStore {
+const transcribed = (type: string): boolean => type === "web" || type === "webhook";
+
+export function withWebTranscriptDeliveries(
+  store: DeliveryStore,
+  sessions: WebTranscriptSessions,
+  runs: Pick<RunStore, "inFlightForThread">,
+  states?: Pick<SessionStateBus, "emit">,
+): DeliveryStore & { transcribeUndelivered(type: string): Promise<void> } {
   const recorded = new Set<string>();
   const remember = (key: string): void => {
     if (recorded.size >= RECORDED_CACHE_CAP) recorded.clear();
     recorded.add(key);
   };
-  const overdue = (d: Delivery): boolean => Date.now() - d.createdAt > WRITE_GIVEUP_MS;
+  const overdue = (d: Delivery): boolean =>
+    d.destination.webTranscript?.kind !== "slack_reply" && Date.now() - d.createdAt > WRITE_GIVEUP_MS;
 
-  const appendTranscriptEntry = async (d: Delivery, session: { id: string; scopeId: ScopeId }): Promise<boolean> => {
-    const { lease } = await sessions.acquireLease(session.id, "backfill");
-    if (!lease) return false;
-    try {
-      const tail = await sessions.getEntries(session.id, { limit: DEDUPE_SCAN_LIMIT });
-      if (tail.some((entry) => entryDeliveryKey(entry) === d.idempotencyKey)) return true;
-      const note = d.destination.webTranscript;
-      const failure = note?.kind === "turn_failure" ? note : undefined;
-      if (failure && turnRecordedFailure(tail, failure)) return true;
-      const scopeLabel = session.scopeId;
-      const ownReply = d.provenance?.sourceThreadRef === d.destination.target;
-      const via = d.provenance?.trigger && !ownReply ? d.provenance.trigger : undefined;
-      const entry = failure
-        ? {
-            type: "system" as const,
-            payload: {
-              kind: "turn_failure",
-              message: d.text,
-              deliveryKey: d.idempotencyKey,
-              ...(failure.runId ? { runId: failure.runId } : {}),
-            },
-          }
-        : {
-            type: "assistant" as const,
-            payload: { text: d.text, deliveryKey: d.idempotencyKey, ...(via ? { via } : {}) },
-          };
-      await appendEntryOutsideTurn(
-        sessions,
-        lease,
-        { ...entry, scopeLabel },
-        failure
-          ? undefined
-          : (appended) =>
-              messageTag(
-                { from: "agent", ...(via ? { via } : {}), sentAt: new Date(appended.createdAt).toISOString() },
-                d.text,
-              ),
-      );
+  const appendTranscriptEntry = async (
+    d: Delivery,
+    session: { id: string; scopeId: ScopeId; threadRef: string },
+  ): Promise<boolean> => {
+    if (await hasRunningRun(runs, session.threadRef)) return false;
+    const note = d.destination.webTranscript;
+    const reply = note?.kind === "slack_reply" ? note : undefined;
+    if (await sessions.hasDeliveryEntry(session.id, d.idempotencyKey, reply?.ts)) return true;
+    const failure = note?.kind === "turn_failure" ? note : undefined;
+    if (failure && turnRecordedFailure(await sessions.getItems(session.id, { limit: DEDUPE_SCAN_LIMIT }), failure))
       return true;
-    } finally {
-      await sessions.releaseLease(lease);
+    const turnId = failure?.runId ?? d.id;
+    if (
+      !failure &&
+      (await sessions.getItems(session.id, { turnId })).some((item) => (reply ? isUserItem(item) : isAgentReply(item)))
+    )
+      return true;
+    const ownReply = d.provenance?.sourceThreadRef === d.destination.target;
+    const via = d.provenance?.trigger && !ownReply ? d.provenance.trigger : undefined;
+    let item: NewItem;
+    if (reply) {
+      item = {
+        kind: "UserMessage",
+        text: d.text,
+        externalId: reply.ts,
+        body: { name: reply.name, slackReplyReceipt: true, deliveryKey: d.idempotencyKey },
+      };
+    } else if (failure) {
+      item = turnFailureItem(d.text, failure.runId);
+    } else {
+      item = { kind: "AgentMessage", text: d.text, body: via ? { via } : {} };
     }
+    await sessions.appendMany({ sessionId: session.id, turnId }, [item]);
+    if (states) {
+      const participants = await sessions.participantsOf(session.id);
+      states.emit({
+        threadRef: session.threadRef,
+        sessionId: session.id,
+        state: "idle",
+        at: Date.now(),
+        ...(participants.length ? { participants } : {}),
+      });
+    }
+    return true;
   };
 
   const recordedForDelivery = async (d: Delivery): Promise<boolean> => {
@@ -101,7 +113,11 @@ export function withWebTranscriptDeliveries(store: DeliveryStore, sessions: WebT
       remember(d.idempotencyKey);
       return true;
     }
-    const session = await sessions.getByThread(d.destination.target);
+    const note = d.destination.webTranscript;
+    const session =
+      note?.kind === "slack_reply"
+        ? await sessions.get(note.sessionId)
+        : await sessions.getByThread(d.destination.target);
     if (!session) {
       console.error(
         `[delivery] web delivery ${d.idempotencyKey} targets ${d.destination.target}, which has no session — delivering as a nudge only`,
@@ -116,8 +132,8 @@ export function withWebTranscriptDeliveries(store: DeliveryStore, sessions: WebT
     return false;
   };
 
-  const drained = async (rows: Delivery[]): Promise<Delivery[]> => {
-    const out: Delivery[] = [];
+  const drained = async <D extends Delivery>(rows: D[]): Promise<D[]> => {
+    const out: D[] = [];
     for (const d of rows) {
       try {
         const disposition = classify(d);
@@ -145,13 +161,37 @@ export function withWebTranscriptDeliveries(store: DeliveryStore, sessions: WebT
 
   return {
     ...store,
-    async pending(type) {
-      const rows = await store.pending(type);
-      return type === "web" ? drained(rows) : rows;
+    async enqueue(input) {
+      const delivery = await store.enqueue(input);
+      if (delivery.destination.webTranscript?.kind === "slack_reply") {
+        try {
+          await recordedForDelivery(delivery);
+        } catch (error) {
+          swallow("slack reply transcript write (will retry)", error);
+        }
+      }
+      return delivery;
+    },
+    async pending(type, sourceThreadRef) {
+      const rows = await store.pending(type, sourceThreadRef);
+      return transcribed(type) ? drained(rows) : rows;
     },
     async claimPending(type, ttlMs) {
       const rows = await store.claimPending(type, ttlMs);
-      return type === "web" ? drained(rows) : rows;
+      return transcribed(type) ? drained(rows) : rows;
+    },
+    async transcribeUndelivered(type) {
+      await claimThenBind(
+        () => store.undeliveredTenants(type),
+        async () => drained(await store.pending(type)),
+      );
+    },
+    async claimDue(type, ttlMs) {
+      const rows = await store.claimDue(type, ttlMs);
+      if (!transcribed(type)) return rows;
+      const out: typeof rows = [];
+      for (const d of rows) out.push(...(await withTenant(d.tenantId, () => drained([d]))));
+      return out;
     },
   };
 }

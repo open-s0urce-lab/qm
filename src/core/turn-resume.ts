@@ -1,72 +1,79 @@
-import type { SessionEntry } from "../types.ts";
-import { entryDeliveryKey, isOverheardEntry } from "../sessions/session-store.ts";
+import type { RuntimeChoice } from "../agent/agent.ts";
+import { unrecordedToolResult } from "../agent/context-compaction.ts";
+import type { RunStop } from "../runs/run-store.ts";
+import { isAgentReply, isOverheard, type Item, type NewItem } from "../sessions/items.ts";
+import { isObj } from "../util/objects.ts";
 
-const NOTE_HEAD = "(system note:";
+const differentTurn = (item: Item, turn: Item): boolean =>
+  item.turnId !== null && turn.turnId !== null && item.turnId !== turn.turnId;
 
 export interface PartialTurn {
   userSeq: number;
   workEntries: number;
 }
 
-function entryText(e: SessionEntry): string {
-  return String((e.payload as { text?: string } | null)?.text ?? "").trim();
+function isResumeNote(e: Item): boolean {
+  return e.body.resumeNote === true;
 }
 
-export function isResumeNote(text: string): boolean {
-  return text.trimStart().startsWith(NOTE_HEAD);
-}
+const isTurnStart = (e: Item): boolean => e.kind === "UserMessage" && !isOverheard(e) && !isResumeNote(e);
 
-const MODEL_TURN_ENTRY_TYPES = new Set<SessionEntry["type"]>(["user", "assistant", "tool_call", "tool_result"]);
-
-export function findTrailingPartialTurn(entries: readonly SessionEntry[], inputText: string): PartialTurn | null {
-  const text = inputText.trim();
-  if (!text) return null;
+export function findTrailingPartialTurn(items: readonly Item[], runId: string | undefined): PartialTurn | null {
+  if (!runId) return null;
   let workEntries = 0;
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i]!;
-    if (e.type === "assistant") return null;
-    if (e.type === "tool_call" || e.type === "tool_result") {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const e = items[i]!;
+    if (e.turnId !== null && e.turnId !== runId) continue;
+    if (e.kind === "Stop") return null;
+    if (isAgentReply(e)) {
+      const start = items.slice(0, i).findLast((x) => isTurnStart(x) && (x.turnId === null || x.turnId === runId));
+      if (!start || !differentTurn(e, start)) return null;
+      continue;
+    }
+    if (e.kind === "ToolCall" || e.kind === "ToolResult") {
       workEntries += 1;
       continue;
     }
-    if (e.type !== "user") continue;
-    if (isOverheardEntry(e)) continue;
-    const t = entryText(e);
-    if (isResumeNote(t)) continue;
-    return t.startsWith(text) ? { userSeq: e.seq, workEntries } : null;
+    if (e.kind === "SteeringMessage") return null;
+    if (!isTurnStart(e)) continue;
+    return e.turnId === runId ? { userSeq: e.seq, workEntries } : null;
   }
   return null;
 }
 
+export function overtaken(items: readonly Item[], partial: PartialTurn, runId: string | undefined): boolean {
+  return items.some(
+    (e) =>
+      e.seq > partial.userSeq && e.kind === "UserMessage" && !isOverheard(e) && e.turnId !== null && e.turnId !== runId,
+  );
+}
+
 export interface RecordedTurn extends PartialTurn {
-  answer?: { seq: number; text: string };
+  answer?: { seq: number; text: string; stopped?: true; cancelled?: true };
 }
 
-function isSteerEntry(e: SessionEntry): boolean {
-  return (e.payload as { steered?: unknown } | null)?.steered === true;
-}
-
-export function turnAtSeq(entries: readonly SessionEntry[], userSeq: number): RecordedTurn | null {
-  const start = entries.findIndex((e) => e.seq === userSeq);
+export function turnAtSeq(items: readonly Item[], userSeq: number): RecordedTurn | null {
+  const start = items.findIndex((e) => e.seq === userSeq);
   if (start < 0) return null;
   let workEntries = 0;
   let answer: RecordedTurn["answer"];
-  for (let i = start + 1; i < entries.length; i++) {
-    const e = entries[i]!;
-    if (e.type === "assistant") {
-      if (!entryDeliveryKey(e)) answer = { seq: e.seq, text: entryText(e) };
+  for (let i = start + 1; i < items.length; i++) {
+    const e = items[i]!;
+    if (differentTurn(e, items[start]!)) continue;
+    if (isAgentReply(e)) {
+      answer = {
+        seq: e.seq,
+        text: (e.text ?? "").trim(),
+        ...(e.body.stopped === true ? { stopped: true } : {}),
+        ...(e.body.cancelled === true ? { cancelled: true } : {}),
+      };
       continue;
     }
-    if (e.type === "tool_call" || e.type === "tool_result") {
+    if (e.kind === "ToolCall" || e.kind === "ToolResult" || e.kind === "SteeringMessage") {
       workEntries += 1;
       continue;
     }
-    if (e.type !== "user") continue;
-    if (isSteerEntry(e)) {
-      workEntries += 1;
-      continue;
-    }
-    if (isOverheardEntry(e) || isResumeNote(entryText(e))) continue;
+    if (e.kind !== "UserMessage" || isOverheard(e) || isResumeNote(e)) continue;
     break;
   }
   return { userSeq, workEntries, ...(answer ? { answer } : {}) };
@@ -78,74 +85,50 @@ export interface ResumableToolCall {
   input: Record<string, unknown>;
 }
 
-export type ResumeStrategy =
-  { kind: "restart" } | { kind: "note" } | { kind: "continue" } | { kind: "retry"; call: ResumableToolCall };
+export interface Reconciled {
+  settleItems: NewItem<"ToolResult">[];
+  resumed: boolean;
+  rerun?: ResumableToolCall;
+}
 
-export function resumeStrategy(entries: readonly SessionEntry[], partial: PartialTurn): ResumeStrategy {
-  if (partial.workEntries === 0) return { kind: "restart" };
-  const turn = entries.filter((e) => e.seq > partial.userSeq);
-  const answered = new Set<unknown>();
-  for (const e of turn) {
-    const payload = e.payload as { callId?: unknown; interrupted?: unknown } | null;
-    if (e.type === "tool_result" && payload?.interrupted !== true) answered.add(payload?.callId);
-  }
-  const dangling = turn.filter(
-    (e) => e.type === "tool_call" && !answered.has((e.payload as { callId?: unknown } | null)?.callId),
+export function reconcile(history: readonly Item[], turn: PartialTurn, stop?: RunStop): Reconciled {
+  if (turn.workEntries === 0) return { settleItems: [], resumed: false };
+  const anchor = history.find((e) => e.seq === turn.userSeq);
+  const answered = new Set(history.flatMap((e) => (e.kind === "ToolResult" ? [e.callId] : [])));
+  const dangling = history.flatMap((e) =>
+    e.kind === "ToolCall" &&
+    e.callId &&
+    !answered.has(e.callId) &&
+    e.seq > turn.userSeq &&
+    !differentTurn(e, anchor ?? e)
+      ? [{ callId: e.callId, tool: e.tool ?? "tool", retrySafe: e.body.retrySafe, rerun: e.body.rerun }]
+      : [],
   );
-  if (dangling.length === 0) {
-    const last = turn.findLast((e) => MODEL_TURN_ENTRY_TYPES.has(e.type));
-    return last?.type === "tool_result" ? { kind: "continue" } : { kind: "note" };
-  }
-  if (dangling.length !== 1) return { kind: "note" };
-  const payload = dangling[0]!.payload as {
-    callId?: unknown;
-    retrySafe?: unknown;
-    rerun?: { tool?: unknown; input?: unknown };
-  } | null;
-  const rerun = payload?.rerun;
-  if (
-    payload?.retrySafe !== true ||
-    typeof payload.callId !== "string" ||
-    typeof rerun?.tool !== "string" ||
-    rerun.input === null ||
-    typeof rerun.input !== "object" ||
-    Array.isArray(rerun.input)
-  )
-    return { kind: "note" };
+  const lone = dangling.length === 1 && dangling[0]!.retrySafe === true ? dangling[0]!.rerun : undefined;
+  if (isObj(lone) && typeof lone.tool === "string" && isObj(lone.input) && !Array.isArray(lone.input))
+    return {
+      settleItems: [],
+      resumed: true,
+      rerun: { callId: dangling[0]!.callId, tool: lone.tool, input: lone.input },
+    };
   return {
-    kind: "retry",
-    call: { callId: payload.callId, tool: rerun.tool, input: rerun.input as Record<string, unknown> },
+    settleItems: dangling.map(({ callId, tool }) => ({
+      kind: "ToolResult",
+      tool,
+      callId,
+      isError: true,
+      text: unrecordedToolResult(stop),
+      body: { interrupted: true },
+    })),
+    resumed: true,
   };
 }
 
-const ROUTINE = "This was a routine platform deploy; it is common and almost never worth mentioning to the user.";
-const CONTINUE = "Continue from where you left off; don't start over or repeat completed steps.)";
-
-export function resumeNote(opts?: {
-  strategy?: ResumeStrategy;
-  backgroundJobs?: boolean;
-  cause?: "deploy" | "runtime-change";
-}): string {
-  const strategy = opts?.strategy ?? { kind: "note" };
-  if (strategy.kind === "restart") {
-    return `${NOTE_HEAD} your previous attempt at the request above was interrupted before it recorded any work (a routine platform deploy), so there is nothing to pick up. Start the request now.)`;
-  }
-  const parts =
-    strategy.kind === "retry"
-      ? [
-          `${NOTE_HEAD} your previous attempt at the request above was paused mid-turn and has resumed.`,
-          ROUTINE,
-          "The result of the tool call that was in flight is recorded above.",
-        ]
-      : [
-          `${NOTE_HEAD} your previous attempt at the request above was interrupted mid-turn.`,
-          opts?.cause === "runtime-change" ? "" : ROUTINE,
-          "Your work up to the interruption is recorded above; a tool result marked interrupted has an",
-          "unknown outcome, so check what actually happened before redoing anything with side effects.",
-        ];
-  if (opts?.backgroundJobs) {
-    parts.push("Background jobs on your computer kept running — `background` list/poll to check on them.");
-  }
-  parts.push(CONTINUE);
-  return parts.filter(Boolean).join(" ");
+export function runtimeSwitchNote(choice: RuntimeChoice | undefined): string {
+  const head = choice
+    ? `[system] Runtime switched to ${choice.modelId}${choice.fastMode ? " fast" : ""}${
+        choice.effortLevel && choice.effortLevel !== "auto" ? `; effort ${choice.effortLevel}` : ""
+      }.`
+    : "[system] Context was trimmed without a new summary.";
+  return `${head} Continue from the recorded work; don't repeat completed actions or ask the user to restate.`;
 }

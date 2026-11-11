@@ -9,6 +9,7 @@ import {
   swallow,
   swallowAs,
   httpFailure,
+  execFailure,
   withRequestId,
 } from "../src/util/errors.ts";
 import { WorkAdmissionClosed } from "../src/util/admitted-work.ts";
@@ -150,16 +151,23 @@ test("swallow logs the cause chain, structured error fields and stack instead of
   assert.match(logged[2]!, /^\[swallowed\] lookup: db down \{stack: /);
 });
 
-test("httpFailure names the status, a clipped body, and the provider request id", async () => {
+test("httpFailure names the status, the whole body, and the provider request id", async () => {
   const res = new Response("x".repeat(300), { status: 502, headers: { "x-request-id": "req-7" } });
   const text = await httpFailure(res);
-  assert.match(text, /^http 502 x{200} \[request id req-7\]$/);
+  assert.match(text, /^http 502 x{300} \[request id req-7\]$/);
   assert.equal(await httpFailure(new Response("plain", { status: 429 })), "http 429 plain");
   assert.equal(
     withRequestId("lambda -> 429: throttled", new Headers({ "x-amzn-requestid": "aws-1" })),
     "lambda -> 429: throttled [request id aws-1]",
   );
   assert.equal(withRequestId("fine", new Headers()), "fine");
+});
+
+test("execFailure keeps the whole command output", () => {
+  const long = execFailure("deploy", { stdout: "", stderr: `${"a".repeat(500)}${"z".repeat(300)}`, code: 1 });
+  assert.equal(long.message, `deploy failed (exit 1); stderr: ${"a".repeat(500)}${"z".repeat(300)}`);
+  const short = execFailure("deploy", { stdout: " ok \n", stderr: "", code: 124 });
+  assert.equal(short.message, "deploy failed (exit 124, timed out); stdout: ok");
 });
 
 test("errDetail preserves browser frames, nested stacks and aggregate errors without cycles", () => {
@@ -205,4 +213,24 @@ test("field enumeration failures preserve the message and stack", () => {
     },
   });
   assert.equal(errDetail(hostile), errDetail(error));
+});
+
+test("error fields redact credentials in nested keys, raw request headers and urls", () => {
+  const error = Object.assign(new Error("A request error occurred: connect ECONNREFUSED"), {
+    code: "slack_webapi_request_error",
+    token: "xoxb-top-level",
+    original: {
+      config: {
+        url: "https://slack.test/api/chat.delete?token=xoxb-in-url",
+        headers: { Authorization: "Bearer xoxb-nested", "x-api-key": "k-header", Accept: "application/json" },
+      },
+      request: { _header: "POST /api/chat.delete HTTP/1.1\r\nAuthorization: Bearer xoxb-raw\r\n\r\n" },
+      credentials: { accessKeyId: "AKIAEXAMPLE", secretAccessKey: "s3cr3t", sessionToken: "sess" },
+    },
+  });
+  const detail = errDetail(error);
+  for (const secret of ["xoxb", "k-header", "s3cr3t", 'sess"']) assert.ok(!detail.includes(secret), secret);
+  assert.match(detail, /code=slack_webapi_request_error/);
+  assert.match(detail, /"Accept":"application\/json"/);
+  assert.match(detail, /connect ECONNREFUSED/);
 });

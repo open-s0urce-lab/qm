@@ -1,7 +1,9 @@
-import type { Destination, RecipientConsent, ScopeId, TriggerBase } from "../types.ts";
+import type { Destination, ScopeId } from "../types.ts";
+import type { TriggerBase } from "./types.ts";
 import type { DurableMap } from "../persistence/durable-map.ts";
 import { samePerson } from "../directory/person.ts";
-import { canonicalJson } from "../util/objects.ts";
+import { canonicalJson } from "../../cli/src/canonical-json.ts";
+import { fold } from "../identity/user-tenancy.ts";
 
 export interface CreateTriggerInput {
   ownerScopeId: ScopeId;
@@ -9,38 +11,7 @@ export interface CreateTriggerInput {
   createdBy: string;
   destination?: Destination;
   ownerConsentedAt?: number;
-  recipientConsent?: RecipientConsent;
-}
-
-export function consentRequiredRecipient(input: {
-  owner: string;
-  standing: boolean;
-  destination?: Destination;
-}): string | undefined {
-  if (!input.standing) return undefined;
-  const d = input.destination;
-  return d?.type === "principal" && !samePerson(d.target, input.owner) ? d.target : undefined;
-}
-
-export function recipientConsentSatisfied(
-  input: { recipientConsent?: RecipientConsent },
-  requiredRecipient?: string,
-): boolean {
-  if (!requiredRecipient) return input.recipientConsent === undefined || input.recipientConsent.status === "accepted";
-  return (
-    input.recipientConsent?.status === "accepted" && samePerson(input.recipientConsent.recipientId, requiredRecipient)
-  );
-}
-
-export function decideRecipientConsent(
-  current: RecipientConsent | undefined,
-  actorId: string,
-  decision: "accept" | "decline",
-  now: number,
-): { ok: true; consent: RecipientConsent } | { ok: false; reason: "no_consent" | "not_recipient" } {
-  if (!current) return { ok: false, reason: "no_consent" };
-  if (!samePerson(current.recipientId, actorId)) return { ok: false, reason: "not_recipient" };
-  return { ok: true, consent: { ...current, status: decision === "accept" ? "accepted" : "declined", decidedAt: now } };
+  botActor?: boolean;
 }
 
 export function contentPart(value: unknown): string {
@@ -71,7 +42,7 @@ export function buildTriggerBase(input: CreateTriggerInput, id: string, createdA
     createdAt,
     ...(input.destination ? { destination: input.destination } : {}),
     ...(input.ownerConsentedAt ? { ownerConsentedAt: input.ownerConsentedAt } : {}),
-    ...(input.recipientConsent ? { recipientConsent: input.recipientConsent } : {}),
+    ...(input.botActor ? { botActor: true } : {}),
   };
 }
 
@@ -83,10 +54,44 @@ export async function setTriggerEnabled<T extends TriggerBase>(
   await backing.merge(id, { enabled } as Partial<T>);
 }
 
-export async function setTriggerRecipientConsent<T extends TriggerBase>(
-  backing: DurableMap<T>,
-  id: string,
-  recipientConsent: RecipientConsent,
-): Promise<void> {
-  await backing.merge(id, { recipientConsent } as Partial<T>);
+export async function ownedBy<T extends TriggerBase>(backing: DurableMap<T>, scopeId: string): Promise<T[]> {
+  const field = "ownerScopeId" as Extract<keyof T, string>;
+  const rows = await backing.select({ where: { field, anyOfFold: [scopeId] } });
+  return rows.filter((row) => row.ownerScopeId === scopeId);
 }
+
+export const DROP_RECIPIENT_CONSENT_MIGRATION = {
+  id: "durable-map/triggers/0001-drop-recipient-consent",
+  statements: ["crons", "webhooks", "loops"].flatMap((table) => [
+    `CREATE TABLE IF NOT EXISTS ${table} (id TEXT PRIMARY KEY, json JSONB NOT NULL)`,
+    `UPDATE ${table} SET json = json - 'recipientConsent' WHERE json ? 'recipientConsent'`,
+  ]),
+};
+
+export const BACKFILL_BOT_MARKER_MIGRATION = {
+  id: "users/v2/0008-bot-marker-backfill",
+  statements: [
+    `DO $$
+    BEGIN
+      IF to_regclass('users') IS NULL OR to_regclass('user_links') IS NULL THEN
+        RETURN;
+      END IF;
+${[
+  ["crons", "createdBy"],
+  ["loops", "createdBy"],
+  ["monitors", "createdBy"],
+  ["keychain_asks", "requesterId"],
+]
+  .map(
+    ([table, creator]) => `      IF to_regclass('${table}') IS NOT NULL THEN
+        UPDATE ${table} t SET json = t.json || '{"botActor": true}'::jsonb
+          FROM user_links l JOIN users u ON u.tenant_id = l.tenant_id AND u.id = l.user_id
+         WHERE u.kind = 'app' AND l.tenant_id = t.tenant_id
+           AND l.alias_id = ${fold(`t.json ->> '${creator}'`)} AND NOT t.json ? 'botActor';
+        UPDATE durable_map_versions SET v = v + 1 WHERE tbl = '${table}';
+      END IF;`,
+  )
+  .join("\n")}
+    END $$`,
+  ],
+};

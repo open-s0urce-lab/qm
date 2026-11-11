@@ -1,10 +1,17 @@
+import { spawnSync } from "node:child_process";
+import { defaultSandboxLoadLine, sandboxLoadLine } from "../src/core/orchestrator/prompt-blocks.ts";
+import type { LoadSample } from "../src/sandbox/load-probe.ts";
 import { createBackgroundBroker } from "../src/connectors/background-exec-broker.ts";
-import { createMemoryProcessRegistry } from "../src/processes/process-registry.ts";
 import { supportsProcessSessions } from "../src/sandbox/sandbox.ts";
 import { createTurnSandboxes, type TurnSandboxContext } from "../src/core/orchestrator/sandboxes.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createSandboxResources, type SandboxResource, type SandboxDefault } from "../src/sandbox/sandbox-resources.ts";
+import {
+  createSandboxResources,
+  type SandboxResource,
+  type SandboxResources,
+  type SandboxDefault,
+} from "../src/sandbox/sandbox-resources.ts";
 import { createSandboxRouter } from "../src/sandbox/sandbox-routing.ts";
 import {
   upgradeLegacySandboxes,
@@ -13,22 +20,28 @@ import {
   type LegacyRoute,
   type SandboxResourceUpgradeMarker,
 } from "../src/sandbox/sandbox-resource-upgrade.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
-import { createMemoryAdvisoryLock } from "../src/persistence/advisory-lock.ts";
-import { createMemoryRunStore } from "../src/runs/memory-run-store.ts";
 import type { Sandbox } from "../src/sandbox/sandbox.ts";
+import { createPostgresProcessRegistry } from "../src/processes/process-registry.ts";
+import { testAdvisoryLock, testCountedAdvisoryLock, testDatabaseUrl, testMap } from "./support/test-database.ts";
+import { createPostgresRunStore } from "../src/runs/postgres-run-store.ts";
+import { probedCommand } from "./support/probed-command.ts";
+
+async function jobComputers(resources: SandboxResources): Promise<SandboxResource[]> {
+  const found: SandboxResource[] = [];
+  await resources.eachJobComputer(async (computer) => void found.push(computer));
+  return found;
+}
 
 function fixture(configure?: (backend: Sandbox) => void, legacyScopes = ["personal:alice"]) {
-  const records = createMemoryMap<SandboxResource>();
-  const defaults = createMemoryMap<SandboxDefault>();
-  const routes = createMemoryMap<LegacyRoute>();
-  const marker = createMemoryMap<SandboxResourceUpgradeMarker>();
+  const records = testMap<SandboxResource>();
+  const defaults = testMap<SandboxDefault>();
+  const routes = testMap<LegacyRoute>();
+  const marker = testMap<SandboxResourceUpgradeMarker>();
   const disks = new Map<string, Map<string, string>>();
   const provisioned: string[] = [];
   const backend: Sandbox = {
     profile: { backend: "local", writablePersistence: "resident_disk", processSessions: false },
-    async provision(layers) {
-      const id = layers.find((layer) => layer.mode === "rw")!.scopeId;
+    async provision(id) {
       provisioned.push(id);
       if (!disks.has(id)) disks.set(id, new Map());
       return { id, rootDir: "/workspace" };
@@ -62,7 +75,7 @@ function fixture(configure?: (backend: Sandbox) => void, legacyScopes = ["person
     },
   };
   configure?.(backend);
-  const lock = createMemoryAdvisoryLock();
+  const lock = testAdvisoryLock();
   const upgrade =
     (overrides: Partial<Parameters<typeof upgradeLegacySandboxes>[0]> = {}) =>
     () =>
@@ -80,6 +93,7 @@ function fixture(configure?: (backend: Sandbox) => void, legacyScopes = ["person
   const options = {
     upgrade: upgrade(),
     records,
+    loads: testMap<LoadSample>(),
     defaults,
     backends: { local: backend },
     defaultBackend: "local",
@@ -89,25 +103,24 @@ function fixture(configure?: (backend: Sandbox) => void, legacyScopes = ["person
   } satisfies Parameters<typeof createSandboxResources>[0];
   const resources = createSandboxResources(options);
   const router = createSandboxRouter({ backends: { local: backend }, defaultBackend: "local", resources });
-  const layers = [{ scopeId: "personal:alice", mode: "rw" as const, mountPath: "/" }];
-  return { records, defaults, routes, resources, router, provisioned, layers, backend, options, marker, upgrade };
+  return { records, defaults, routes, resources, router, provisioned, backend, options, marker, upgrade };
 }
 
 test("blank sandbox identities coexist and default changes never copy files or redirect existing handles", async () => {
-  const { resources, router, layers } = fixture();
-  const old = await router.provision(layers);
+  const { resources, router } = fixture();
+  const old = await router.provision("personal:alice");
   await router.writeFile(old, "secret", "old disk");
   const first = await resources.create("alice", "personal:alice", "local", "build");
   const second = await resources.create("alice", "personal:alice", "local", "analysis");
-  const a = await router.provision(layers, { sandboxId: first.id });
-  const b = await router.provision(layers, { sandboxId: second.id });
+  const a = await router.provision("personal:alice", { sandboxId: first.id });
+  const b = await router.provision("personal:alice", { sandboxId: second.id });
   assert.notEqual(a.id, b.id);
   assert.equal(await router.readFile(a, "secret"), null);
   await router.writeFile(a, "output", "A");
   await resources.setDefault("alice", "personal:alice", first.id);
-  assert.equal((await router.provision(layers)).id, a.id);
+  assert.equal((await router.provision("personal:alice")).id, a.id);
   await resources.setDefault("alice", "personal:alice", second.id);
-  assert.equal((await router.provision(layers)).id, b.id);
+  assert.equal((await router.provision("personal:alice")).id, b.id);
   assert.equal((await router.run(a, "pwd")).stdout, a.id);
   assert.equal(await router.readFile(a, "output"), "A");
   assert.equal(await router.readFile(b, "output"), null);
@@ -117,14 +130,27 @@ test("blank sandbox identities coexist and default changes never copy files or r
 });
 
 test("provisioning a running computer does not wait behind a long-running command on it", async () => {
-  const { resources, router, layers } = fixture();
-  const handle = await router.provision(layers);
+  const { resources, router } = fixture();
+  const handle = await router.provision("personal:alice");
   const command = Promise.withResolvers<void>();
   const running = resources.use(handle.resourceId!, () => command.promise);
 
-  assert.equal((await router.provision(layers)).id, handle.id);
+  assert.equal((await router.provision("personal:alice")).id, handle.id);
   command.resolve();
   await running;
+});
+
+test("a command on a computer reads its inventory record once", async () => {
+  const { records, router } = fixture();
+  const handle = await router.provision("personal:alice");
+  let reads = 0;
+  const get = records.get.bind(records);
+  records.get = async (id) => {
+    reads++;
+    return get(id);
+  };
+  assert.equal((await router.run(handle, "pwd")).stdout, handle.id);
+  assert.equal(reads, 1);
 });
 
 test("explicit sandbox profiles follow selected storage rather than the parent's default provider", async () => {
@@ -136,19 +162,21 @@ test("explicit sandbox profiles follow selected storage rather than the parent's
   const worker = await resources.create("alice", "personal:alice", "modal", "Worker");
   assert.equal((await router.profileFor!("personal:alice")).backend, "local");
   assert.equal((await router.profileFor!("personal:alice", worker.id)).backend, "modal");
+  await assert.rejects(router.profileFor!("personal:alice", ""), /sandbox not found/);
+  await assert.rejects(router.provision("personal:alice", { sandboxId: "" }), /sandbox not found/);
   assert.equal((await router.profileFor!("personal:alice")).backend, "local");
 });
 
 test("unset defaults remain unset durably while explicit execution remains usable", async () => {
-  const { resources, router, layers, defaults } = fixture();
+  const { resources, router, defaults } = fixture();
   const record = await resources.create("alice", "personal:alice", "local");
   await resources.setDefault("alice", "personal:alice", null);
   assert.equal((await defaults.get("personal:alice"))?.sandboxId, null);
   await assert.rejects(
-    router.provision(layers),
+    router.provision("personal:alice"),
     /sandbox list, create, set_default, then retry before reporting blocked/,
   );
-  const explicit = await router.provision(layers, { sandboxId: record.id });
+  const explicit = await router.provision("personal:alice", { sandboxId: record.id });
   assert.equal(explicit.resourceId, record.id);
   const listed = await resources.list("alice", "personal:alice");
   assert.equal(listed.defaultSandboxId, null);
@@ -157,8 +185,8 @@ test("unset defaults remain unset durably while explicit execution remains usabl
 });
 
 test("legacy adoption is deterministic and reconnects the existing backing identity", async () => {
-  const { resources, router, layers, records, backend } = fixture();
-  const old = await backend.provision(layers);
+  const { resources, router, records, backend } = fixture();
+  const old = await backend.provision("personal:alice");
   await backend.writeFile(old, "file", "keep");
   const lists = await Promise.all(Array.from({ length: 8 }, () => resources.list("alice", "personal:alice")));
   const id = lists[0]!.defaultSandboxId!;
@@ -166,7 +194,7 @@ test("legacy adoption is deterministic and reconnects the existing backing ident
   assert.ok(lists.every((list) => list.defaultSandboxId === id));
   assert.equal((await records.all()).length, 1);
   assert.equal((await records.get(id))?.backingScopeId, "personal:alice");
-  const adopted = await router.provision(layers);
+  const adopted = await router.provision("personal:alice");
   assert.equal(adopted.resourceId, id);
   assert.equal(await router.readFile(adopted, "file"), "keep");
 });
@@ -191,6 +219,62 @@ test("status and restart resolve the selected backing machine rather than legacy
   assert.deepEqual(provisioned, [record.backingScopeId, `restart:${record.backingScopeId}`]);
 });
 
+const sizedBackend = (sizes: Array<number | undefined>) => (backend: Sandbox) => {
+  backend.profile.sizesMemory = true;
+  const provision = backend.provision.bind(backend);
+  backend.provision = async (id, opts) => {
+    sizes.push(opts?.memoryGb);
+    return provision(id, opts);
+  };
+  backend.restartComputer = async (_scopeId, memoryGb) => {
+    sizes.push(memoryGb);
+  };
+};
+
+test("a computer's memory size is stored and reaches every later provision and restart", async () => {
+  const sizes: Array<number | undefined> = [];
+  const { resources, router } = fixture(sizedBackend(sizes));
+  const computer = await resources.create("alice", "personal:alice", "local", "big", undefined, undefined, 6);
+  await resources.setDefault("alice", "personal:alice", computer.id);
+  await router.provision("personal:alice");
+  await router.restartComputer!("personal:alice");
+  await resources.restart("alice", computer.id, 8);
+  await router.provision("personal:alice");
+  await resources.restart("alice", computer.id);
+  assert.deepEqual(sizes, [6, 6, 6, 8, 8, 8]);
+});
+
+test("a resize the backend refuses keeps the computer's old size", async () => {
+  const sizes: Array<number | undefined> = [];
+  const { resources, router } = fixture((backend) => {
+    sizedBackend(sizes)(backend);
+    backend.restartComputer = async (_scopeId, memoryGb) => {
+      sizes.push(memoryGb);
+      throw new Error("memory must not exceed 1Ti");
+    };
+  });
+  const computer = await resources.create("alice", "personal:alice", "local", "big", undefined, undefined, 6);
+  await resources.setDefault("alice", "personal:alice", computer.id);
+  await assert.rejects(resources.restart("alice", computer.id, 2000), /must not exceed 1Ti/);
+  await router.provision("personal:alice");
+  assert.deepEqual(sizes, [6, 2000, 6]);
+});
+
+test("a memory size is refused on a backend that takes none", async () => {
+  const { resources, records } = fixture();
+  await assert.rejects(
+    resources.create("alice", "personal:alice", "local", "big", undefined, undefined, 4),
+    /local computers take no memory size/,
+  );
+  assert.equal(
+    (await records.all()).some((record) => record.name === "big"),
+    false,
+  );
+  const computer = await resources.create("alice", "personal:alice", "local");
+  await assert.rejects(resources.restart("alice", computer.id, 4), /local computers take no memory size/);
+  assert.equal((await records.get(computer.id))?.memoryGb, undefined);
+});
+
 test("listing an untouched scope never invents a legacy machine", async () => {
   const { resources, provisioned } = fixture(undefined, []);
   assert.deepEqual(await resources.list("alice", "personal:alice"), {
@@ -205,7 +289,7 @@ test("listing an untouched scope never invents a legacy machine", async () => {
 });
 
 test("turn default changes invalidate cached provisioning while explicit calls dedupe and cleanup each computer once", async () => {
-  const { resources, router, layers, backend } = fixture();
+  const { resources, router, backend } = fixture();
   const released: string[] = [];
   backend.teardown = async (handle) => {
     released.push(handle.id);
@@ -218,17 +302,15 @@ test("turn default changes invalidate cached provisioning while explicit calls d
     input: { origin: { kind: "user" } },
     actor: { id: "alice", type: "internal" },
     session: { id: "s" },
-    resolution: { layers },
+    resolution: { writableScopeId: "personal:alice", readOnlyScopeIds: [] },
     scopeId: "personal:alice",
     memoryScopeId: "personal:alice",
     transferId: "t",
     turnSessionDir: "turn/s",
     turnFilesDir: "turn/s/t",
     connectorEnv: { AGENT_API_TOKEN: "scope-token" },
-    ownerAuthAvailable: false,
     visibleSkills: [],
     visibleSkillsForTurn: async () => [],
-    emitGapWork: () => {},
     perf: { credsMs: 0 },
   } as unknown as TurnSandboxContext);
   const old = await turn.provision();
@@ -243,12 +325,12 @@ test("turn default changes invalidate cached provisioning while explicit calls d
   assert.deepEqual(released.sort(), [a.backingScopeId, b.backingScopeId].sort());
 });
 
-test("retirement refuses the default, waits for an active command, and prevents future execution", async () => {
-  const { resources, router, backend, layers } = fixture();
+test("retirement refuses the default, does not queue behind an in-flight command, and prevents future execution", async () => {
+  const { resources, router, backend } = fixture();
   const record = await resources.create("alice", "personal:alice", "local");
   await resources.setDefault("alice", "personal:alice", record.id);
   await assert.rejects(resources.retire("alice", record.id), /default/);
-  const handle = await router.provision(layers);
+  const handle = await router.provision("personal:alice");
   await resources.setDefault("alice", "personal:alice", null);
   let finish!: () => void;
   let started!: () => void;
@@ -268,12 +350,13 @@ test("retirement refuses the default, waits for an active command, and prevents 
   };
   const command = router.run(handle, "work");
   await running;
-  const retiring = resources.retire("alice", record.id);
-  assert.equal(destroyed, false);
-  finish();
-  await command;
-  await retiring;
-  assert.equal(destroyed, true);
+  try {
+    await resources.retire("alice", record.id);
+    assert.equal(destroyed, true);
+  } finally {
+    finish();
+    await command;
+  }
   await assert.rejects(router.run(handle, "no resurrection"), /retired/);
   await assert.rejects(resources.setDefault("alice", "personal:alice", record.id), /retired/);
 });
@@ -284,7 +367,7 @@ test("every handle operation rejects retirement before reaching a backend that c
     backendCalls++;
     throw new Error("backend reached");
   };
-  const { resources, router, layers } = fixture((backend) => {
+  const { resources, router } = fixture((backend) => {
     backend.profile.processSessions = true;
     backend.startProcess = hit;
     backend.readProcess = hit;
@@ -297,7 +380,7 @@ test("every handle operation rejects retirement before reaching a backend that c
     backend.importFiles = hit;
   });
   const record = await resources.create("alice", "personal:alice", "local");
-  const handle = await router.provision(layers, { sandboxId: record.id });
+  const handle = await router.provision("personal:alice", { sandboxId: record.id });
   await resources.retire("alice", record.id);
   const operations: Array<() => Promise<unknown>> = [
     () => router.run(handle, "work"),
@@ -337,14 +420,14 @@ for (const fail of [false, true])
       entered = resolve;
     });
     let first = true;
-    backend.provision = async (layers, options) => {
+    backend.provision = async (_owner, options) => {
       if (first) {
         first = false;
         entered();
         await gate;
         if (fail) throw new Error("create failed");
       }
-      return provision(layers, options);
+      return provision("personal:alice", options);
     };
     const creating = resources.create("alice", "personal:alice", "local");
     const completed = creating.then(
@@ -394,24 +477,23 @@ test("activation preserves routes, cold identities and explicit nulls without ca
       availableBackends: ["local", "modal"],
       legacyScopes: async () => ["personal:old-session", "personal:unset"],
       legacySandboxes: async () => [
-        { scopeId: "personal:routed", backend: "modal", machineId: "sb-old" },
-        { scopeId: "personal:routed", backend: "e2b", machineId: "e2b-cold" },
-        { scopeId: "sandbox-managed", backend: "local", machineId: "managed-machine" },
+        { scopeId: "personal:routed", backend: "modal" },
+        { scopeId: "personal:routed", backend: "e2b" },
+        { scopeId: "sandbox-managed", backend: "local" },
       ],
     }),
   });
   const routed = await resources.resolve("personal:routed");
   assert.equal(routed?.backend, "modal");
   assert.equal(routed?.backingScopeId, "personal:routed");
-  assert.equal(routed?.machineId, "sb-old");
   assert.equal(routed?.state, "unverified");
-  assert.equal((await resources.resolve("personal:old-session"))?.machineId, undefined);
+  assert.ok(await resources.resolve("personal:old-session"));
   assert.equal(await resources.resolve("personal:unset"), null);
   assert.equal((await resources.resolve(managed.ownerScopeId))?.id, "managed");
   assert.equal(await resources.resolve("personal:new-after-activation"), null);
   assert.ok(await marker.get("explicit-defaults"));
   const inventory = await resources.list("admin", "personal:routed");
-  assert.ok(inventory.sandboxes.some((r) => r.backend === "e2b" && r.machineId === "e2b-cold"));
+  assert.ok(inventory.sandboxes.some((r) => r.backend === "e2b" && r.backingScopeId === "personal:routed"));
   assert.ok(!inventory.sandboxes.some((r) => r.legacy && r.backingScopeId === "sandbox-managed"));
   assert.deepEqual(inventory.sandboxes.find((r) => r.id === routed!.id)?.availableActions, []);
   assert.deepEqual(provisioned, []);
@@ -454,6 +536,15 @@ test("boot activation freezes legacy scope adoption before a new session arrives
   assert.equal(await defaults.get("personal:new-session"), null);
   assert.ok((await resources.resolve("personal:old"))?.id);
   assert.deepEqual(provisioned, []);
+});
+
+test("a turn running as a Slack bot's work retires only the computers its actor created", async () => {
+  const { resources } = fixture();
+  const record = await resources.create("alice", "channel:team", "local");
+  const ambient = await resources.create("system:ambient:acme", "personal:system:ambient:acme", "local");
+  await assert.rejects(resources.retire("admin", record.id, true), /retire only a computer it created/);
+  await assert.rejects(resources.retire("system:ambient:acme", ambient.id, true), /retire only a computer it created/);
+  await resources.retire("alice", record.id, true);
 });
 
 test("retirement deletes an inferred missing computer without provisioning, status or restore", async () => {
@@ -552,7 +643,7 @@ test("retirement preserves core live-work and owning-scope guards before direct 
 });
 
 test("retirement waits for background startup to commit its live registry row", async () => {
-  const { options, backend, layers } = fixture((sandbox) => {
+  const { options, backend } = fixture((sandbox) => {
     sandbox.profile.processSessions = true;
     sandbox.startProcess = async () => ({ processId: "job" });
     sandbox.readProcess = async () => ({ chunks: "", cursor: 0, status: { state: "running" } });
@@ -560,7 +651,7 @@ test("retirement waits for background startup to commit its live registry row", 
     sandbox.signalProcess = async () => {};
     sandbox.listProcesses = async () => [];
   });
-  const registry = createMemoryProcessRegistry();
+  const registry = createPostgresProcessRegistry(testDatabaseUrl());
   const resources = createSandboxResources({
     ...options,
     beforeRetire: async (record) => {
@@ -571,7 +662,7 @@ test("retirement waits for background startup to commit its live registry row", 
   const router = createSandboxRouter({ resources, backends: { local: backend }, defaultBackend: "local" });
   assert.ok(supportsProcessSessions(router));
   const record = await resources.create("alice", "personal:alice", "local");
-  const handle = await router.provision(layers, { sandboxId: record.id });
+  const handle = await router.provision("personal:alice", { sandboxId: record.id });
   const entering = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const register = registry.register.bind(registry);
@@ -595,7 +686,7 @@ test("retirement waits for background startup to commit its live registry row", 
 });
 
 test("failed background registration kills its process and releases the resource lock", async () => {
-  const { resources, router, backend, layers } = fixture((sandbox) => {
+  const { resources, router, backend } = fixture((sandbox) => {
     sandbox.profile.processSessions = true;
     sandbox.startProcess = async () => ({ processId: "unregistered" });
     sandbox.readProcess = async () => ({ chunks: "", cursor: 0, status: { state: "running" } });
@@ -605,8 +696,8 @@ test("failed background registration kills its process and releases the resource
   });
   assert.ok(supportsProcessSessions(router));
   const record = await resources.create("alice", "personal:alice", "local");
-  const handle = await router.provision(layers, { sandboxId: record.id });
-  const registry = createMemoryProcessRegistry();
+  const handle = await router.provision("personal:alice", { sandboxId: record.id });
+  const registry = createPostgresProcessRegistry(testDatabaseUrl());
   registry.register = async () => {
     throw new Error("registry unavailable");
   };
@@ -642,7 +733,7 @@ test("resource activation honors scope defaults and preserves explicit legacy pr
   assert.equal((await resources.resolve("channel:room"))?.backend, "sprites");
   assert.equal((await resources.resolve("personal:existing"))?.backend, "aws");
   assert.equal(await resources.resolve("personal:new"), null);
-  assert.equal(resources.defaultBackend(), "sprites");
+  assert.equal(await resources.defaultBackend(), "sprites");
   assert.equal(legacySandboxBackendForScope("org", "sprites", scopeDefaults), "sprites");
 });
 
@@ -652,13 +743,13 @@ for (const [kind, waiting] of [
   ["sprites", "command"],
   ["sprites", "checkpoint"],
 ] as const) {
-  test(`${kind} ${waiting} allows other tools while restart waits`, { timeout: 10000 }, async () => {
-    const { options, backend, layers } = fixture();
+  test(`${kind} restart never queues behind an in-flight ${waiting}`, { timeout: 10000 }, async () => {
+    const { options, backend } = fixture();
     const resources = createSandboxResources({ ...options, backends: { [kind]: backend }, defaultBackend: kind });
     const router = createSandboxRouter({ backends: { [kind]: backend }, defaultBackend: kind, resources });
     const record = await resources.create("alice", "personal:alice", kind);
     await resources.setDefault("alice", "personal:alice", record.id);
-    const handle = await router.provision(layers);
+    const handle = await router.provision("personal:alice");
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const hold = async () => {
@@ -667,87 +758,76 @@ for (const [kind, waiting] of [
     };
     backend.teardown = hold;
     backend.run = async (_handle, command) => {
-      if (command === "long") await hold();
-      return { stdout: command, stderr: "", code: 0, timedOut: false };
+      if (probedCommand(command) === "long") await hold();
+      return { stdout: probedCommand(command), stderr: "", code: 0, timedOut: false };
     };
     const long = waiting === "command" ? router.run(handle, "long") : router.teardown(handle);
     let restarted = false;
     backend.restartComputer = async () => {
       restarted = true;
     };
-    let restarting: Promise<void> | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await entered.promise;
-      const result = await Promise.race([
-        router.run(handle, "responsive"),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("ordinary tool was serialized")), 1000);
-        }),
-      ]);
-      assert.equal(result.stdout, "responsive");
+      assert.equal((await router.run(handle, "responsive")).stdout, "responsive");
       assert.equal((await resources.status("alice", record.id)).guestResponsive, true);
-      restarting =
-        waiting === "command" ? resources.restart("alice", record.id) : router.restartComputer!("personal:alice");
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      assert.equal(restarted, false);
+      if (waiting === "command") await resources.restart("alice", record.id);
+      else await router.restartComputer!("personal:alice");
+      assert.equal(restarted, true);
     } finally {
-      clearTimeout(timer);
       release.resolve();
       await long;
-      await restarting;
     }
-    assert.equal(restarted, true);
     await resources.setDefault("alice", "personal:alice", null);
     await resources.retire("alice", record.id);
     await assert.rejects(router.run(handle, "retired"), /retired/);
   });
 }
 
-test("Modal provisioning and destructive cleanup wait for active operations", { timeout: 10000 }, async () => {
-  const { options, backend, layers } = fixture();
-  const resources = createSandboxResources({ ...options, backends: { modal: backend }, defaultBackend: "modal" });
-  const router = createSandboxRouter({ backends: { modal: backend }, defaultBackend: "modal", resources });
-  const record = await resources.create("alice", "personal:alice", "modal");
-  const handle = await router.provision(layers, { sandboxId: record.id });
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  backend.run = async () => {
-    entered.resolve();
-    await release.promise;
-    return { stdout: "done", stderr: "", code: 0, timedOut: false };
-  };
-  const running = router.run(handle, "long");
-  await entered.promise;
-  let provisioned = false;
-  let destroyed = false;
-  backend.provision = async () => {
-    provisioned = true;
-    return handle;
-  };
-  backend.teardown = async () => {
-    destroyed = true;
-  };
-  const provision = router.provision(layers, { sandboxId: record.id });
-  const teardown = router.teardown(handle, { destroy: true });
-  try {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.equal(provisioned, false);
-    assert.equal(destroyed, false);
-  } finally {
-    release.resolve();
-    await Promise.all([running, provision, teardown]);
-  }
-  assert.equal(provisioned, true);
-  assert.equal(destroyed, true);
-});
+test(
+  "Modal provisioning and destructive cleanup proceed while a command is in flight",
+  { timeout: 10000 },
+  async () => {
+    const { options, backend } = fixture();
+    const resources = createSandboxResources({ ...options, backends: { modal: backend }, defaultBackend: "modal" });
+    const router = createSandboxRouter({ backends: { modal: backend }, defaultBackend: "modal", resources });
+    const record = await resources.create("alice", "personal:alice", "modal");
+    const handle = await router.provision("personal:alice", { sandboxId: record.id });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    backend.run = async () => {
+      entered.resolve();
+      await release.promise;
+      return { stdout: "done", stderr: "", code: 0, timedOut: false };
+    };
+    const running = router.run(handle, "long");
+    await entered.promise;
+    let provisioned = false;
+    let destroyed = false;
+    backend.provision = async () => {
+      provisioned = true;
+      return handle;
+    };
+    backend.teardown = async () => {
+      destroyed = true;
+    };
+    try {
+      await router.provision("personal:alice", { sandboxId: record.id });
+      await router.teardown(handle, { destroy: true });
+      assert.equal(provisioned, true);
+      assert.equal(destroyed, true);
+    } finally {
+      release.resolve();
+      await running;
+    }
+  },
+);
 
 test("concurrent commands on one Sprites computer run together", { timeout: 10000 }, async () => {
-  const { options, backend, layers } = fixture();
+  const { options, backend } = fixture();
   const resources = createSandboxResources({ ...options, backends: { sprites: backend }, defaultBackend: "sprites" });
   const router = createSandboxRouter({ backends: { sprites: backend }, defaultBackend: "sprites", resources });
   const record = await resources.create("alice", "personal:alice", "sprites");
-  const handle = await router.provision(layers, { sandboxId: record.id });
+  const handle = await router.provision("personal:alice", { sandboxId: record.id });
   const release = Promise.withResolvers<void>();
   let running = 0;
   let peak = 0;
@@ -756,7 +836,7 @@ test("concurrent commands on one Sprites computer run together", { timeout: 1000
     if (peak === 3) release.resolve();
     await release.promise;
     running--;
-    return { stdout: command, stderr: "", code: 0, timedOut: false };
+    return { stdout: probedCommand(command), stderr: "", code: 0, timedOut: false };
   };
   const results = await Promise.all(["a", "b", "c"].map((command) => router.run(handle, command)));
   assert.deepEqual(
@@ -766,13 +846,13 @@ test("concurrent commands on one Sprites computer run together", { timeout: 1000
   assert.equal(peak, 3);
 });
 
-test("parking teardown waits for active commands on the computer", { timeout: 10000 }, async () => {
-  const { options, backend, layers } = fixture();
+test("parking teardown does not queue behind an in-flight command", { timeout: 10000 }, async () => {
+  const { options, backend } = fixture();
   const parking: Sandbox = { ...backend, profile: { ...backend.profile, parksOnTeardown: true } };
   const resources = createSandboxResources({ ...options, backends: { e2b: parking }, defaultBackend: "e2b" });
   const router = createSandboxRouter({ backends: { e2b: parking }, defaultBackend: "e2b", resources });
   const record = await resources.create("alice", "personal:alice", "e2b");
-  const handle = await router.provision(layers, { sandboxId: record.id });
+  const handle = await router.provision("personal:alice", { sandboxId: record.id });
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   parking.run = async () => {
@@ -786,15 +866,60 @@ test("parking teardown waits for active commands on the computer", { timeout: 10
   };
   const running = router.run(handle, "long");
   await entered.promise;
-  const teardown = router.teardown(handle);
   try {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.equal(parked, false);
+    await router.teardown(handle);
+    assert.equal(parked, true);
   } finally {
     release.resolve();
-    await Promise.all([running, teardown]);
+    await running;
   }
-  assert.equal(parked, true);
+});
+
+test("a parking teardown keeps the computer warm when another run holds it by the time it parks", async () => {
+  const { options, backend } = fixture();
+  const parking: Sandbox = { ...backend, profile: { ...backend.profile, parksOnTeardown: true } };
+  const resources = createSandboxResources({ ...options, backends: { e2b: parking }, defaultBackend: "e2b" });
+  const router = createSandboxRouter({ backends: { e2b: parking }, defaultBackend: "e2b", resources });
+  const record = await resources.create("alice", "personal:alice", "e2b");
+  const handle = await router.provision("personal:alice", { sandboxId: record.id });
+  const teardowns: unknown[] = [];
+  parking.teardown = async (_handle, opts) => {
+    teardowns.push(opts ?? {});
+  };
+  await resources.hold(record.id, "late-run");
+  await router.teardown(handle);
+  await resources.release(record.id, "late-run", async () => false);
+  await router.teardown(handle);
+  assert.deepEqual(teardowns, [{ keepWarm: true }, {}]);
+});
+
+test("concurrent routed commands hold no Postgres session connection while they run", { timeout: 10000 }, async () => {
+  const sessions = testCountedAdvisoryLock();
+  const { options, backend } = fixture();
+  const resources = createSandboxResources({ ...options, lock: sessions.lock });
+  const router = createSandboxRouter({ backends: { local: backend }, defaultBackend: "local", resources });
+  const parallel = 8;
+  let running = 0;
+  const allRunning = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  backend.run = async (_handle, command) => {
+    if (++running === parallel) allRunning.resolve();
+    await gate.promise;
+    return { stdout: command, stderr: "", code: 0, timedOut: false };
+  };
+  try {
+    const handle = await router.provision("personal:alice");
+    const commands = Array.from({ length: parallel }, (_, i) => router.run(handle, `command ${i}`));
+    try {
+      await allRunning.promise;
+      assert.equal(sessions.held(), 0);
+    } finally {
+      gate.resolve();
+    }
+    assert.equal((await Promise.all(commands)).length, parallel);
+  } finally {
+    await sessions.close();
+  }
 });
 
 test("a verified live turn can create only its own new scope computer without directory mutations", async () => {
@@ -807,7 +932,7 @@ test("a verified live turn can create only its own new scope computer without di
   const turn = resources.forTurn({ actorId: "alice", scopeId: scope, isCurrent: async () => current });
   const computer = await turn.create("alice", scope, "local", "external work");
   await turn.setDefault("alice", scope, computer.id);
-  const handle = await router.provision([{ scopeId: scope, mode: "rw", mountPath: "" }]);
+  const handle = await router.provision(scope);
   assert.equal(handle.scopeId, scope);
   await router.writeFile(handle, "result", "safe-output");
   assert.equal(await router.readFile(handle, "result"), "safe-output");
@@ -856,7 +981,7 @@ test("a computer stays held until its last live run releases it, and ended runs 
 });
 
 test("two concurrent turns on one parking computer: only the last turn to finish parks it", async () => {
-  const { options, backend, layers } = fixture();
+  const { options, backend } = fixture();
   const parking: Sandbox = { ...backend, profile: { ...backend.profile, parksOnTeardown: true } };
   const resources = createSandboxResources({ ...options, backends: { e2b: parking }, defaultBackend: "e2b" });
   const router = createSandboxRouter({ backends: { e2b: parking }, defaultBackend: "e2b", resources });
@@ -866,10 +991,10 @@ test("two concurrent turns on one parking computer: only the last turn to finish
   parking.teardown = async (_handle, opts) => {
     teardowns.push(opts ?? {});
   };
-  const { runs } = createMemoryRunStore();
+  const { runs } = createPostgresRunStore(testDatabaseUrl());
   const start = async (sessionId: string) => {
     await runs.enqueue({ sessionId, request: { origin: { kind: "direct" }, text: "x" } as never });
-    return (await runs.claim("worker", 60_000))!;
+    return ((await runs.claim("worker", 60_000))[0] ?? null)!;
   };
   const turn = (runId: string, sessionId: string) =>
     createTurnSandboxes({
@@ -877,17 +1002,15 @@ test("two concurrent turns on one parking computer: only the last turn to finish
       input: { origin: { kind: "user" }, runId },
       actor: { id: "alice", type: "internal" },
       session: { id: sessionId },
-      resolution: { layers },
+      resolution: { writableScopeId: "personal:alice", readOnlyScopeIds: [] },
       scopeId: "personal:alice",
       memoryScopeId: "personal:alice",
       transferId: runId,
       turnSessionDir: `turn/${sessionId}`,
       turnFilesDir: `turn/${sessionId}/${runId}`,
       connectorEnv: {},
-      ownerAuthAvailable: false,
       visibleSkills: [],
       visibleSkillsForTurn: async () => [],
-      emitGapWork: () => {},
       perf: { credsMs: 0 },
     } as unknown as TurnSandboxContext);
   const a = await start("sa");
@@ -904,7 +1027,7 @@ test("two concurrent turns on one parking computer: only the last turn to finish
 });
 
 test("same-name skills from distinct sources keep their materialized assets separate", async () => {
-  const { resources, router, layers } = fixture();
+  const { resources, router } = fixture();
   const record = await resources.create("alice", "personal:alice", "local");
   await resources.setDefault("alice", "personal:alice", record.id);
   const turn = createTurnSandboxes({
@@ -912,15 +1035,13 @@ test("same-name skills from distinct sources keep their materialized assets sepa
     input: { origin: { kind: "user" } },
     actor: { id: "alice", type: "internal" },
     session: { id: "s" },
-    resolution: { layers },
+    resolution: { writableScopeId: "personal:alice", readOnlyScopeIds: [] },
     scopeId: "personal:alice",
     memoryScopeId: "personal:alice",
     transferId: "t",
     turnSessionDir: "turn/s",
     turnFilesDir: "turn/s/t",
     connectorEnv: {},
-    ownerAuthAvailable: false,
-    emitGapWork: () => {},
     visibleSkillsForTurn: async (sources: readonly string[] = ["org:example", "personal:alice"]) =>
       sources.map((source) => ({
         skill: {
@@ -944,4 +1065,232 @@ test("same-name skills from distinct sources keep their materialized assets sepa
   const handle = await turn.provision();
   assert.equal(await router.readFile(handle, `${a.dir!.replace("/workspace/", "")}/value.py`), "org:example");
   assert.equal(await router.readFile(handle, `${b.dir!.replace("/workspace/", "")}/value.py`), "personal:alice");
+});
+
+test("a job computer is invisible and untargetable for everyone, and only the job sweep retires it", async () => {
+  const { resources, router } = fixture();
+  const job = await resources.create("alice", "personal:alice", "local", "background job", undefined, true);
+  assert.ok(!(await resources.list("alice", "personal:alice")).sandboxes.some((s) => s.id === job.id));
+  const refusal = /belongs to a background job that uses private credentials/;
+  for (const actor of ["alice", "admin"]) {
+    await assert.rejects(resources.access(actor, job.id), refusal);
+    await assert.rejects(resources.status(actor, job.id), refusal);
+    await assert.rejects(resources.restart(actor, job.id), refusal);
+    await assert.rejects(resources.retire(actor, job.id), refusal);
+  }
+  await assert.rejects(resources.setDefault("alice", "personal:alice", job.id), refusal);
+  const handle = await router.provision("personal:alice", { sandboxId: job.id });
+  assert.equal(handle.resourceId, job.id);
+  assert.deepEqual(
+    (await jobComputers(resources)).map((s) => s.id),
+    [job.id],
+  );
+  await resources.retireJobComputer(job.id, (await resources.get(job.id)).state);
+  assert.deepEqual(await jobComputers(resources), []);
+  await assert.rejects(router.provision("personal:alice", { sandboxId: job.id }), /sandbox not found/);
+});
+
+test("retiring a job computer is skipped when its state moved on, and its backing scope is marked as a job's", async () => {
+  const { resources } = fixture();
+  const job = await resources.create("alice", "personal:alice", "local", "background job", undefined, true);
+  assert.ok(job.backingScopeId.startsWith("job-"));
+  await resources.retireJobComputer(job.id, "provisioning");
+  assert.deepEqual(
+    (await jobComputers(resources)).map((s) => s.id),
+    [job.id],
+    "a box that became ready since the sweep looked is left alone",
+  );
+  await resources.retireJobComputer(job.id, "ready");
+  assert.deepEqual(await jobComputers(resources), []);
+  const room = await resources.create("alice", "personal:alice", "local", "room");
+  assert.ok(room.backingScopeId.startsWith("sandbox-"));
+});
+
+test("a job computer whose destroy fails keeps its record for retry, and is refused where it cannot be retired", async () => {
+  let failures = 1;
+  const { resources } = fixture((backend) => {
+    const destroy = backend.destroyScope!.bind(backend);
+    backend.destroyScope = async (id) => {
+      if (failures-- > 0) throw new Error("provider unavailable");
+      await destroy(id);
+    };
+  });
+  const job = await resources.create("alice", "personal:alice", "local", "background job", undefined, true);
+  await assert.rejects(resources.retireJobComputer(job.id, "ready"), /provider unavailable/);
+  assert.deepEqual(
+    (await jobComputers(resources)).map((s) => [s.id, s.state, Boolean(s.error)]),
+    [[job.id, "retired", true]],
+  );
+  await resources.retireJobComputer(job.id, (await resources.get(job.id)).state);
+  assert.deepEqual(await jobComputers(resources), []);
+  await assert.rejects(resources.get(job.id), /sandbox not found/);
+  const { resources: cannotRetire } = fixture((backend) => {
+    delete backend.destroyScope;
+  });
+  await assert.rejects(
+    cannotRetire.create("alice", "personal:alice", "local", "background job", undefined, true),
+    /need a computer that local can retire/,
+  );
+});
+
+const shellRun = (backend: Sandbox, stdoutOf?: (command: string) => string) => {
+  backend.run = async (_handle, command) => {
+    if (stdoutOf) return { stdout: stdoutOf(command), stderr: "", code: 0, timedOut: false };
+    const r = spawnSync("sh", ["-c", command], { encoding: "utf8" });
+    return { stdout: r.stdout, stderr: r.stderr, code: r.status ?? -1, timedOut: false };
+  };
+};
+
+test("every resource-bound command reports the computer's load without disturbing its output or exit code", async () => {
+  const { router, options } = fixture((backend) => shellRun(backend));
+  const handle = await router.provision("personal:alice");
+  const r = await router.run(handle, "printf 'no newline'; exit 3");
+  assert.equal(r.stdout, "no newline");
+  assert.equal(r.code, 3);
+  assert.ok(r.load && r.load.memTotalMb > 0 && r.load.diskTotalGb > 0 && r.load.load1 >= 0);
+  assert.deepEqual(await options.loads.get(handle.resourceId!), r.load);
+});
+
+test("a computer without an io pressure gauge reports it unavailable rather than a number", async () => {
+  const { router } = fixture((backend) =>
+    shellRun(backend, () => "out\n\n__QM_LOAD__ - 0.42 2048 8192 10485760 104857600\n"),
+  );
+  const r = await router.run(await router.provision("personal:alice"), "true");
+  assert.equal(r.stdout, "out\n");
+  assert.equal(r.load?.ioFull60, null);
+  assert.deepEqual(
+    {
+      load1: r.load?.load1,
+      mem: [r.load?.memUsedMb, r.load?.memTotalMb],
+      disk: [r.load?.diskUsedGb, r.load?.diskTotalGb],
+    },
+    { load1: 0.42, mem: [2048, 8192], disk: [10, 100] },
+  );
+});
+
+test("a garbled load line is dropped without costing the command its output", async () => {
+  const { router } = fixture((backend) => shellRun(backend, () => "survived\n__QM_LOAD__ 5 x\n"));
+  const r = await router.run(await router.provision("personal:alice"), "true");
+  assert.equal(r.stdout, "survived");
+  assert.equal(r.load, undefined);
+});
+
+test("output a background job prints after the load line, and an unterminated heredoc, survive the probe", async () => {
+  const { router } = fixture((backend) => shellRun(backend));
+  const handle = await router.provision("personal:alice");
+  const late = await router.run(handle, "(sleep 0.3; echo LATE) & echo early");
+  assert.equal(late.stdout, "early\nLATE\n");
+  assert.ok(late.load);
+  const heredoc = await router.run(handle, "cat <<EOF\nhi");
+  assert.equal(heredoc.stdout.trim(), "hi");
+  assert.equal(heredoc.code, 0);
+});
+
+test("load samples are written at most once per ten seconds per computer", async (t) => {
+  const { router, options } = fixture((backend) => shellRun(backend, () => "\n__QM_LOAD__ 1 1 1 2 1 2\n"));
+  const handle = await router.provision("personal:alice");
+  const puts: number[] = [];
+  const put = options.loads.put.bind(options.loads);
+  options.loads.put = async (id, sample) => {
+    puts.push(sample.sampledAt);
+    await put(id, sample);
+  };
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  await router.run(handle, "true");
+  t.mock.timers.tick(5_000);
+  await router.run(handle, "true");
+  t.mock.timers.tick(6_000);
+  await router.run(handle, "true");
+  assert.deepEqual(puts, [1_000_000, 1_011_000]);
+});
+
+test("sustained io pressure is reported once per episode, then re-arms after it clears", async () => {
+  let io = "88";
+  const events: string[] = [];
+  const f = fixture((backend) => shellRun(backend, () => `\n__QM_LOAD__ ${io} 25 1 2 1 2\n`));
+  const router = createSandboxRouter({
+    backends: { local: f.backend },
+    defaultBackend: "local",
+    resources: f.resources,
+    onError: (e) => void events.push(e.code),
+  });
+  const handle = await router.provision("personal:alice");
+  await router.run(handle, "a");
+  await router.run(handle, "b");
+  assert.deepEqual(events, ["io_pressure_high"]);
+  io = "5";
+  await router.run(handle, "c");
+  io = "88";
+  await router.run(handle, "d");
+  assert.deepEqual(events, ["io_pressure_high", "io_pressure_high"]);
+});
+
+test("the Sandboxes line counts the asking turn plus the runs holding the default and stays quiet when nothing is notable", async () => {
+  const { router, resources, options } = fixture((backend) =>
+    shellRun(backend, () => "\n__QM_LOAD__ 62.4 7.5 3072 8192 52428800 104857600\n"),
+  );
+  const handle = await router.provision("personal:alice");
+  const id = handle.resourceId!;
+  await resources.hold(id, "run-1");
+  await options.loads.put(id, {
+    sampledAt: Date.now(),
+    ioFull60: 10,
+    load1: 0.5,
+    memUsedMb: 1024,
+    memTotalMb: 8192,
+    diskUsedGb: 10,
+    diskTotalGb: 100,
+  });
+  assert.equal(await defaultSandboxLoadLine(resources, "personal:alice", "run-1"), "");
+  await resources.hold(id, "run-2");
+  await router.run(handle, "true");
+  const name = (await resources.get(id)).name || id.slice(0, 8);
+  assert.equal(
+    await defaultSandboxLoadLine(resources, "personal:alice", "run-3"),
+    `Sandboxes: default "${name}" (local) — 3 sessions active, io 62% saturated, load 7.5, mem 3.0/8.0 GB, disk 50% full (sampled 0s ago). Scratch: available.`,
+  );
+});
+
+test("a single session still sees the line when the disk is nearly full, without an io gauge, and with a stale sample", () => {
+  const resource = { id: "abcdef123456", name: "", backend: "modal" as const, holders: ["run-1"] };
+  const sample = {
+    sampledAt: 0,
+    ioFull60: null,
+    load1: 1.2,
+    memUsedMb: 512,
+    memTotalMb: 4096,
+    diskUsedGb: 90,
+    diskTotalGb: 100,
+  };
+  assert.equal(
+    sandboxLoadLine(resource, sample, 5 * 60_000),
+    'Sandboxes: default "abcdef12" (modal) — 1 session active, load 1.2, mem 0.5/4.0 GB, disk 90% full (stale, sampled 5m ago). Scratch: available.',
+  );
+  assert.equal(sandboxLoadLine(resource, { ...sample, diskUsedGb: 20 }, 5 * 60_000), "");
+});
+
+test("the recorded load sample takes mem and disk totals from the created size, falling back to the kernel's", async () => {
+  const hostLine = "\n__QM_LOAD__ - 0.00 1540 463713 1048584 536870912\n";
+  const kernel = fixture((backend) => shellRun(backend, () => hostLine));
+  const bare = await kernel.router.provision("personal:alice");
+  await kernel.router.run(bare, "true");
+  const fallback = await kernel.resources.load(bare.resourceId!);
+  assert.deepEqual([fallback?.memTotalMb, fallback?.diskTotalGb], [463713, 512]);
+
+  const sized = fixture(
+    (backend) => {
+      shellRun(backend, () => hostLine);
+      backend.profile.spec = { memoryMb: 2048, diskGb: 10 };
+    },
+    ["personal:alice", "personal:bob"],
+  );
+  const handle = await sized.router.provision("personal:alice");
+  await sized.router.run(handle, "true");
+  const sample = await sized.resources.load(handle.resourceId!);
+  assert.deepEqual([sample?.memUsedMb, sample?.memTotalMb, sample?.diskTotalGb], [1540, 2048, 10]);
+
+  const resized = await sized.router.provision("personal:bob");
+  await sized.options.records.update(resized.resourceId!, (current) => ({ ...current, memoryGb: 8 }));
+  await sized.router.run(resized, "true");
+  assert.equal((await sized.resources.load(resized.resourceId!))?.memTotalMb, 8192);
 });

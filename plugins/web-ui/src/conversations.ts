@@ -3,8 +3,10 @@ import { createComposerSurface, type ComposerOptions } from "./composer";
 import { densityTierFor, type DensityTier } from "./density";
 import { subscribeDeliveries } from "./core-bridge";
 import { applySessionState } from "./session-list";
-import { refreshSessions, renderList, sessionsState } from "./sessions";
+import { refreshOpenTrees, refreshSessions, refreshTreesFor, renderList, sessionsState } from "./sessions";
 import { appState } from "./shell-state";
+import { refreshCachedTranscript, resyncTranscriptCache } from "./transcript-cache";
+import { handleUiSignal, releaseUiCanvas, resyncUiCanvas } from "./ui-canvas";
 import type { Conversation, ConvCtx, ConvHost } from "./conv-types";
 
 const live = new Set<Conversation>();
@@ -22,6 +24,7 @@ export function createConversation(host: ConvHost, composerOptions?: ComposerOpt
 
 export function disposeConversation(conv: Conversation): void {
   live.delete(conv);
+  releaseUiCanvas(conv);
   if (main === conv) main = null;
   conv.composer.dispose();
   conv.dispose();
@@ -29,6 +32,14 @@ export function disposeConversation(conv: Conversation): void {
 
 export function allConversations(): Conversation[] {
   return [...live];
+}
+
+export function conversationsBusy(): boolean {
+  for (const { state, composer } of live) {
+    if (state.agent?.state.isStreaming || state.pendingSend !== null) return true;
+    if (composer.state.draft.trim() || composer.state.attachments.length > 0) return true;
+  }
+  return false;
 }
 
 export function isLiveConversation(conv: Conversation): boolean {
@@ -79,32 +90,54 @@ export function onInboxResync(fn: () => void): void {
 
 let deliveryStreamOpen = false;
 
+function refreshCachedThread(threadRef: string): void {
+  const id = sessionsState.list.find((session) => session.threadRef === threadRef)?.id;
+  if (id && ![...live].some((conv) => conv.state.sessionId === id)) refreshCachedTranscript(id);
+}
+
 export function ensureDeliveryStream(): void {
   if (deliveryStreamOpen) return;
   deliveryStreamOpen = true;
   subscribeDeliveries(
     (threadRef) => {
+      refreshCachedThread(threadRef);
       void refreshSessions({ silent: true });
+      refreshTreesFor(threadRef);
       for (const conv of live) conv.onDelivery(threadRef);
     },
     (event) => {
-      if (event.state === "metadata") {
-        void refreshSessions({ silent: true });
+      if (event.state === "ui") {
+        handleUiSignal(event as Parameters<typeof handleUiSignal>[0], [...live], sessionsState.list);
         return;
       }
+      if (event.state === "metadata") {
+        void refreshSessions({ silent: true });
+        refreshTreesFor(event.threadRef);
+        return;
+      }
+      refreshCachedThread(event.threadRef);
       const { list, matched } = applySessionState(sessionsState.list, { ...event, state: event.state });
       if (matched) {
         sessionsState.list = list;
         renderList();
         const parentId = list.find((session) => session.threadRef === event.threadRef)?.parentSessionId;
+        if (event.state === "idle" || parentId) void refreshSessions({ silent: true });
         if (parentId) for (const conv of live) if (conv.state.sessionId === parentId) conv.redraw();
+        refreshTreesFor(event.threadRef);
       } else {
         void refreshSessions({ silent: true });
+        refreshTreesFor(event.threadRef);
       }
       if (event.state === "working") for (const conv of live) conv.resumeIfIdle();
       else for (const conv of live) conv.onDelivery(event.threadRef);
     },
-    () => void refreshSessions({ silent: true }),
+    () => {
+      const openIds = [...live].flatMap((conv) => (conv.state.sessionId ? [conv.state.sessionId] : []));
+      resyncTranscriptCache(openIds);
+      void refreshSessions({ silent: true });
+      refreshOpenTrees();
+      resyncUiCanvas(openIds);
+    },
     (event) => inboxItemHandler?.(event),
     () => inboxResyncHandler?.(),
   );

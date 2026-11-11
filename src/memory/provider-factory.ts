@@ -1,54 +1,49 @@
-import type { McpFetch } from "../mcp/mcp-client.ts";
 import { createMcpClient } from "../mcp/mcp-client.ts";
 import { errMessage } from "../util/errors.ts";
+import type { AddressFetch } from "../util/network.ts";
 import { createMcpMemoryProvider, type McpMemoryOperation } from "./mcp-memory-provider.ts";
-import type { MemoryProviderConfig, McpMemoryOperationConfig } from "./provider-config.ts";
-import { createRoutedMemoryService } from "./provider-router.ts";
+import {
+  MAX_PROVIDER_TIMEOUT_MS,
+  type MemoryProviderConfig,
+  type McpMemoryOperationConfig,
+} from "./provider-config.ts";
 import type { MemoryService } from "./memory-service.ts";
 import { createMemorableMemoryProvider } from "./memorable/provider.ts";
 import { createSecretValueMasker } from "../security/secret-masking.ts";
-import type { SessionEntry } from "../types.ts";
+import type { Item } from "../sessions/items.ts";
+
+const MAX_RESPONSE_BYTES = 1_000_000;
 
 function operation(
   url: string,
-  spec: McpMemoryOperationConfig,
+  { auth, ...spec }: McpMemoryOperationConfig,
   timeoutMs: number,
-  fetchImpl?: McpFetch,
+  fetchFn: AddressFetch,
 ): McpMemoryOperation {
   return {
     client: createMcpClient({
       url,
-      auth: { mode: "client-credentials", ...spec.auth },
-      ...(fetchImpl ? { fetchImpl } : {}),
+      auth: { mode: "client-credentials", ...auth },
+      fetch: fetchFn,
+      maxResponseBytes: MAX_RESPONSE_BYTES,
     }),
-    tool: spec.tool,
     timeoutMs,
-    ...(spec.queryArg ? { queryArg: spec.queryArg } : {}),
-    ...(spec.contentArg ? { contentArg: spec.contentArg } : {}),
-    ...(spec.actorArg ? { actorArg: spec.actorArg } : {}),
-    ...(spec.scopeArg ? { scopeArg: spec.scopeArg } : {}),
-    ...(spec.maxCharsArg ? { maxCharsArg: spec.maxCharsArg } : {}),
-    ...(spec.inputArg ? { inputArg: spec.inputArg } : {}),
-    ...(spec.replyArg ? { replyArg: spec.replyArg } : {}),
-    ...(spec.capturedAtArg ? { capturedAtArg: spec.capturedAtArg } : {}),
-    ...(spec.sourceArg ? { sourceArg: spec.sourceArg } : {}),
-    ...(spec.idempotencyArg ? { idempotencyArg: spec.idempotencyArg } : {}),
+    ...spec,
   };
 }
 
-export function createConfiguredMemoryService(opts: {
-  defaultMemory: MemoryService;
-  config?: MemoryProviderConfig;
-  fetchImpl?: McpFetch;
-  /** Session trace access for providers that derive memory from tool-call history (currently "memorable"). */
-  sessionEntries?: (sessionId: string) => Promise<SessionEntry[]>;
-  onError?: (error: unknown, provider: string, operation: "recall" | "query" | "capture") => void;
-}): MemoryService {
-  if (!opts.config) return opts.defaultMemory;
-  const providers: Record<string, MemoryService> = { default: opts.defaultMemory };
-  for (const provider of opts.config.providers) {
+export const logMemoryProviderError = (error: unknown, provider: string, operation: string): void =>
+  console.error(`[memory] ${provider} ${operation} failed: ${errMessage(error)}`);
+
+export function createMemoryProviders(
+  configs: MemoryProviderConfig["providers"],
+  opts: { sessionItems?: (sessionId: string) => Promise<Item[]>; fetch?: AddressFetch } = {},
+): Record<string, MemoryService> {
+  const fetchFn = opts.fetch ?? fetch;
+  const providers: Record<string, MemoryService> = {};
+  for (const provider of configs) {
     if (provider.type === "memorable") {
-      if (!opts.sessionEntries)
+      if (!opts.sessionItems)
         throw new Error(`memory provider ${provider.id} needs session access to record procedures`);
       providers[provider.id] = createMemorableMemoryProvider({
         argv: provider.argv,
@@ -56,20 +51,15 @@ export function createConfiguredMemoryService(opts: {
         injectTimeoutMs: provider.injectTimeoutMs,
         recordTimeoutMs: provider.recordTimeoutMs,
         mask: createSecretValueMasker(provider.redactValues),
-        loadEntries: opts.sessionEntries,
+        loadItems: opts.sessionItems,
       });
       continue;
     }
     providers[provider.id] = createMcpMemoryProvider({
-      read: operation(provider.url, provider.read, provider.timeoutMs, opts.fetchImpl),
-      ...(provider.write ? { write: operation(provider.url, provider.write, provider.timeoutMs, opts.fetchImpl) } : {}),
+      read: operation(provider.url, provider.read, provider.timeoutMs, fetchFn),
+      ...(provider.write ? { write: operation(provider.url, provider.write, MAX_PROVIDER_TIMEOUT_MS, fetchFn) } : {}),
+      attestActor: provider.attestActor,
     });
   }
-  return createRoutedMemoryService({
-    providers,
-    routes: opts.config.routes,
-    onError:
-      opts.onError ??
-      ((error, provider, operation) => console.error(`[memory] ${provider} ${operation} failed: ${errMessage(error)}`)),
-  });
+  return providers;
 }

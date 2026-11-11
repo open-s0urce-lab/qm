@@ -1,20 +1,6 @@
-/**
- * Custom model providers.
- *
- * An org admin can register additional model providers that speak a wire
- * protocol we already run — OpenAI Chat Completions, OpenAI Responses,
- * or Anthropic Messages — by giving a base URL, an API key, and the model
- * ids to expose. Registered models resolve like built-ins (the pi
- * harness reaches them through the same request path), surface in the
- * catalog, and are gated to harnesses that route through pi-ai.
- *
- * Secrets never live here: this module holds the runtime registry
- * (everything except the key). Keys stay in the encrypted store and are
- * resolved per-call by wiring alongside the built-in provider keys.
- */
-
-import { modelIdReserved } from "./pi-models.ts";
-import { parseProviderBaseUrl, PROVIDER_IDS } from "./provider-endpoints.ts";
+import { isModelProvider, parseProviderBaseUrl } from "./provider-endpoints.ts";
+import { perTenant } from "../tenants/cache.ts";
+import { boundTenant } from "../tenants/context.ts";
 
 export const CUSTOM_PROVIDER_PROTOCOLS = ["openai", "openai-responses", "anthropic"] as const;
 export type CustomProviderProtocol = (typeof CUSTOM_PROVIDER_PROTOCOLS)[number];
@@ -25,14 +11,11 @@ interface CustomModelSpec {
   reasoning?: boolean;
   contextWindow?: number;
   maxTokens?: number;
-  /** USD per million input tokens. Defaults to 0 (unknown / not metered). */
   input?: number;
-  /** USD per million output tokens. Defaults to 0. */
   output?: number;
 }
 
 export interface CustomProviderSpec {
-  /** Slug: lowercase, digits, hyphens; also the model's `provider` value. */
   id: string;
   name: string;
   protocol: CustomProviderProtocol;
@@ -40,16 +23,14 @@ export interface CustomProviderSpec {
   models: CustomModelSpec[];
 }
 
-const SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
-const RESERVED = new Set<string>([...PROVIDER_IDS, "mock"]);
+const SLUG_RE = /^[a-z][a-z0-9-]+$/;
 
 export function validateCustomProviderSpec(spec: CustomProviderSpec): void {
   if (!SLUG_RE.test(spec.id)) {
     throw new Error(`provider id must match ${SLUG_RE} (lowercase slug), got "${spec.id}"`);
   }
-  if (RESERVED.has(spec.id)) throw new Error(`provider id "${spec.id}" is reserved`);
+  if (isModelProvider(spec.id)) throw new Error(`provider id "${spec.id}" is reserved`);
   if (!spec.name.trim()) throw new Error("provider name is required");
-  if (spec.name.length > 100) throw new Error("provider name must be 100 chars or fewer");
   if (!CUSTOM_PROVIDER_PROTOCOLS.includes(spec.protocol)) {
     throw new Error(`protocol must be one of ${CUSTOM_PROVIDER_PROTOCOLS.join(", ")}`);
   }
@@ -57,16 +38,12 @@ export function validateCustomProviderSpec(spec: CustomProviderSpec): void {
   if (!Array.isArray(spec.models) || spec.models.length === 0) {
     throw new Error("at least one model is required");
   }
-  if (spec.models.length > 200) throw new Error("at most 200 models per provider");
   const seen = new Set<string>();
   for (const m of spec.models) {
-    if (!m.id?.trim() || m.id.length > 200) throw new Error("every model needs an id (<=200 chars)");
-    if (m.name !== undefined && (typeof m.name !== "string" || m.name.length > 200))
-      throw new Error(`model "${m.id}": name must be a string of 200 chars or fewer`);
+    if (!m.id?.trim()) throw new Error("every model needs an id");
+    if (m.name !== undefined && typeof m.name !== "string") throw new Error(`model "${m.id}": name must be a string`);
     if (m.reasoning !== undefined && typeof m.reasoning !== "boolean")
       throw new Error(`model "${m.id}": reasoning must be a boolean`);
-    if (modelIdReserved(m.id) || (registry.has(m.id) && registry.get(m.id)?.provider !== spec.id))
-      throw new Error(`model id "${m.id}" is already registered`);
     if (seen.has(m.id)) throw new Error(`duplicate model id "${m.id}"`);
     seen.add(m.id);
     for (const [field, v] of [
@@ -88,13 +65,9 @@ export function validateCustomProviderSpec(spec: CustomProviderSpec): void {
   }
 }
 
-/**
- * The wire-level shape pi-ai expects. We construct these without
- * importing pi-ai so this module stays dependency-free; pi-models casts
- * at its boundary, the same way it treats getBuiltinModel.
- */
 export interface CustomRuntimeModel {
   id: string;
+  upstreamId: string;
   name: string;
   provider: string;
   api: "openai-completions" | "openai-responses" | "anthropic-messages";
@@ -106,10 +79,11 @@ export interface CustomRuntimeModel {
   maxTokens: number;
 }
 
+const CUSTOM_MODEL_PREFIX = "custom/";
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 8_192;
 
-export function customProviderApi(protocol: CustomProviderProtocol): CustomRuntimeModel["api"] {
+function customProviderApi(protocol: CustomProviderProtocol): CustomRuntimeModel["api"] {
   if (protocol === "anthropic") return "anthropic-messages";
   if (protocol === "openai-responses") return "openai-responses";
   return "openai-completions";
@@ -117,7 +91,8 @@ export function customProviderApi(protocol: CustomProviderProtocol): CustomRunti
 
 function toRuntimeModel(provider: CustomProviderSpec, m: CustomModelSpec): CustomRuntimeModel {
   return {
-    id: m.id,
+    id: `${CUSTOM_MODEL_PREFIX}${provider.id}/${m.id}`,
+    upstreamId: m.id,
     name: m.name?.trim() || m.id,
     provider: provider.id,
     api: customProviderApi(provider.protocol),
@@ -130,55 +105,49 @@ function toRuntimeModel(provider: CustomProviderSpec, m: CustomModelSpec): Custo
   };
 }
 
-let registry = new Map<string, CustomRuntimeModel>();
-let providers: CustomProviderSpec[] = [];
-let version = 0;
+const state = perTenant(() => ({
+  registry: new Map<string, CustomRuntimeModel>(),
+  providers: new Array<CustomProviderSpec>(),
+  version: 0,
+}));
 
-/**
- * Called by wiring at boot and again after every admin write, with the
- * full current set of enabled providers. Last write wins; built-in model
- * ids shadow custom ones at resolution, so a collision can't hijack a
- * built-in.
- */
 export function setCustomProviders(specs: CustomProviderSpec[]): void {
-  const snapshot = JSON.stringify(specs);
-  if (snapshot === JSON.stringify(providers)) return;
+  const current = state();
+  if (JSON.stringify(specs) === JSON.stringify(current.providers)) return;
   const next = new Map<string, CustomRuntimeModel>();
   for (const spec of specs) {
     for (const m of spec.models) {
-      next.set(m.id, toRuntimeModel(spec, m));
+      const model = toRuntimeModel(spec, m);
+      next.set(model.id, model);
     }
   }
-  registry = next;
-  providers = specs.map((s) => ({ ...s, models: [...s.models] }));
-  version += 1;
+  current.registry = next;
+  current.providers = specs.map((s) => ({ ...s, models: [...s.models] }));
+  current.version += 1;
 }
 
-/** Bumps on every registry change — lets callers cache derived artifacts. */
 export function customProvidersVersion(): number {
-  return version;
+  return state().version;
+}
+
+export function hasCustomModelPrefix(id: string): boolean {
+  return id.startsWith(CUSTOM_MODEL_PREFIX);
 }
 
 export function resolveCustomModel(id: string): CustomRuntimeModel | undefined {
-  return registry.get(id);
+  return state().registry.get(id);
 }
 
 export function isCustomModelId(id: string): boolean {
-  return registry.has(id);
+  return boundTenant() !== undefined && state().registry.has(id);
 }
 
 export function customModelCatalog(): Array<{ id: string; name: string; provider: string }> {
-  return [...registry.values()].map((m) => ({ id: m.id, name: m.name, provider: m.provider }));
+  return [...state().registry.values()].map((m) => ({ id: m.id, name: m.name, provider: m.provider }));
 }
 
-/**
- * The models.json fragment pi-coding-agent understands. Materialized to a
- * temp file whenever the pi harness builds a model runtime, so the
- * runtime's own provider registry knows each custom provider natively —
- * a runtime API key alone is not enough (availability checks only cover
- * providers the ModelsStore knows).
- */
 export function customModelsJson(): { providers: Record<string, unknown> } | undefined {
+  const { registry, providers } = state();
   if (providers.length === 0) return undefined;
   return {
     providers: Object.fromEntries(
@@ -188,14 +157,16 @@ export function customModelsJson(): { providers: Record<string, unknown> } | und
           name: spec.name,
           baseUrl: spec.baseUrl,
           api: customProviderApi(spec.protocol),
-          models: spec.models.map((m) => ({
-            id: m.id,
-            name: m.name ?? m.id,
-            reasoning: m.reasoning ?? false,
-            contextWindow: m.contextWindow ?? 128_000,
-            maxTokens: m.maxTokens ?? 8_192,
-            cost: { input: m.input ?? 0, output: m.output ?? 0, cacheRead: 0, cacheWrite: 0 },
-          })),
+          models: [...registry.values()]
+            .filter((m) => m.provider === spec.id)
+            .map(({ id, name, reasoning, contextWindow, maxTokens, cost }) => ({
+              id,
+              name,
+              reasoning,
+              contextWindow,
+              maxTokens,
+              cost,
+            })),
         },
       ]),
     ),

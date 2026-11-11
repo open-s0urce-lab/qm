@@ -2,9 +2,17 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { swarmFixture } from "./support/swarm-fixture.ts";
 import type { OrchestratorInput } from "../src/core/orchestrator.ts";
+import type { SwarmCaller } from "../src/swarms/swarm-service.ts";
+import { errMessage } from "../src/util/errors.ts";
 
-async function dispatch() {
-  const f = await swarmFixture();
+const outcome = (work: Promise<unknown>) =>
+  work.then(
+    () => "accepted",
+    (error: unknown) => errMessage(error),
+  );
+
+async function dispatch(options: Parameters<typeof swarmFixture>[0] = {}) {
+  const f = await swarmFixture(options);
   const [peer] = await f.service.spawn(f.caller, { requestId: "initial", text: "work" });
   await f.service.sweep();
   const caller = await f.workerCaller(peer!.id);
@@ -30,6 +38,155 @@ test("durable request provenance is independent of JSON object key order", async
   assert.ok(await f.service.binding(reverseKeys(f.input) as OrchestratorInput));
 });
 
+test("a swarm worker started by a Slack bot's turn keeps the bot marker and binds", async () => {
+  const f = await dispatch({ runtime: { botActor: true } });
+  assert.equal(f.input.botActor, true);
+  assert.ok(await f.service.binding(f.input));
+  const { botActor: _botActor, ...unmarked } = f.input;
+  await assert.rejects(f.service.binding(unmarked), /forged swarm provenance/);
+});
+
+test("a Slack bot on a person's swarm roster cannot direct the person's workers", async () => {
+  const f = await swarmFixture({ channel: "C1" });
+  if (f.caller.kind !== "agent") throw new Error("wrong caller");
+  await f.sessions.addParticipant(f.root.id, "release-bot");
+  const [worker] = await f.service.spawn(f.caller, { requestId: "initial", text: "work" });
+  await f.service.sweep();
+  await f.runs.complete(f.caller.claims.runId!, f.caller.claims.runLeaseToken!, { status: "ok", reply: "started" });
+  const { run } = await f.runs.enqueue({
+    sessionId: f.root.threadRef,
+    request: { ...f.template, actor: { id: "release-bot", type: "internal" }, botActor: true, text: "use the swarm" },
+  });
+  const claim = (await f.runs.claimById(run.id, "bot-turn", 60_000))!;
+  const bot: SwarmCaller = {
+    kind: "agent",
+    claims: {
+      ...f.caller.claims,
+      actorId: "release-bot",
+      runId: run.id,
+      runAttempt: claim.attempts,
+      runLeaseToken: claim.leaseToken!,
+      botActor: true,
+    },
+  };
+  const sent = await outcome(f.service.send(bot, { requestId: "bot-send", audience: "all", text: "bot work" }));
+  const spawned = await outcome(f.service.spawn(bot, { requestId: "bot-spawn", text: "bot work" }));
+  const stopped = await outcome(f.service.control(bot, { memberId: worker!.id, state: "stopped" }));
+  const rewritten = await outcome(f.service.context(bot, { plan: "bot work" }));
+  const inspected = await outcome(f.service.inspect(bot));
+  await f.service.sweep();
+  const dispatched = (await f.runs.list()).filter(
+    (entry) => entry.request.swarm && entry.request.text.includes("bot work"),
+  );
+  const swarm = (await f.store.get(f.root.id))!;
+  const refused = "a Slack bot's turn cannot direct a person's swarm";
+  assert.deepEqual(
+    {
+      sent,
+      spawned,
+      stopped,
+      rewritten,
+      inspected,
+      dispatched: dispatched.map((entry) => [entry.request.actor.id, entry.request.botActor ?? false]),
+      workerControl: swarm.members.find((member) => member.id === worker!.id)!.control,
+      rootContext: swarm.members.find((member) => member.id === f.root.id)!.context,
+    },
+    {
+      sent: refused,
+      spawned: refused,
+      stopped: refused,
+      rewritten: refused,
+      inspected: refused,
+      dispatched: [],
+      workerControl: undefined,
+      rootContext: {},
+    },
+  );
+});
+
+test("a Slack bot that started a swarm cannot direct the work a person later sent into it", async () => {
+  const f = await swarmFixture({ channel: "C1" });
+  if (f.caller.kind !== "agent") throw new Error("wrong caller");
+  await f.sessions.addParticipant(f.root.id, "release-bot");
+  await f.runs.complete(f.caller.claims.runId!, f.caller.claims.runLeaseToken!, { status: "ok", reply: "idle" });
+  const first = await f.rootTurn("release-bot", true);
+  const [botWorker] = await f.service.spawn(first.caller, { requestId: "bot-initial", text: "bot work" });
+  await first.done();
+  await f.service.sweep();
+  const person = await f.rootTurn("alice", false);
+  await f.service.send(person.caller, { requestId: "person-send", audience: [botWorker!.id], text: "person work" });
+  await person.done();
+  await f.service.sweep();
+  const bot = await f.rootTurn("release-bot", true);
+  const sent = await outcome(
+    f.service.send(bot.caller, { requestId: "bot-send", audience: [botWorker!.id], text: "drop that, do this" }),
+  );
+  const stopped = await outcome(f.service.control(bot.caller, { memberId: botWorker!.id, state: "stopped" }));
+  const rewritten = await outcome(f.service.context(bot.caller, { plan: "bot plan" }));
+  const inspected = await outcome(f.service.inspect(bot.caller));
+  const botAgent = await f.workerCaller(botWorker!.id);
+  const botWorkerSent = await outcome(
+    f.service.send(botAgent, { requestId: "bot-worker-send", audience: "all", text: "bot result" }),
+  );
+  const botWorkerInspected = await outcome(f.service.inspect(botAgent));
+  await f.service.sweep();
+  const swarm = (await f.store.get(f.root.id))!;
+  const personMessage = swarm.messages.find((message) => message.text === "person work")!;
+  const woken = (await f.runs.list()).filter((entry) => entry.request.text.includes("person work"));
+  const refused = "a Slack bot's turn cannot direct a person's swarm";
+  assert.deepEqual(
+    {
+      sent,
+      stopped,
+      rewritten,
+      inspected,
+      botWorkerSent,
+      botWorkerInspected,
+      personNotifications: personMessage.notifications,
+      woken: woken.map((entry) => entry.sessionId),
+      workerControl: swarm.members.find((member) => member.id === botWorker!.id)!.control,
+      rootContext: swarm.members.find((member) => member.id === f.root.id)!.context,
+    },
+    {
+      sent: refused,
+      stopped: refused,
+      rewritten: refused,
+      inspected: refused,
+      botWorkerSent: refused,
+      botWorkerInspected: refused,
+      personNotifications: { [botWorker!.id]: { state: "mailbox" } },
+      woken: [],
+      workerControl: undefined,
+      rootContext: {},
+    },
+  );
+});
+
+test("a person's turn cannot add workers to a swarm a Slack bot started", async () => {
+  const f = await swarmFixture({ channel: "C1" });
+  if (f.caller.kind !== "agent") throw new Error("wrong caller");
+  await f.sessions.addParticipant(f.root.id, "release-bot");
+  await f.runs.complete(f.caller.claims.runId!, f.caller.claims.runLeaseToken!, { status: "ok", reply: "idle" });
+  const bot = await f.rootTurn("release-bot", true);
+  await f.service.spawn(bot.caller, { requestId: "bot-initial", text: "bot work" });
+  await bot.done();
+  await f.service.sweep();
+  const person = await f.rootTurn("alice", false);
+  const spawned = await outcome(f.service.spawn(person.caller, { requestId: "person-spawn", text: "person work" }));
+  await person.done();
+  await f.service.sweep();
+  const swarm = (await f.store.get(f.root.id))!;
+  const personRuns = (await f.runs.list()).filter((entry) => entry.request.text.includes("person work"));
+  assert.deepEqual(
+    {
+      spawned,
+      members: swarm.members.length,
+      personRuns: personRuns.map((entry) => [entry.request.actor.id, entry.request.botActor ?? false]),
+    },
+    { spawned: "a person's turn cannot add workers to a swarm a Slack bot started", members: 2, personRuns: [] },
+  );
+});
+
 test("execution metadata does not change stable dispatch provenance", async () => {
   const f = await dispatch();
   assert.ok(
@@ -37,10 +194,8 @@ test("execution metadata does not change stable dispatch provenance", async () =
       ...f.input,
       attempt: f.run.attempts,
       runLeaseToken: f.run.leaseToken!,
-      background: true,
       finalAttempt: false,
       cancel: new AbortController().signal,
-      queueMs: 7,
       runStartedAt: Date.now(),
     }),
   );
@@ -89,9 +244,6 @@ const mutations: Record<string, (input: OrchestratorInput) => void> = {
   model: (i) => {
     i.model = "forged-model";
   },
-  harness: (i) => {
-    i.harness = "codex";
-  },
   effort: (i) => {
     i.thinkingLevel = "high";
   },
@@ -112,6 +264,9 @@ const mutations: Record<string, (input: OrchestratorInput) => void> = {
   },
   deadline: (i) => {
     i.turnWallClockMs = 1;
+  },
+  goal: (i) => {
+    i.swarmGoal = { objective: "forged", token_cap: 1, assignedAt: Date.now() };
   },
   participants: (i) => {
     i.sessionParticipantIds = ["outsider"];

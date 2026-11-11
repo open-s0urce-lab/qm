@@ -1,10 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createDirectoryStore, type DirectoryStore } from "../src/directory/directory-store.ts";
+import { type DirectoryStore } from "../src/directory/directory-store.ts";
+import { createPostgresDirectoryStore } from "../src/directory/postgres-directory-store.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 describe("directory resolution (agent → teammate addressing, §10)", () => {
   const dir = async (): Promise<DirectoryStore> => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     await d.replace([
       { principalId: "U-alice", displayName: "Alice Example", type: "internal" },
       { principalId: "U-carol", displayName: "Carol", type: "internal" },
@@ -65,7 +67,7 @@ describe("directory resolution (agent → teammate addressing, §10)", () => {
 
 describe("channel resolution (agent → channel addressing, §10)", () => {
   const dir = async (): Promise<DirectoryStore> => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     await d.replaceChannels([
       { channelId: "C-eng", name: "eng" },
       { channelId: "C-engng", name: "engineering" },
@@ -107,14 +109,24 @@ describe("channel resolution (agent → channel addressing, §10)", () => {
 
 describe("member slackId (the real <@…> mention id for an email principal)", () => {
   it("round-trips slackId through replace → get → list, and resolve", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     await d.replace([
-      { principalId: "eve@acme.com", displayName: "Eve", type: "internal", slackId: "U9" },
+      {
+        principalId: "eve@acme.com",
+        displayName: "Eve",
+        type: "internal",
+        slackId: "U9",
+        avatarUrl: "https://avatars.slack-edge.com/eve.png",
+      },
       { principalId: "U5", displayName: "Dana", type: "internal" },
     ]);
     assert.equal((await d.get("eve@acme.com"))?.slackId, "U9");
+    assert.equal((await d.get("eve@acme.com"))?.avatarUrl, "https://avatars.slack-edge.com/eve.png");
     assert.equal((await d.get("U5"))?.slackId, undefined);
     assert.equal((await d.list()).find((m) => m.principalId === "eve@acme.com")?.slackId, "U9");
+    assert.equal((await d.getBySlackId("U9"))?.principalId, "eve@acme.com");
+    assert.equal((await d.getBySlackId("U5"))?.principalId, "U5");
+    assert.equal(await d.getBySlackId("Eve"), null);
     const r = await d.resolve("Eve");
     assert.equal(r.kind === "one" && r.member.slackId, "U9");
   });
@@ -122,7 +134,7 @@ describe("member slackId (the real <@…> mention id for an email principal)", (
 
 describe("group-DM (mpim) membership (addressed by participant set, §10)", () => {
   const dir = async (): Promise<DirectoryStore> => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     await d.replace([
       { principalId: "U-alice", displayName: "Alice", type: "internal" },
       { principalId: "U-carol", displayName: "Carol", type: "internal" },
@@ -168,11 +180,20 @@ describe("group-DM (mpim) membership (addressed by participant set, §10)", () =
   });
 
   it("distinguishes an unavailable group roster from a definitive nonmember", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     assert.equal(await d.groupMembership("G-1", "U-alice"), undefined);
     assert.equal(await d.conversationMembers("group", "G-1"), undefined);
     await d.replaceGroups([]);
     assert.equal(await d.groupMembership("G-1", "U-alice"), false);
+  });
+
+  it("a single registered group neither marks the org synced nor fences out the next full sync", async () => {
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
+    await d.upsertGroup("G-1", ["U-alice"]);
+    assert.equal(await d.groupMembership("G-1", "U-alice"), true);
+    assert.equal(await d.groupMembership("G-2", "U-alice"), undefined);
+    assert.equal(await d.replaceGroups([{ groupId: "G-2", principalId: "U-alice" }], Date.now() - 60_000), true);
+    assert.equal(await d.groupMembership("G-2", "U-alice"), true);
   });
 
   it("replaceGroups is a full per-org swap", async () => {
@@ -184,7 +205,7 @@ describe("group-DM (mpim) membership (addressed by participant set, §10)", () =
   });
 
   it("a swap stamped older than the stored snapshot is refused, so a stale instance cannot clobber a fresh sync", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     assert.equal(await d.replaceGroups([{ groupId: "G-new", principalId: "U-alice" }], 2000), true);
     assert.equal(await d.replaceGroups([], 1000), false);
     assert.equal(await d.groupMember("G-new", "U-alice"), true);
@@ -193,14 +214,14 @@ describe("group-DM (mpim) membership (addressed by participant set, §10)", () =
   });
 
   it("an unstamped swap keeps today's last-write-wins behaviour", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     await d.replaceGroups([{ groupId: "G-new", principalId: "U-alice" }], 2000);
     assert.equal(await d.replaceGroups([], undefined), true);
     assert.equal(await d.groupMember("G-new", "U-alice"), false);
   });
 
   it("partially replaces only group rosters known by the source", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     await d.replaceGroups(
       [
         { groupId: "G-one", principalId: "U-old-one" },
@@ -223,7 +244,7 @@ describe("group-DM (mpim) membership (addressed by participant set, §10)", () =
   });
 
   it("members and channels swaps are stale-guarded the same way", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     assert.equal(await d.replace([{ principalId: "U-new", displayName: "New", type: "internal" }], 2000), true);
     assert.equal(await d.replace([], 1000), false);
     assert.equal((await d.list()).length, 1);
@@ -235,7 +256,7 @@ describe("group-DM (mpim) membership (addressed by participant set, §10)", () =
 
 describe("private-channel membership (authorizes private-channel sends, §10)", () => {
   it("channelMember reflects pushed membership; omitting it leaves it intact; providing it is a full swap", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     await d.replace([
       { principalId: "U-alice", displayName: "Alice", type: "internal" },
       { principalId: "U-carol", displayName: "Carol", type: "internal" },
@@ -266,7 +287,7 @@ describe("private-channel membership (authorizes private-channel sends, §10)", 
   });
 
   it("uses definitive nonmembership only for private channels with a pushed roster", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     assert.equal(await d.channelMembership("C-sec", "U-alice"), undefined);
     await d.replaceChannels(
       [
@@ -286,7 +307,7 @@ describe("private-channel membership (authorizes private-channel sends, §10)", 
   });
 
   it("partially replaces only the channel rosters known by the source", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     const channels = [
       { channelId: "C-one", name: "one", isPrivate: true },
       { channelId: "C-two", name: "two", isPrivate: true },
@@ -304,7 +325,7 @@ describe("private-channel membership (authorizes private-channel sends, §10)", 
   });
 
   it("applies removals without clearing a failed channel refresh", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     await d.replaceChannels(
       [{ channelId: "C-one", name: "one", isPrivate: true }],
       [
@@ -323,19 +344,24 @@ describe("private-channel membership (authorizes private-channel sends, §10)", 
     assert.equal(await d.channelMembership("C-one", "U-keep"), true);
   });
 
-  it("uses one Slack Connect roster without making a private room an ordinary send target", async () => {
-    const d = createDirectoryStore();
+  it("treats a private Slack Connect room like any private room for its own members", async () => {
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     await d.replaceChannels(
       [{ channelId: "C-connect", name: "connect", isPrivate: true, isExternal: true }],
       [{ channelId: "C-connect", principalId: "U-member" }],
     );
     assert.equal(await d.channelMembership("C-connect", "U-member"), true);
-    assert.equal(await d.channelMember("C-connect", "U-member"), false);
-    assert.deepEqual(await d.listChannelsFor("U-member"), []);
+    assert.equal(await d.channelMember("C-connect", "U-member"), true);
+    assert.equal(await d.channelMember("C-connect", "U-other"), false);
+    assert.deepEqual(
+      (await d.listChannelsFor("U-member")).map((c) => c.channelId),
+      ["C-connect"],
+    );
+    assert.equal(await d.conversationMembers("channel", "C-connect"), undefined);
   });
 
   it("partially replaces only the channel rosters known by the source", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     const channels = [
       { channelId: "C-one", name: "one", isPrivate: true },
       { channelId: "C-two", name: "two", isPrivate: true },
@@ -353,7 +379,7 @@ describe("private-channel membership (authorizes private-channel sends, §10)", 
   });
 
   it("applies removals without clearing a failed channel refresh", async () => {
-    const d = createDirectoryStore();
+    const d = createPostgresDirectoryStore(testDatabaseUrl());
     await d.replaceChannels(
       [{ channelId: "C-one", name: "one", isPrivate: true }],
       [
@@ -370,21 +396,10 @@ describe("private-channel membership (authorizes private-channel sends, §10)", 
     );
     assert.equal(await d.channelMembership("C-one", "U-leaving"), false);
     assert.equal(await d.channelMembership("C-one", "U-keep"), true);
-  });
-
-  it("uses one Slack Connect roster without making a private room an ordinary send target", async () => {
-    const d = createDirectoryStore();
-    await d.replaceChannels(
-      [{ channelId: "C-connect", name: "connect", isPrivate: true, isExternal: true }],
-      [{ channelId: "C-connect", principalId: "U-member" }],
-    );
-    assert.equal(await d.channelMembership("C-connect", "U-member"), true);
-    assert.equal(await d.channelMember("C-connect", "U-member"), false);
-    assert.deepEqual(await d.listChannelsFor("U-member"), []);
   });
 });
 
 it("live channel observations survive older snapshots but yield to later removal", async () => {
   const { directoryObservationCases } = await import("./support/directory-observation-cases.ts");
-  await directoryObservationCases(createDirectoryStore());
+  await directoryObservationCases(createPostgresDirectoryStore(testDatabaseUrl()));
 });

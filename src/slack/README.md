@@ -46,29 +46,31 @@ for selected people or conversation scopes. It is off by default. The Slack app 
 support [`task_card`](https://docs.slack.dev/reference/block-kit/blocks/task-card-block)
 blocks and have `chat:write`.
 
-After QM commits to answering, one card is posted in the existing reply thread and
-updated in place: **Working**, **Waiting to resume**, **Background work**, **Monitoring**,
-or **No active work**. This describes recorded activity, not success, failure or delivery.
-Quiet ambient turns and unthreaded DMs do not create cards. Cards are visible to everyone
-in their thread; own status cards and edits are excluded from conversation history.
+After QM has been working for ten seconds, one card is posted in the existing reply thread
+and updated in place. Its title is the current step's tool `purpose`, a background job's or
+watch's purpose, or **Waiting on subagents**, prefixed with the acknowledgement emoji.
+Subagents of the thread, including their own subagents, jobs and watches, appear as plan
+rows with their latest step. A subtle **Follow via QM Web** link opens the exact web
+conversation with normal authorization; without a configured web URL, it is omitted.
+Quiet ambient turns, unthreaded DMs and turns that finish within ten seconds do not create
+cards. Cards are visible to everyone in their thread; own status cards and edits are
+excluded from conversation history.
 
 Waiting cards survive turns and restarts. Only this conversation's registered background
 jobs and enabled, unexpired process monitors count, not recurring crons or agent prose.
 Unwatched exits become visible when checked, reconciled during sandbox setup, or expired.
-Commands and monitor instructions are never rendered. After more than five minutes,
-including waits, a subtle **Follow via QM Web** link opens the exact web conversation
-with normal authorization. Without a configured web URL, the link is omitted.
+Commands and monitor instructions are never rendered.
 
-A minute sweep refreshes activity and retries transient failures. Durable receipts and
-per-thread leases preserve card identity across workers; expired run leases are shown as
-waiting, not working. Slack has no conditional writes: late updates are repaired, and an
-ambiguous initial post can duplicate if Slack does not deduplicate `client_msg_id`.
-An outage can leave a stale card until recovery. Status calls have a separate five-second
-timeout and never delay reply delivery.
+A five-second sweep refreshes activity and retries transient failures; a sweep that would
+render the same card writes nothing. Durable receipts and per-thread leases preserve card
+identity across workers; expired run leases are shown as waiting, not working. Slack has no
+conditional writes: late updates are repaired, and an ambiguous initial post can duplicate
+if Slack does not deduplicate `client_msg_id`. An outage can leave a stale card until
+recovery. Status calls have a separate five-second timeout and never delay reply delivery.
 
-Once no activity remains, the card settles without a spinner and is no longer tracked.
-Later work creates a fresh card. Disabling the flag settles existing cards without
-stopping work or deleting messages. Native session status and Stop events are not used.
+Once no activity remains and the thread has no reply waiting in the delivery outbox, the
+card is deleted and no longer tracked. Later work creates a fresh card. Disabling the flag
+removes open cards without stopping work. Native session status and Stop events are not used.
 
 > **Running locally alongside another developer? Each dev needs their OWN app.**
 > See [Local dev with multiple developers](#local-dev-with-multiple-developers)
@@ -82,7 +84,7 @@ One process — core boots the Slack surface itself when the tokens are in its e
 ```bash
 cd ~/Programming/qm
 nvm use
-HARNESS=pi ORG_ID=acme ANTHROPIC_API_KEY=… \
+ORG_ID=acme ANTHROPIC_API_KEY=… \
 SLACK_BOT_TOKEN=xoxb-… SLACK_APP_TOKEN=xapp-… \
 npm start
 ```
@@ -174,12 +176,13 @@ the tokens, core simply runs without Slack.
   one message is **collapsed** to a single turn while one is in flight (`reactionsInFlight` guard), so an
   emoji-pile can't wake the agent once per emoji. _(Bounded by design: a reaction on someone else's non-root reply
   inside a followed thread isn't surfaced — the message thread-follow path owns that conversation.)_
-- **Dangerous commands ask for approval in Slack.** When a tool call hits a
-  `require_approval` command-policy rule, the bot posts buttons for **Allow once**,
-  **Allow session**, **Allow always**, and **Deny**. Session/always approvals are exact-command
-  grants; deny rules still cannot be bypassed. This works whether the turn _paused_ awaiting
+- **Commands matching a configured approval rule ask for approval in Slack.** No command-policy
+  rules ship by default. When a tool call hits an administrator-configured `require_approval`
+  rule, the bot posts buttons for **Allow once**, **Allow session**, **Allow always**, and
+  **Deny**. Each grant covers the matched rule, not only the exact command text; deny rules
+  still cannot be bypassed. This works whether the turn _paused_ awaiting
   approval (`pending_approval`) or _finished with a reply but skipped_ the gated command
-  (collect-mode `ok` + `pendingApprovals`, what the real Pi harness does) — in the latter case
+  (collect-mode `ok` + `pendingApprovals`, what the real agent does) — in the latter case
   the buttons are posted alongside the reply. Clicking re-runs the turn with the command approved.
 - **Hand-offs are plain DMs.** When channel work needs another member's own logins, files or
   memory, the agent follows the `hand-off` skill: in Open conversations it uses the requester's own
@@ -252,8 +255,8 @@ your per-dev name + tokens live only in your local app and your gitignored `.env
 | Slack                                                                                                            | Core                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `app_mention` / `message.im`                                                                                     | `POST /v1/turns`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `message.channels` / `message.groups` in a thread where the bot has a stake (it posted or was really @mentioned) | `POST /v1/turns` with `unprompted: true` (+ serialized conversation context) → core runs turn detection; `status: "silent"` ⇒ post nothing; `status: "react"` ⇒ add reactions and post nothing                                                                                                                                                                                                                                                                                                                                                                         |
-| `reaction_added` / `reaction_removed` on a message the bot has a stake in (DM / own message / followed root)     | `reactions.get` to read the message + its emoji → `POST /v1/turns` with `unprompted: true` → core runs turn detection; `status: "silent"` ⇒ post nothing; `status: "react"` ⇒ add reactions and post nothing                                                                                                                                                                                                                                                                                                                                                           |
+| `message.channels` / `message.groups` in a thread where the bot has a stake (it posted or was really @mentioned) | `POST /v1/turns` with `origin: {kind: "ambient"}` (+ serialized conversation context) → core runs turn detection; `status: "silent"` ⇒ post nothing; `status: "react"` ⇒ add reactions and post nothing                                                                                                                                                                                                                                                                                                                                                                |
+| `reaction_added` / `reaction_removed` on a message the bot has a stake in (DM / own message / followed root)     | `reactions.get` to read the message + its emoji → `POST /v1/turns` with `origin: {kind: "ambient"}` → core runs turn detection; `status: "silent"` ⇒ post nothing; `status: "react"` ⇒ add reactions and post nothing                                                                                                                                                                                                                                                                                                                                                  |
 | user id + `users.info` (guest/restricted/other-team → guest)                                                     | `actor` + `isExternalGuest`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `conversations.info.is_ext_shared`                                                                               | audience contains a non-internal member → core refuses                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | DM channel                                                                                                       | `threadRef` = `dm:<channel>` (one continuous session per DM — channel-scoped; the assistant `thread_ts` only routes the reply + native typing status, never session identity)                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -279,16 +282,10 @@ your per-dev name + tokens live only in your local app and your gitignored `.env
 owned apps request 200-message pages and return up to 100 messages by default.
 Shared-app installations use 15 for both defaults regardless of this setting.
 An explicit tool count overrides the result count, but not the live page size.
-Stored mirror reads keep their existing window; shadow comparisons match the live page size.
+Stored mirror reads keep their existing window.
 
-## Mirror qualification
+## Mirror context
 
-`SLACK_CONTEXT_SOURCE` controls conversation context and default Slack tool reads:
+Conversation context and default Slack tool reads come from stored Slack events. The first read of a conversation in each core process also pulls one page of Slack history, stores it, and merges it with stored events, so a fresh install or an empty mirror still has context; later reads use stored events only. Stored context may omit earlier messages, missed events, reactions, and attachment details.
 
-- `live` (default) keeps Slack history as the source, including automatic channel thread expansion.
-- `shadow` returns the same live context while comparing stored events in the background. It logs `slack_mirror_shadow` counts for missing messages, text differences, and missing thread parents. It does not log message text or channel identifiers, backfill history, or wait for comparison before returning context. The live page is snapshotted before callers add trigger context, and shadow uses the same stored-message selection as mirror mode. Thread selection matches Slack’s first page, including its limitation that newer replies beyond that page may be absent. Channel roots use the newest page, and thread expansion truncation is tracked separately from root-page truncation. An extra stored row distinguishes exactly full pages from truncated pages; it does not prove complete Slack coverage. Counts cover raw message fields, not complete rendered context or author/subtype fidelity. At most one comparison runs per Slack client; concurrent reads are not all sampled.
-- `mirror` explicitly enables stored context and mirror search, with the documented partial coverage and bounded live fallback. Keep this opt-in until shadow evidence and development qualification are satisfactory.
-
-Ingestion continues in every mode. Shadow mismatch counts describe the sampled live window, not complete channel coverage. Compare channel and thread samples, edits/deletes, and normal agent turns before enabling mirror reads. No automatic mode promotion occurs.
-
-Slack mirror records preserve provider subtypes so stored context uses the same system-message filtering as live context. A missing stored subtype means legacy or unobserved metadata; an empty subtype means a verified ordinary message. Partial event updates preserve omitted subtype and thread metadata. Mirror-mode history fallback shares event content normalization and prefers fresh Slack duplicates; live and shadow reads never backfill their comparison source.
+Slack mirror records preserve provider subtypes so stored context uses the same system-message filtering as live context. A missing stored subtype means legacy or unobserved metadata; an empty subtype means a verified ordinary message. Partial event updates preserve omitted subtype and thread metadata. History fallback shares event content normalization and prefers fresh Slack duplicates.

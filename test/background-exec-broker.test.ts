@@ -1,12 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createBackgroundBroker } from "../src/connectors/background-exec-broker.ts";
-import { createMemoryProcessRegistry } from "../src/processes/process-registry.ts";
 import { redactCommand } from "../src/sandbox/exec-process-session.ts";
 import type { ProcessSandbox, ProcessSession, SandboxHandle, StartProcessOptions } from "../src/sandbox/sandbox.ts";
+import { ProcessSessionGoneError } from "../src/sandbox/exec-process-session.ts";
+import { createPostgresProcessRegistry } from "../src/processes/process-registry.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 const SCOPE = "personal:U1";
-const handle: SandboxHandle = { id: "vm", rootDir: "/workspace", homeDir: "/root" };
+const handle: SandboxHandle = { id: "vm", rootDir: "/workspace", homeDir: "/root", resourceId: "sandbox-1" };
 
 function fakeSandbox(opts?: { seedOutput?: string }) {
   interface Proc {
@@ -59,9 +61,9 @@ function fakeSandbox(opts?: { seedOutput?: string }) {
         readErrors.delete(id);
         throw error;
       }
-      if (missing.has(id)) throw new Error(`no such process session: ${id}`);
+      if (missing.has(id)) throw new ProcessSessionGoneError(id);
       const p = procs.get(id);
-      if (!p) throw new Error(`no such process session: ${id}`);
+      if (!p) throw new ProcessSessionGoneError(id);
       const cur = opts?.sinceCursor ?? 0;
       const maxBytes = opts?.maxBytes ?? 64 * 1024;
       const end = Math.min(p.output.length, cur + maxBytes);
@@ -116,7 +118,7 @@ function fakeSandbox(opts?: { seedOutput?: string }) {
 
 function build(opts?: { ttlMs?: number; ttlMaxMs?: number; scopeId?: string; seedOutput?: string }) {
   const fake = fakeSandbox(opts?.seedOutput !== undefined ? { seedOutput: opts.seedOutput } : undefined);
-  const registry = createMemoryProcessRegistry();
+  const registry = createPostgresProcessRegistry(testDatabaseUrl());
   const broker = createBackgroundBroker({
     sandbox: fake.sandbox,
     registry,
@@ -227,7 +229,7 @@ test("stop is idempotent — re-stopping a dead pid is a no-op (still stopped:tr
 
 test("stop reports stopped:false while the process is still winding down", async () => {
   const fake = fakeSandbox();
-  const registry = createMemoryProcessRegistry();
+  const registry = createPostgresProcessRegistry(testDatabaseUrl());
   const sandbox: ProcessSandbox = { ...fake.sandbox, async signalProcess() {} };
   const broker = createBackgroundBroker({
     sandbox,
@@ -245,7 +247,7 @@ test("stop reports stopped:false while the process is still winding down", async
 
 test("stop actually waits the TERM grace: a process exiting shortly after TERM is never KILLed, even with buffered output", async () => {
   const fake = fakeSandbox({ seedOutput: "lots of buffered output\n" });
-  const registry = createMemoryProcessRegistry();
+  const registry = createPostgresProcessRegistry(testDatabaseUrl());
   const signals: string[] = [];
   const sandbox: ProcessSandbox = {
     ...fake.sandbox,
@@ -273,7 +275,7 @@ test("stop actually waits the TERM grace: a process exiting shortly after TERM i
 
 test("CROSS-SCOPE GUARD: poll/stop of another scope's processId is refused (invariant 1)", async () => {
   const fake = fakeSandbox();
-  const registry = createMemoryProcessRegistry();
+  const registry = createPostgresProcessRegistry(testDatabaseUrl());
   const brokerA = createBackgroundBroker({ sandbox: fake.sandbox, registry, scopeId: "personal:A", pollMs: 20 });
   const brokerB = createBackgroundBroker({ sandbox: fake.sandbox, registry, scopeId: "personal:B", pollMs: 20 });
 
@@ -419,8 +421,8 @@ test("list reports the scope's background jobs from the registry (id, status, st
   const jobs = await broker.list();
   assert.equal(jobs.length, 2);
   const byId = new Map(jobs.map((j) => [j.processId, j]));
-  assert.equal(byId.get(a.processId)!.status.state, "running");
-  assert.equal(byId.get(b.processId)!.status.state, "exited");
+  assert.equal(byId.get(a.processId)!.registryStatus, "running");
+  assert.equal(byId.get(b.processId)!.registryStatus, "exited");
   assert.match(byId.get(a.processId)!.command, /job-a/);
 });
 
@@ -433,14 +435,12 @@ test("list distinguishes a TTL-reaped row from a clean exit (registry view, not 
   const byId = new Map((await broker.list()).map((j) => [j.processId, j]));
   assert.equal(byId.get(clean.processId)!.registryStatus, "running");
   assert.equal(byId.get(killed.processId)!.registryStatus, "reaped");
-  const ks = byId.get(killed.processId)!.status;
-  assert.equal(ks.state, "exited");
-  assert.notEqual(ks.state === "exited" ? ks.code : 0, 0, "a reaped job is NOT surfaced as a clean exit-0");
+  assert.equal("status" in byId.get(killed.processId)!, false, "no exit code is invented from the registry row");
 });
 
 test("start stamps the conversation's sessionRef on the registry row", async () => {
   const fake = fakeSandbox();
-  const registry = createMemoryProcessRegistry();
+  const registry = createPostgresProcessRegistry(testDatabaseUrl());
   const broker = createBackgroundBroker({
     sandbox: fake.sandbox,
     registry,
@@ -458,7 +458,7 @@ test("start stamps the conversation's sessionRef on the registry row", async () 
 
 test("background jobs retain sandbox identity across default changes and reattach only on that sandbox", async () => {
   const { sandbox } = fakeSandbox();
-  const registry = createMemoryProcessRegistry();
+  const registry = createPostgresProcessRegistry(testDatabaseUrl());
   const a = { ...handle, id: "a", resourceId: "resource-a" };
   const b = { ...handle, id: "b", resourceId: "resource-b" };
   const selected: string[] = [];
@@ -485,7 +485,7 @@ test("background jobs retain sandbox identity across default changes and reattac
 
 test("start requires a purpose before launching, and persists a trimmed, redacted label", async () => {
   const { sandbox, starts } = fakeSandbox();
-  const registry = createMemoryProcessRegistry();
+  const registry = createPostgresProcessRegistry(testDatabaseUrl());
   const broker = createBackgroundBroker({ sandbox, registry, scopeId: SCOPE, pollMs: 0 });
   for (const purpose of [undefined, "", " \n "]) {
     await assert.rejects(broker.start(handle, "node server.js", purpose as string), /requires a short purpose/);
@@ -503,4 +503,21 @@ test("start requires a purpose before launching, and persists a trimmed, redacte
   await broker.start(handle, "node server.js", "Another description");
   assert.equal(starts.length, 1, "labels must not alter command-based reattachment");
   assert.equal((await registry.get(result.processId))?.purpose, row?.purpose);
+});
+
+test("a computer discarded at the end of the turn cannot host a background job", async () => {
+  const { broker, registry, starts } = build();
+  const { resourceId: _resourceId, ...scratch } = handle;
+  await assert.rejects(broker.start(scratch, "npm run dev", "Run dev server"), /lasting computer/);
+  assert.equal(starts.length, 0);
+  assert.deepEqual(await registry.listByScope(SCOPE), []);
+});
+
+test("every registered background job records the computer it runs on", async () => {
+  const { broker, registry } = build();
+  await broker.start(handle, "npm run dev", "Run dev server");
+  assert.deepEqual(
+    (await registry.listByScope(SCOPE)).map((row) => row.sandboxId),
+    ["sandbox-1"],
+  );
 });

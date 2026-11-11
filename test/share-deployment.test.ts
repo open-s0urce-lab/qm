@@ -1,5 +1,4 @@
 import { authBrokerRoutes } from "../src/api/routes/auth-broker.ts";
-import { createDirectoryStore } from "../src/directory/directory-store.ts";
 import { createControlService } from "../src/api/control-service.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -13,21 +12,29 @@ import { createDeployStore } from "../src/deploy/deploy-store.ts";
 import { createDeployService, type DeployService } from "../src/deploy/deploy-service.ts";
 import { createAclStore, type AclStore } from "../src/acl/acl-store.ts";
 import {
-  resolveShareTarget,
-  shareDeployment,
   renameDeployment,
   archiveDeployment,
   restoreDeployment,
   getDeployment,
-  getDeploymentShares,
   setDeploymentDisplayName,
 } from "../src/api/routes/deployments.ts";
+import { getDeploymentShares, resolveShareTarget, shareDeployment } from "../src/api/routes/deployment-sharing.ts";
 import type { ApiCtx } from "../src/api/routes/route.ts";
 import type { CapabilityClaims } from "../src/auth/capability-token.ts";
 import type { RecipientResolution } from "../src/directory/directory-store.ts";
 import type { Sandbox, SandboxHandle } from "../src/sandbox/sandbox.ts";
 import { scopeId } from "../src/types.ts";
 import type { FeatureFlagStore } from "../src/feature-flags.ts";
+import { singleProcessDeps } from "./support/single-process.ts";
+import { createPostgresDirectoryStore } from "../src/directory/postgres-directory-store.ts";
+import { testAdvisoryLock, testDatabaseUrl, testDeployBackings, testMap } from "./support/test-database.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
+import { allGrants } from "./support/acl-grants.ts";
+import { bindBootTenant } from "../src/tenants/boot.ts";
+import { TEST_TENANT } from "./support/test-tenant.ts";
+import { companyTest } from "./support/app-handle.ts";
+import { trimTrailingSlashes } from "../src/util/text.ts";
+import { testTenant as tenant } from "./support/test-tenant.ts";
 
 const externalSharingOn = { enabled: async () => true } as unknown as FeatureFlagStore;
 
@@ -36,10 +43,13 @@ type Dir = { resolve: (orgId: string, q: string) => Promise<RecipientResolution>
 function makeDeploy(
   canManageEmail?: (email: string) => Promise<boolean>,
   externalSharing = true,
-): { deploy: DeployService; acl: AclStore } {
-  const acl: AclStore = createAclStore();
+  publicLinksAvailable = true,
+): { deploy: DeployService; acl: AclStore; aclUrl: string } {
+  const aclUrl = testDatabaseUrl();
+  const acl: AclStore = createAclStore(createPostgresGrantStore(aclUrl));
   const deploy = createDeployService({
-    deployStore: createDeployStore(),
+    ...singleProcessDeps(),
+    deployStore: createDeployStore(testDeployBackings()),
     provider: {
       profile: { managedScaleToZero: false },
       apply: async () => ({ host: "127.0.0.1", port: 20200 }),
@@ -49,16 +59,18 @@ function makeDeploy(
     acl,
     ...(canManageEmail ? { canManageEmail } : {}),
     externalSharingAllowed: async () => externalSharing,
+    publicLinksAvailable,
     deployDir: mkdtempSync(join(tmpdir(), "share-api-")),
   });
-  return { deploy, acl };
+  return { deploy, acl, aclUrl };
 }
 
 function apiHarness(directory?: Dir) {
   const { deploy, acl } = makeDeploy();
   const app = createApp({
+    advisoryLock: testAdvisoryLock(),
     deploy,
-    identity: createIdentityService(),
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
     ...(directory ? { directory } : {}),
   } as unknown as Parameters<typeof createApp>[0]);
   return { app, deploy, acl };
@@ -66,27 +78,6 @@ function apiHarness(directory?: Dir) {
 
 const cap = (actorId: string, orgId = "acme"): CapabilityClaims =>
   ({ actorId, orgId, scopeId: scopeId("personal", actorId), exp: 9_999_999_999 }) as CapabilityClaims;
-
-function callShare(
-  app: ReturnType<typeof createApp>,
-  capability: CapabilityClaims | null,
-  id: string,
-  body: unknown,
-  featureFlags = externalSharingOn,
-) {
-  const out: { status?: number; body?: any } = {};
-  const res = {
-    getHeader() {},
-    writeHead(s: number) {
-      out.status = s;
-    },
-    end(d?: string) {
-      out.body = d ? JSON.parse(d) : undefined;
-    },
-  };
-  const ctx = { res, app, deps: { featureFlags }, params: { id }, body, capability } as unknown as ApiCtx;
-  return shareDeployment(ctx).then(() => out);
-}
 
 const one = (principalId: string, displayName: string): RecipientResolution => ({
   kind: "one",
@@ -100,6 +91,7 @@ function callManage(
   id: string,
   body: unknown,
   featureFlags = externalSharingOn,
+  person?: string,
 ) {
   const out: { status?: number; body?: any } = {};
   const res = {
@@ -111,9 +103,18 @@ function callManage(
       out.body = d ? JSON.parse(d) : undefined;
     },
   };
-  const ctx = { res, app, deps: { featureFlags }, params: { id }, body, capability } as unknown as ApiCtx;
+  const actor = person ? { p: person, exp: Date.now() + 60_000 } : null;
+  const ctx = { res, app, deps: { featureFlags }, params: { id }, body, capability, actor } as unknown as ApiCtx;
   return handle(ctx).then(() => out);
 }
+
+const callShare = (
+  app: ReturnType<typeof createApp>,
+  capability: CapabilityClaims | null,
+  id: string,
+  body: unknown,
+  featureFlags = externalSharingOn,
+) => callManage(shareDeployment, app, capability, id, body, featureFlags);
 
 function callDetail(app: ReturnType<typeof createApp>, capability: CapabilityClaims, id: string) {
   const out: { status?: number; body?: any } = {};
@@ -139,7 +140,7 @@ function callDetail(app: ReturnType<typeof createApp>, capability: CapabilityCla
   return getDeployment(ctx).then(() => out);
 }
 
-test("manage endpoints (rename/display-name/archive): agent capability is owner-scoped, source auth is trusted", async () => {
+test("manage endpoints (rename/display-name/archive): agent capability is owner-scoped, no principal is refused", async () => {
   const { app, deploy } = apiHarness();
   const d = await app.deploy({
     ownerScopeId: scopeId("personal", "U1"),
@@ -162,7 +163,8 @@ test("manage endpoints (rename/display-name/archive): agent capability is owner-
   );
   assert.equal((await callManage(renameDeployment, app, cap("U1"), d.id, { name: "renamed" })).status, 200);
 
-  assert.equal((await callManage(archiveDeployment, app, null, d.id, {})).status, 200);
+  assert.equal((await callManage(archiveDeployment, app, null, d.id, {})).status, 403);
+  assert.equal((await callManage(archiveDeployment, app, cap("U1"), d.id, {})).status, 200);
   assert.equal((await deploy.reachDeployment("renamed", "U1")).status, "not_found");
 });
 
@@ -186,6 +188,7 @@ test("deployment detail is viewer-gated and fixes the permission/gitUrl wire con
   assert.equal(visible.body.deployment.versions[0].snapshotDir, undefined);
   assert.equal(visible.body.deployment.versions[0].entrypoint, undefined);
   assert.equal(visible.body.deployment.publicUrl, undefined);
+  assert.equal(visible.body.deployment.webUrl, `/deployments/${d.id}/`);
   assert.equal((await callDetail(app, cap("U3"), d.id)).status, 404);
 });
 
@@ -298,12 +301,18 @@ test("share endpoint: only the owner can share (non-owner capability → 403)", 
   });
   const r = await callShare(app, cap("U2"), "owned", { scope: "org" });
   assert.equal(r.status, 403);
+  assert.equal(r.body.error, "forbidden");
   assert.match(r.body.message, /only the owner/);
 });
 
 test("share endpoint: unknown app → 404; no capability → 403; bad/ambiguous/missing args → 400", async () => {
   const { app } = apiHarness();
-  assert.equal((await callShare(app, cap("U1"), "ghost", { scope: "org" })).status, 404);
+  const ghost = await callShare(app, cap("U1"), "ghost", { scope: "org" });
+  assert.equal(ghost.status, 404);
+  assert.equal(ghost.body.error, "not_found");
+  const ghostPublic = await callShare(app, cap("U1"), "ghost", { public: true });
+  assert.equal(ghostPublic.status, 404);
+  assert.equal(ghostPublic.body.error, "not_found");
   assert.equal((await callShare(app, null, "ghost", { scope: "org" })).status, 403);
   await app.deploy({ ownerScopeId: scopeId("personal", "U1"), createdBy: "U1", entrypoint: "x", files: [], name: "a" });
   assert.equal(
@@ -384,7 +393,7 @@ test('resolveShareTarget: scope "org"→org, scope id verbatim, recipient→pers
 const APP_FILES = [{ path: "server.js", data: new TextEncoder().encode("listen") }];
 const appSandbox = (): Sandbox => {
   const under = (dir: string) => {
-    const d = (dir ?? "").replace(/^\.?\/+/, "").replace(/\/+$/, "");
+    const d = trimTrailingSlashes((dir ?? "").replace(/^\.?\/+/, ""));
     return APP_FILES.filter((f) => !d || d === "." || f.path === d || f.path.startsWith(`${d}/`));
   };
   return {
@@ -405,14 +414,11 @@ function toolCtx(deploy: DeployService): ToolContext {
   return createToolContext({
     sandbox: appSandbox(),
     provision: async () => ({}) as SandboxHandle,
-    layers: [
-      { scopeId: scopeId("personal", "U1"), mountPath: "", mode: "rw" },
-      { scopeId: scopeId("org", "default-org"), mountPath: "global", mode: "ro" },
-    ],
+    writableScopeId: scopeId("personal", "U1"),
+    readOnlyScopeIds: [scopeId("org", "default-org")],
     commandPolicy: () => ({}) as never,
     authorizeCommand: () => false,
     grantedHandles: [],
-    workspace: {} as never,
     deploy,
     acl: {} as never,
     createdBy: "U1",
@@ -454,7 +460,7 @@ test("transferDeploymentOwner re-homes the app to the teammate: they own it, pri
   assert.equal((await deploy.reachDeployment("handover", "U1")).status, "ok", "the giver isn't locked out");
   assert.equal((await deploy.reachDeployment("handover", "U9")).status, "denied");
 
-  assert.equal((await acl.grantsFor(scopeId("personal", "U1"), `deployment:${d.id}`)).length, 0);
+  assert.equal((await acl.grantsFor(tenant, scopeId("personal", "U1"), `deployment:${d.id}`)).length, 0);
 
   await deploy.shareDeployment(d.id, scopeId("personal", "U4"), "read", { createdBy: "V1" });
   assert.equal((await deploy.reachDeployment("handover", "U4")).status, "ok");
@@ -505,7 +511,7 @@ test("transferDeploymentOwner is home authority — a write ('manage') grantee c
     name: "kept",
   });
   await deploy.shareDeployment(d.id, scopeId("personal", "U2"), "write", { createdBy: "U1" });
-  assert.equal(await deploy.canManageDeployment(d.id, "U2"), true, "U2 can manage…");
+  assert.equal(await deploy.canManageDeployment(d.id, { actorId: "U2" }), true, "U2 can manage…");
   await assert.rejects(
     () => deploy.transferDeploymentOwner("kept", scopeId("personal", "U2"), { callerId: "U2" }),
     /only the owner/,
@@ -515,7 +521,7 @@ test("transferDeploymentOwner is home authority — a write ('manage') grantee c
 });
 
 test("transferDeploymentOwner to the current home is a no-op", async () => {
-  const { deploy, acl } = makeDeploy();
+  const { deploy, aclUrl } = makeDeploy();
   const d = await deploy.deploy({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -526,7 +532,7 @@ test("transferDeploymentOwner to the current home is a no-op", async () => {
   await deploy.transferDeploymentOwner("same", scopeId("personal", "U1"), { callerId: "U1" });
   const after = (await deploy.listDeployments()).find((x) => x.id === d.id)!;
   assert.equal(after.ownerScopeId, scopeId("personal", "U1"));
-  assert.equal((await acl.list()).length, 0, "no self-grant sprayed by a no-op transfer");
+  assert.deepEqual(await allGrants(aclUrl), [], "no self-grant sprayed by a no-op transfer");
 });
 
 test("deployment public access is explicit, owner-only, and reversible", async () => {
@@ -545,6 +551,7 @@ test("deployment public access is explicit, owner-only, and reversible", async (
 
   const denied = await callShare(app, cap("U2"), "public-toggle", { public: true });
   assert.equal(denied.status, 403, "only the owner may make an app public");
+  assert.equal(denied.body.error, "forbidden");
 
   const enabled = await callShare(app, cap("U1"), "public-toggle", { public: true });
   assert.equal(enabled.status, 200);
@@ -566,9 +573,38 @@ test("deployment public access is explicit, owner-only, and reversible", async (
   assert.equal((await app.getDeployment("public-toggle"))?.public, undefined);
 });
 
+test("without an apps domain, a public link is refused on the share route and the agent's apps tool", async () => {
+  const { deploy } = makeDeploy(undefined, true, false);
+  const app = createApp({
+    advisoryLock: testAdvisoryLock(),
+    deploy,
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
+  } as unknown as Parameters<typeof createApp>[0]);
+  await app.deploy({
+    ownerScopeId: scopeId("personal", "U1"),
+    createdBy: "U1",
+    entrypoint: "x",
+    files: [],
+    name: "path-only",
+  });
+  const refused = await callShare(app, cap("U1"), "path-only", { public: true });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error, "public_links_unavailable");
+  await assert.rejects(
+    () => toolCtx(deploy).setDeploymentPublic("path-only", true),
+    /Public links need an apps domain/,
+  );
+  assert.equal((await app.getDeployment("path-only"))?.public, undefined);
+  assert.equal((await callShare(app, cap("U1"), "path-only", { public: false })).status, 200);
+});
+
 test("with external app sharing off, public links and outside emails are refused while org sharing still works", async () => {
   const { deploy } = makeDeploy(async (email) => email.endsWith("@acme.test"), false);
-  const app = createApp({ deploy, identity: createIdentityService() } as unknown as Parameters<typeof createApp>[0]);
+  const app = createApp({
+    advisoryLock: testAdvisoryLock(),
+    deploy,
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
+  } as unknown as Parameters<typeof createApp>[0]);
   const off = { enabled: async () => false } as unknown as FeatureFlagStore;
   await app.deploy({
     ownerScopeId: scopeId("personal", "U1"),
@@ -602,7 +638,7 @@ test("with external app sharing off, public links and outside emails are refused
 
   const d = (await app.getDeployment("locked"))!;
   await assert.rejects(
-    app.grant({
+    app.grant(tenant, {
       ownerScopeId: d.ownerScopeId,
       ref: `deployment:${d.id}`,
       granteeScopeId: scopeId("personal", "guest@elsewhere.test"),
@@ -632,6 +668,18 @@ test("deployment permissions are visible only to the owner, including for manage
   assert.equal((await callManage(getDeploymentShares, app, cap("U1"), "missing", {})).status, 404);
   await callShare(app, cap("U1"), "permissions", { scope: "personal:U2", access: "none" });
   assert.deepEqual((await callManage(getDeploymentShares, app, cap("U1"), "permissions", {})).body.grantees, []);
+});
+
+test("a signed-in person reads and changes their app's sharing as themselves, without an agent capability", async () => {
+  const { app } = apiHarness();
+  await app.deploy({ ownerScopeId: "personal:U1", createdBy: "U1", entrypoint: "x", files: [], name: "browser-share" });
+  const asPerson = (handle: (ctx: ApiCtx) => Promise<void>, person: string, body: unknown) =>
+    callManage(handle, app, null, "browser-share", body, externalSharingOn, person);
+  assert.equal((await asPerson(shareDeployment, "U1", { scope: "personal:U2", access: "view" })).status, 200);
+  const shares = await asPerson(getDeploymentShares, "U1", {});
+  assert.deepEqual([shares.status, shares.body.grantees], [200, [{ scope: "personal:U2", permission: "read" }]]);
+  assert.equal((await asPerson(getDeploymentShares, "U2", {})).status, 403);
+  assert.equal((await asPerson(shareDeployment, "U2", { scope: "org", access: "view" })).status, 403);
 });
 
 test("app email grants normalize, dedupe, revoke, and reject external manage without changing the grant", async () => {
@@ -672,16 +720,23 @@ test("directory email recipients retain manage access", async () => {
   assert.deepEqual(await deploy.deploymentGrantees(d.id), [
     { scope: "personal:member@example.com", permission: "write" },
   ]);
-  assert.equal(await deploy.canManageDeployment(d.id, "member@example.com"), true);
+  assert.equal(await deploy.canManageDeployment(d.id, { actorId: "member@example.com" }), true);
 });
 
-test("exact email read grants admit app-only login and guest reach without membership or source access", async () => {
+test("exact email read grants admit app-only login and guest reach without membership or source access", async (t) => {
+  await bindBootTenant(async () => undefined);
+  t.after(() => bindBootTenant(async () => TEST_TENANT));
   const { deploy, acl } = makeDeploy();
-  const identity = createIdentityService();
-  const directory = createDirectoryStore();
-  const app = createApp({ deploy, acl, identity, directory, auditLog: { record() {} } } as unknown as Parameters<
-    typeof createApp
-  >[0]);
+  const identity = createIdentityService(testMap(), { externalMembers: testMap() });
+  const directory = createPostgresDirectoryStore(testDatabaseUrl());
+  const app = createApp({
+    advisoryLock: testAdvisoryLock(),
+    deploy,
+    acl,
+    identity,
+    directory,
+    auditLog: { record() {} },
+  } as unknown as Parameters<typeof createApp>[0]);
   const d = await app.deploy({
     ownerScopeId: "personal:U1",
     createdBy: "U1",
@@ -698,6 +753,7 @@ test("exact email read grants admit app-only login and guest reach without membe
     const handle = authBrokerRoutes.find((r) => "path" in r && r.path.endsWith("email-allowed"))!.handle;
     await handle({
       app,
+      tenant,
       deps: { identity, acl, featureFlags },
       url: new URL(`http://core/v1/auth/broker/email-allowed?email=${encodeURIComponent(email)}`),
       res: {
@@ -724,7 +780,7 @@ test("exact email read grants admit app-only login and guest reach without membe
   assert.deepEqual(await allowed("other@example.com"), { allowed: false });
   assert.equal(await app.effectiveDeploymentPermission(d, "Invitee@Example.com"), "read");
   assert.equal(await app.effectiveDeploymentPermission(d, "other@example.com"), null);
-  assert.equal(await app.deploymentGitPermissionFor(d.id, email), null);
+  assert.equal(await app.deploymentGitPermissionFor(d.id, { actorId: email }), null);
   assert.equal((await app.reachDeployment(d.id, email)).status, "ok");
   assert.equal(await app.directoryMember(email), null);
   assert.equal(identity.externalMember(email), undefined);
@@ -744,7 +800,7 @@ test("exact email read grants admit app-only login and guest reach without membe
     { ref: "deployment:missing", granteeScopeId: `personal:${email}`, permission: "read" as const },
     { ref: `deployment:${d.id}`, granteeScopeId: "org:default-org" as const, permission: "read" as const },
   ])
-    await acl.grant({ ownerScopeId: "personal:U1", grantedBy: "U1", ...grant });
+    await acl.grant(tenant, { ownerScopeId: "personal:U1", grantedBy: "U1", ...grant });
   assert.deepEqual(
     await allowed(email),
     { allowed: false },
@@ -755,10 +811,11 @@ test("exact email read grants admit app-only login and guest reach without membe
 test("uniform app share accepts exact emails and enforces view-only outside the directory", async () => {
   const { deploy, acl } = makeDeploy();
   const app = createApp({
+    advisoryLock: testAdvisoryLock(),
     deploy,
     acl,
-    identity: createIdentityService(),
-    directory: createDirectoryStore(),
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
+    directory: createPostgresDirectoryStore(testDatabaseUrl()),
     auditLog: { record() {} },
   } as unknown as Parameters<typeof createApp>[0]);
   const d = await app.deploy({ ownerScopeId: "personal:U1", createdBy: "U1", entrypoint: "x", files: [] });
@@ -781,13 +838,14 @@ test("uniform app share accepts exact emails and enforces view-only outside the 
   assert.equal(moved.ok, false);
 });
 
-test("new email grants send an app-specific invitation once; re-adds and revocations send nothing", async () => {
+companyTest("new email grants send an app-specific invitation once; re-adds and revocations send nothing", async () => {
   const { deploy, acl } = makeDeploy();
   const sent: Array<{ to: string; subject: string; text: string; html: string }> = [];
   const app = createApp({
+    advisoryLock: testAdvisoryLock(),
     deploy,
     acl,
-    identity: createIdentityService(),
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
     deployAppsDomain: "apps.example.com",
     inviteMailer: {
       async send(message: (typeof sent)[number]) {
@@ -806,12 +864,12 @@ test("new email grants send an app-specific invitation once; re-adds and revocat
   await app.setDeploymentDisplayName(d.id, "Status <page>");
   const added = await callShare(app, cap("U1"), d.id, { email: "  Invitee@Example.com " });
   assert.equal(added.status, 200);
-  assert.deepEqual(added.body.invitation, { emailSent: true, appUrl: "https://status-page.apps.example.com/" });
+  assert.deepEqual(added.body.invitation, { emailSent: true, appUrl: "https://acme1-status-page.apps.example.com/" });
   assert.equal(sent.length, 1);
   assert.equal(sent[0]!.to, "invitee@example.com");
   assert.equal(sent[0]!.subject, "You've been invited to Status <page>");
   assert.match(sent[0]!.text, /Sign in using this email address \(invitee@example.com\)/);
-  assert.match(sent[0]!.text, /https:\/\/status-page\.apps\.example\.com\//);
+  assert.match(sent[0]!.text, /https:\/\/acme1-status-page\.apps\.example\.com\//);
   assert.doesNotMatch(sent[0]!.text, /single-use|token=/);
   assert.match(sent[0]!.html, /Status &lt;page&gt;/);
   const repeated = await Promise.all(
@@ -828,7 +886,7 @@ test("new email grants send an app-specific invitation once; re-adds and revocat
   assert.equal(sent.length, 2);
 });
 
-test("failed invitation delivery leaves the grant and reports the failure and manual app link", async () => {
+companyTest("failed invitation delivery leaves the grant and reports the failure and manual app link", async () => {
   for (const mailer of [
     undefined,
     {
@@ -839,9 +897,10 @@ test("failed invitation delivery leaves the grant and reports the failure and ma
   ]) {
     const { deploy, acl } = makeDeploy();
     const app = createApp({
+      advisoryLock: testAdvisoryLock(),
       deploy,
       acl,
-      identity: createIdentityService(),
+      identity: createIdentityService(testMap(), { externalMembers: testMap() }),
       deployAppsDomain: "apps.example.com",
       inviteMailer: mailer,
     } as unknown as Parameters<typeof createApp>[0]);
@@ -856,21 +915,52 @@ test("failed invitation delivery leaves the grant and reports the failure and ma
     assert.equal(added.status, 200);
     assert.equal(added.body.invitation.emailSent, false);
     assert.match(added.body.invitation.emailProblem, mailer ? /mail unavailable/ : /not configured/);
-    assert.equal(added.body.invitation.appUrl, "https://status-page.apps.example.com/");
+    assert.equal(added.body.invitation.appUrl, "https://acme1-status-page.apps.example.com/");
     assert.deepEqual(await deploy.deploymentGrantees(d.id), [
       { scope: "personal:invitee@example.com", permission: "read" },
     ]);
   }
 });
 
-test("uniform app share uses the same invitation sender", async () => {
+test("a company without an app handle gets no app link in the invitation and no email", async () => {
   const { deploy, acl } = makeDeploy();
   const sent: string[] = [];
   const app = createApp({
+    advisoryLock: testAdvisoryLock(),
     deploy,
     acl,
-    identity: createIdentityService(),
-    directory: createDirectoryStore(),
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
+    deployAppsDomain: "apps.example.com",
+    inviteMailer: {
+      async send(message: { to: string }) {
+        sent.push(message.to);
+        return "sent";
+      },
+    },
+  } as unknown as Parameters<typeof createApp>[0]);
+  const d = await app.deploy({
+    ownerScopeId: "personal:U1",
+    createdBy: "U1",
+    entrypoint: "x",
+    files: [],
+    name: "status-page",
+  });
+  const added = await callShare(app, cap("U1"), d.id, { email: "invitee@example.com" });
+  assert.equal(added.status, 200);
+  assert.equal(added.body.invitation.emailSent, false);
+  assert.equal(added.body.invitation.appUrl, undefined);
+  assert.deepEqual(sent, []);
+});
+
+companyTest("uniform app share uses the same invitation sender", async () => {
+  const { deploy, acl } = makeDeploy();
+  const sent: string[] = [];
+  const app = createApp({
+    advisoryLock: testAdvisoryLock(),
+    deploy,
+    acl,
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
+    directory: createPostgresDirectoryStore(testDatabaseUrl()),
     deployAppsDomain: "apps.example.com",
     inviteMailer: {
       async send(message: { to: string }) {

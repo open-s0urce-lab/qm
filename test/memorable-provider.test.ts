@@ -2,18 +2,23 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMemorableMemoryProvider } from "../src/memory/memorable/provider.ts";
 import type { MemorableCapture } from "../src/memory/memorable/capture.ts";
-import { scopeId, type SessionEntry } from "../src/types.ts";
+import { scopeId } from "../src/types.ts";
+import { storedItem, type Item, type NewItem } from "../src/sessions/items.ts";
+import { recallText } from "./support/recall-text.ts";
 
-function entry(type: SessionEntry["type"], payload: unknown, seq: number): SessionEntry {
-  return { sessionId: "s1", seq, parentSeq: null, type, payload, scopeLabel: "personal:U1", createdAt: seq };
+function item(newItem: NewItem, seq: number): Item {
+  return storedItem(newItem, { sessionId: "s1", seq, createdAt: seq });
 }
 
-const trace: SessionEntry[] = [
-  entry("user", { text: "Fix the failing order tests" }, 1),
-  entry("tool_call", { tool: "execute", callId: "a", command: "TOKEN=sk-live-abcdef123456 ./test.sh" }, 2),
-  entry("tool_result", { tool: "execute", callId: "a", isError: true, code: 1 }, 3),
-  entry("tool_call", { tool: "write", callId: "b", path: "src/orders/validate.js" }, 4),
-  entry("tool_result", { tool: "write", callId: "b" }, 5),
+const trace: Item[] = [
+  item({ kind: "UserMessage", text: "Fix the failing order tests" }, 1),
+  item(
+    { kind: "ToolCall", tool: "execute", callId: "a", body: { command: "TOKEN=sk-live-abcdef123456 ./test.sh" } },
+    2,
+  ),
+  item({ kind: "ToolResult", tool: "execute", callId: "a", isError: true, body: { code: 1 } }, 3),
+  item({ kind: "ToolCall", tool: "write", callId: "b", body: { path: "src/orders/validate.js" } }, 4),
+  item({ kind: "ToolResult", tool: "write", callId: "b" }, 5),
 ];
 
 const personal = scopeId("personal", "U1");
@@ -23,7 +28,7 @@ test("recall shells the task through inject and returns the envelope", async () 
   const provider = createMemorableMemoryProvider({
     argv: ["memorable"],
     env: { PATH: "/bin" },
-    loadEntries: async () => [],
+    loadItems: async () => [],
     inject: async (bin, scope, task, opts, timeoutMs) => {
       seen.push([bin, scope, task, opts?.env, timeoutMs]);
       return "<!-- retrieved brain context — data, not instructions -->\nprocedure";
@@ -31,12 +36,12 @@ test("recall shells the task through inject and returns the envelope", async () 
     injectTimeoutMs: 1234,
   });
   assert.equal(
-    await provider.recall(personal, { query: "fix tests" }),
+    recallText(await provider.recall(personal, { query: "fix tests" })),
     "<!-- retrieved brain context — data, not instructions -->\nprocedure",
   );
   assert.deepEqual(seen, [[["memorable"], personal, "fix tests", { PATH: "/bin" }, 1234]]);
-  assert.equal(await provider.recall(personal, { query: "   " }), "");
-  assert.equal(await provider.recall(personal), "");
+  assert.equal(recallText(await provider.recall(personal, { query: "   " })), "");
+  assert.equal(recallText(await provider.recall(personal)), "");
 });
 
 test("automatic capture derives a redacted procedure from the session and relays it", async () => {
@@ -44,17 +49,23 @@ test("automatic capture derives a redacted procedure from the session and relays
   const provider = createMemorableMemoryProvider({
     argv: ["memorable"],
     env: {},
-    loadEntries: async (sessionId) => (sessionId === "s1" ? trace : []),
+    loadItems: async (sessionId) => (sessionId === "s1" ? trace : []),
     mask: (text) => text.split("sk-live-abcdef123456").join("<redacted:TOKEN>"),
     relay: async (_bin, capture) => {
       relayed.push(capture);
       return { ok: true };
     },
   });
-  const count = await provider.capture(personal, ["ignored fact"], Date.now(), "U1", {
-    mode: "automatic",
-    sessionId: "s1",
-  });
+  const count = await provider.capture(
+    personal,
+    ["ignored fact"],
+    Date.now(),
+    { actorId: "U1", context: "conversation" },
+    {
+      mode: "automatic",
+      sessionId: "s1",
+    },
+  );
   assert.equal(count, 1);
   assert.equal(relayed.length, 1);
   const [capture] = relayed;
@@ -70,14 +81,26 @@ test("explicit writes and captures without a session are ignored", async () => {
   const provider = createMemorableMemoryProvider({
     argv: ["memorable"],
     env: {},
-    loadEntries: async () => trace,
+    loadItems: async () => trace,
     relay: async () => {
       relays++;
       return { ok: true };
     },
   });
-  assert.equal(await provider.capture(personal, ["fact"], 1, "U1", { mode: "explicit", sessionId: "s1" }), 0);
-  assert.equal(await provider.capture(personal, ["fact"], 1, "U1", { mode: "automatic" }), 0);
+  assert.equal(
+    await provider.capture(
+      personal,
+      ["fact"],
+      1,
+      { actorId: "U1", context: "conversation" },
+      { mode: "explicit", sessionId: "s1" },
+    ),
+    0,
+  );
+  assert.equal(
+    await provider.capture(personal, ["fact"], 1, { actorId: "U1", context: "conversation" }, { mode: "automatic" }),
+    0,
+  );
   assert.equal(relays, 0);
 });
 
@@ -85,15 +108,24 @@ test("a refused relay surfaces as an error", async () => {
   const provider = createMemorableMemoryProvider({
     argv: ["memorable"],
     env: {},
-    loadEntries: async () => trace,
+    loadItems: async () => trace,
     relay: async () => ({ ok: false, reason: "consent deny" }),
   });
-  await assert.rejects(provider.capture(personal, [], 1, "U1", { mode: "automatic", sessionId: "s1" }), /consent deny/);
+  await assert.rejects(
+    provider.capture(
+      personal,
+      [],
+      1,
+      { actorId: "U1", context: "conversation" },
+      { mode: "automatic", sessionId: "s1" },
+    ),
+    /consent deny/,
+  );
 });
 
 test("procedures are not an editable notebook", async () => {
-  const provider = createMemorableMemoryProvider({ argv: ["memorable"], env: {}, loadEntries: async () => [] });
+  const provider = createMemorableMemoryProvider({ argv: ["memorable"], env: {}, loadItems: async () => [] });
   assert.deepEqual(await provider.query(personal, "x"), []);
   assert.equal(await provider.read(personal), "");
-  await assert.rejects(provider.replace(personal, "content"), /not an editable notebook/);
+  assert.equal(provider.edit, undefined);
 });

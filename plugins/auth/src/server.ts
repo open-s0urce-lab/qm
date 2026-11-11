@@ -11,7 +11,8 @@ import { claimOnce, withinRateLimit, ClaimStoreUnavailableError, type ClaimStore
 import { coreEmailAllowed } from "../../chassis/src/external-members.ts";
 import { mintIdToken, pkceMatches, safeEqual, subjectFor, TokenSigner, type AuthRequest } from "./tokens.ts";
 import { ID_TOKEN_ALG, type SigningKey } from "./keys.ts";
-import { renderSignInEmail, type Mailer } from "./email.ts";
+import type { Mailer } from "../../chassis/src/resend.ts";
+import { renderSignInEmail } from "./email.ts";
 import { confirmSignInPage, signInPage, linkSentPage, problemPage, CONFIRM_PAGE_CSP, PAGE_CSP } from "./pages.ts";
 
 const MAX_FORM_BYTES = 8 * 1024;
@@ -112,7 +113,8 @@ function readAuthorizeRequest(
 }
 
 export function createAuthHandler(deps: AuthDeps): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
-  const { cfg, signer, claims, mailer, signingKey } = deps;
+  const { cfg, signer, claims, signingKey } = deps;
+  const mailer = cfg.emailSignIn ? deps.mailer : null;
   const sessions = deps.sessions ?? coreRememberedSessions(cfg.coreApiUrl, cfg.coreSigningSecret);
   const brandName = deps.brandName ?? ((): string => cfg.brandName);
   const invited =
@@ -290,7 +292,7 @@ export function createAuthHandler(deps: AuthDeps): (req: IncomingMessage, res: S
       res.writeHead(302, noStore({ location: destination.toString() }));
       return void res.end();
     }
-    if (!mailer && !passwords) return emailUnavailable(res);
+    if (!mailer && !passwords && !deps.trustedSignInLabel) return emailUnavailable(res);
     const sealed = await signer.sealRequest(parsed.request, cfg.requestTtlS, now());
     return sendHtml(res, 200, signInForm(sealed.token));
   }

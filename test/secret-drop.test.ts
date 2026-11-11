@@ -2,16 +2,19 @@ import "./support/auto-fake-sprites.ts";
 
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
-import { buildApp, type BuiltApp } from "../src/wiring.ts";
+import { type BuiltApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { createServer } from "../src/api/server.ts";
+import { KeychainError } from "../src/credentials/keychain.ts";
 import { createSecretDropStore, SECRET_DROP_TTL_MS } from "../src/credentials/secret-drop.ts";
 import { fireDropResolution, type DropResolution } from "../src/triggers/keychain-ask.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
 import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createIdempotencyStore, type IdempotencyRecord } from "../src/idempotency/idempotency-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
@@ -26,13 +29,17 @@ import { signedRequestHeaders } from "../plugins/chassis/src/source-auth-sign.ts
 import { scopeId, type TurnRequest, type TurnResult } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
 import { materializeGrant } from "./support/materialize-grant.ts";
+import { testMap, testDatabaseUrl } from "./support/test-database.ts";
+import { settle } from "./support/settle.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 
 const SECRET = "secret-drop-test-secret".repeat(3);
+const execFileAsync = promisify(execFile);
 
 describe("SecretDropStore", () => {
   it("mint → peek (non-consuming) → redeem (single-use)", async () => {
     const t = 1_000_000;
-    const store = createSecretDropStore(createMemoryMap(), { now: () => t });
+    const store = createSecretDropStore(testMap(), { now: () => t });
     const { dropId } = await store.mint({
       ownerId: "U_A",
       service: "stripe",
@@ -53,7 +60,7 @@ describe("SecretDropStore", () => {
 
   it("expires after the TTL, on both peek and redeem", async () => {
     let t = 1_000_000;
-    const store = createSecretDropStore(createMemoryMap(), { now: () => t });
+    const store = createSecretDropStore(testMap(), { now: () => t });
     const { dropId } = await store.mint({ ownerId: "U_A", service: "x", purpose: "p", requestedBy: "U_A" });
     t += SECRET_DROP_TTL_MS + 1;
     assert.deepEqual(await store.peek(dropId), { ok: false, reason: "expired" });
@@ -62,7 +69,7 @@ describe("SecretDropStore", () => {
 
   it("siblings: pending drops for the same conversation only — other threads, expired links, and same-service twins excluded", async () => {
     let t = 1_000_000;
-    const store = createSecretDropStore(createMemoryMap(), { now: () => t });
+    const store = createSecretDropStore(testMap(), { now: () => t });
     const base = {
       ownerId: "U_A",
       purpose: "p",
@@ -92,8 +99,8 @@ describe("SecretDropStore", () => {
 describe("fireDropResolution", () => {
   const depsWith = (run: (req: TurnRequest) => Promise<TurnResult>) => ({
     deliveries: createDeliveryStore(),
-    idempotency: createIdempotencyStore(createMemoryMap<IdempotencyRecord>()),
-    identity: createIdentityService(createMemoryMap()),
+    idempotency: createIdempotencyStore(testMap<IdempotencyRecord>()),
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
     run,
   });
 
@@ -147,8 +154,8 @@ describe("fireDropResolution", () => {
     const deliveries = createDeliveryStore();
     const deps = {
       deliveries,
-      idempotency: createIdempotencyStore(createMemoryMap<IdempotencyRecord>()),
-      identity: createIdentityService(createMemoryMap()),
+      idempotency: createIdempotencyStore(testMap<IdempotencyRecord>()),
+      identity: createIdentityService(testMap(), { externalMembers: testMap() }),
       run: async () => ({ status: "pending_approval" }) as TurnResult,
     };
     const destination = { type: "slack", target: "C1", audienceScopeId: scopeId("channel", "C1") } as const;
@@ -239,15 +246,16 @@ describe("/v1/keychain/drops — mint, form, redeem", async () => {
       ],
     );
     server = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
       keychain: built.keychain,
       secretDrops: built.secretDrops,
       deliveries: built.deliveries,
-      workspace: built.workspace,
       auditLog: built.auditLog,
       runs: built.runs,
       signals: built.signals,
       identity: built.identity,
+      fireDropResolution: built.fireDropResolution!,
     });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -279,8 +287,8 @@ describe("/v1/keychain/drops — mint, form, redeem", async () => {
     });
     await built.signals.send(run.id, {
       kind: "steer",
-      text: "U_SPEAKER: I can provide my linear key",
-      request: { actor: { externalId: "U_SPEAKER" } } as any,
+      text: "I can provide my linear key",
+      request: { actor: { externalId: "U_SPEAKER" }, origin: { kind: "human" } } as any,
     });
     const cap = await capFor("U_A", scopeId("channel", "C1"), { threadRef: THREAD });
 
@@ -338,7 +346,7 @@ describe("/v1/keychain/drops — mint, form, redeem", async () => {
     assert.equal(credential.service, "stripe");
     assert.equal(credential.ownerId, "U_A");
 
-    const grants = await built.keychain!.grantsForScope(scopeId("channel", "C1"));
+    const grants = await built.keychain!.grantsForScope(scopeId("channel", "C1"), { includePersonGrants: true });
     const g = grants.find((x) => x.credential.id === credential.id);
     assert.ok(g, "a standing grant for the asking channel was minted on redeem");
     const m = await materializeGrant(built.keychain!, g!.grant.id, scopeId("channel", "C1"), "U_A");
@@ -370,7 +378,7 @@ describe("/v1/keychain/drops — mint, form, redeem", async () => {
     );
   });
 
-  it("a Project roster change invalidates an unredeemed drop", async () => {
+  it("a Project roster change refuses an unredeemed drop on every attempt", async () => {
     await built.app.upsertDirectory([
       { principalId: "U_PROJECT_OWNER", displayName: "Owner", type: "internal" },
       { principalId: "U_PROJECT_MEMBER", displayName: "Member", type: "internal" },
@@ -385,15 +393,65 @@ describe("/v1/keychain/drops — mint, form, redeem", async () => {
     const { dropId, formPath } = (await minted.json()) as { dropId: string; formPath: string };
 
     assert.equal((await built.app.addProjectMember(project.id, "U_PROJECT_OWNER", "U_PROJECT_MEMBER")).status, "ok");
-    assert.equal(
-      (await redeem(dropId, { secret: "must-not-save" }, "U_PROJECT_OWNER", linkToken(formPath))).status,
-      409,
-    );
+    for (let attempt = 0; attempt < 2; attempt++)
+      assert.equal(
+        (await redeem(dropId, { secret: "must-not-save" }, "U_PROJECT_OWNER", linkToken(formPath))).status,
+        409,
+      );
+    assert.ok((await built.secretDrops.peek(dropId)).ok);
+
     assert.ok(
       !(await built.keychain!.listByOwner("U_PROJECT_OWNER")).some(
         (credential) => credential.service === "project-stale",
       ),
     );
+  });
+
+  it("a membership lookup outage leaves the drop link usable for a retry", async () => {
+    const minted = await post(
+      "/v1/keychain/drops",
+      { service: "outage-drop", purpose: "survive a membership outage" },
+      await capFor("U_A", scopeId("channel", "C1")),
+    );
+    const { dropId, formPath } = (await minted.json()) as { dropId: string; formPath: string };
+    const directory = built.directory as unknown as Record<string, unknown>;
+    const originals = Object.fromEntries(
+      ["channelMember", "channelMembership", "channelPrivacy", "get"].map((name) => [name, directory[name]]),
+    );
+    for (const name of Object.keys(originals))
+      directory[name] = async () => {
+        throw new Error("membership store unavailable");
+      };
+    try {
+      const failed = await redeem(dropId, { secret: "sk_outage" }, "U_A", linkToken(formPath));
+      assert.equal(failed.status, 409);
+      assert.ok((await built.secretDrops.peek(dropId)).ok);
+    } finally {
+      Object.assign(directory, originals);
+    }
+    assert.equal((await redeem(dropId, { secret: "sk_outage" }, "U_A", linkToken(formPath))).status, 200);
+  });
+
+  it("a keychain save failure leaves the drop link usable for a retry", async () => {
+    const minted = await post(
+      "/v1/keychain/drops",
+      { service: "save-fail", purpose: "survive a save failure" },
+      await capFor("U_B"),
+    );
+    const { dropId, formPath } = (await minted.json()) as { dropId: string; formPath: string };
+    const keychain = built.keychain! as unknown as Record<string, unknown>;
+    const save = keychain.save;
+    keychain.save = async () => {
+      throw new KeychainError(503, "keychain unavailable");
+    };
+    try {
+      assert.equal((await redeem(dropId, { secret: "sk_retry" }, "U_B", linkToken(formPath))).status, 503);
+      assert.ok((await built.secretDrops.peek(dropId)).ok);
+    } finally {
+      keychain.save = save;
+    }
+    assert.equal((await redeem(dropId, { secret: "sk_retry" }, "U_B", linkToken(formPath))).status, 200);
+    assert.ok(!(await built.secretDrops.peek(dropId)).ok);
   });
 
   it("an agent-declared fields[] drop renders each input, saves them all, and materializes them in order", async () => {
@@ -433,7 +491,7 @@ describe("/v1/keychain/drops — mint, form, redeem", async () => {
       { envKey: "DOORDASH_PASSWORD", secret: true },
     ]);
 
-    const grants = await built.keychain!.grantsForScope(scopeId("channel", "C1"));
+    const grants = await built.keychain!.grantsForScope(scopeId("channel", "C1"), { includePersonGrants: true });
     const g = grants.find((x) => x.credential.id === credential.id);
     const m = await materializeGrant(built.keychain!, g!.grant.id, scopeId("channel", "C1"), "U_A");
     assert.ok(m.kind === "env");
@@ -441,6 +499,29 @@ describe("/v1/keychain/drops — mint, form, redeem", async () => {
       { key: "DOORDASH_EMAIL", value: "alice@acme.co", secret: false },
       { key: "DOORDASH_PASSWORD", value: "hunter2", secret: true },
     ]);
+  });
+
+  it("an agent call without the capability header is told which header to send", async () => {
+    const cap = await capFor("U_A");
+    const res = await fetch(`${base}/v1/keychain/drops`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${cap}` },
+      body: JSON.stringify({ service: "stripe", purpose: "p" }),
+    });
+    assert.equal(res.status, 401);
+    assert.match(((await res.json()) as { message: string }).message, /x-agent-capability/);
+    const ok = await post("/v1/keychain/drops", { service: "stripe", purpose: "p" }, cap);
+    assert.equal(ok.status, 200, "the same token in x-agent-capability mints");
+  });
+
+  it("the secret-drop skill's mint command works as written", async () => {
+    const skill = readFileSync(new URL("../skills-seed/secret-drop/SKILL.md", import.meta.url), "utf8");
+    const start = skill.indexOf("```sh\n") + "```sh\n".length;
+    const command = skill.slice(start, skill.indexOf("```", start));
+    const { stdout } = await execFileAsync("sh", ["-c", command], {
+      env: { PATH: process.env.PATH, AGENT_API_URL: base, AGENT_API_TOKEN: await capFor("U_A") },
+    });
+    assert.match((JSON.parse(stdout) as { formPath: string }).formPath, /^\/drop\//);
   });
 
   it("rejects a malformed fields[] at mint", async () => {
@@ -567,6 +648,20 @@ describe("/v1/keychain/drops — mint, form, redeem", async () => {
     assert.ok(!html.includes(t), "the token itself is never embedded in the page body");
   });
 
+  it("a drop a Slack bot's turn mints resumes as the bot's work", async () => {
+    const threadRef = "dm:release-bot";
+    const minted = await post(
+      "/v1/keychain/drops",
+      { service: "release-signing", purpose: "sign the release" },
+      await capFor("B-RELEASE", scopeId("personal", "B-RELEASE"), { botActor: true, liveActor: true, threadRef }),
+    );
+    const { dropId, formPath } = (await minted.json()) as { dropId: string; formPath: string };
+    assert.equal((await redeem(dropId, { secret: "sig" }, "B-RELEASE", linkToken(formPath))).status, 200);
+    await settle(async () => (await built.runs.list({ threadRef })).length > 0);
+    const [run] = await built.runs.list({ threadRef });
+    assert.equal(run?.request.botActor, true);
+  });
+
   it("a live bot attestation survives mint and private-scope redemption", async () => {
     await built.directory.replaceChannels(
       [{ channelId: "C1", name: "drops", isPrivate: true }],
@@ -590,6 +685,33 @@ describe("/v1/keychain/drops — mint, form, redeem", async () => {
     assert.deepEqual(token?.members, members);
     assert.equal((await redeem(dropId, { secret: "bot-secret" }, "B-LEGACY", linkToken(formPath))).status, 200);
   });
+
+  it("a credential a person drops into a channel is offered to a bot's turns there only when the bot asked for it", async () => {
+    const room = scopeId("channel", "C1");
+    const dropInto = async (cap: string, service: string, owner: string) => {
+      const minted = await post("/v1/keychain/drops", { service, purpose: "deploy" }, cap);
+      assert.equal(minted.status, 200);
+      const { dropId, formPath } = (await minted.json()) as { dropId: string; formPath: string };
+      const res = await redeem(dropId, { secret: `${service}-secret` }, owner, linkToken(formPath));
+      assert.equal(res.status, 200);
+      return ((await res.json()) as { credential: { id: string } }).credential.id;
+    };
+    const personal = await dropInto(await capFor("U_A", room), "persondeploy", "U_A");
+    const asked = await dropInto(
+      await capFor("B-DEPLOY", room, {
+        botActor: true,
+        liveActor: true,
+        members: [{ id: "B-DEPLOY", type: "internal" }],
+      }),
+      "botdeploy",
+      "B-DEPLOY",
+    );
+    const offered = async (includePersonGrants: boolean) =>
+      (await built.keychain!.grantsForScope(room, { includePersonGrants })).map(({ credential }) => credential.id);
+    assert.ok((await offered(true)).includes(personal));
+    assert.ok(!(await offered(false)).includes(personal));
+    assert.ok((await offered(false)).includes(asked));
+  });
 });
 
 describe("/v1/keychain/drops — sibling-aware resume", () => {
@@ -604,11 +726,11 @@ describe("/v1/keychain/drops — sibling-aware resume", () => {
     const fires: DropResolution[] = [];
     let fired: (() => void) | undefined;
     const server = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
       keychain: built.keychain,
       secretDrops: built.secretDrops,
       deliveries: built.deliveries,
-      workspace: built.workspace,
       auditLog: built.auditLog,
       fireDropResolution: async (drop) => {
         fires.push(drop);

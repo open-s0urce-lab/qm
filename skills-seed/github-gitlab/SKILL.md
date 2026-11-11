@@ -15,7 +15,8 @@ requests, code history, branches, or to make a small code change in a hosted rep
 ## Choose the account deliberately
 
 Use the current credential manifest to choose an account authorized for this conversation
-that fits the user's intent. Personal and shared accounts are both valid choices; neither
+that fits the user's intent. Run commands with `execute` and an explicit `sandbox_id`;
+keep that ID throughout checkout, edits, checks, and push. Personal and shared accounts are both valid choices; neither
 is an automatic fallback when the other fails. If the intended account is unclear before
 a write, ask. Do not infer permission from a login merely being present on the computer.
 
@@ -106,15 +107,17 @@ Report the final URL and leave enough context for review.
 ## Wait for GitHub CI
 
 Use the bundled helper instead of a bare `gh pr checks --watch` or a handwritten
-shell loop. It is one blocking watcher process, not repeated agent turns:
+shell loop. Use the absolute directory reported by the skill read in place of
+`<skill dir>`. It is one blocking watcher process, not repeated agent turns:
 
 ```bash
-node skills/github-gitlab/scripts/watch-ci.mjs --repo OWNER/REPO --pr NUMBER --head REVIEWED_HEAD_SHA
+node "<skill dir>/scripts/watch-ci.mjs" --repo OWNER/REPO --pr NUMBER --head REVIEWED_HEAD_SHA
 ```
 
 Capture the full head SHA from `gh pr view NUMBER --repo OWNER/REPO --json headRefOid`
 before review. Use that same SHA for the watcher and the final merge gate. Start the
-watcher with the background-process tool and subscribe to its completion. Keep one
+watcher with `execute` using the selected `sandbox_id` and `background:true`, then
+subscribe with `background` action `watch` and its returned `process_id`. Keep one
 watcher per PR. Set the process lifetime longer than the helper's 30-minute deadline;
 use `--timeout-ms` for a different bounded deadline. Use only credentials authorized
 for that background process; a live foreground grant does not authorize background work.
@@ -130,13 +133,14 @@ Do not suppress a nonzero exit or print a success marker after it. Keep `set -e`
 
 Success means the checks observed for the expected head passed, not permission to
 merge. Re-read checks and review threads immediately before merging. Wait for async
-reviewers on that exact head; resolve findings and obtain a fresh-context adversarial
-review. After any push or head change, discard old success/review evidence and repeat.
+reviewers on that exact head; resolve findings and complete any review the repo
+requires. After any push or head change, discard old success/review evidence and repeat.
 Only merge when all gates pass, with GitHub's atomic head guard:
 
 ```bash
 gh pr merge NUMBER --repo OWNER/REPO --squash --match-head-commit REVIEWED_HEAD_SHA
 ```
 
-Never use auto-merge or bypass repository gates. This helper does not retry GitLab
-commands or change their authentication behavior.
+On a branch that requires a merge queue, this queues the PR; it is merged only once
+GitHub shows it as merged. Never use auto-merge or bypass repository gates. This
+helper does not retry GitLab commands or change their authentication behavior.

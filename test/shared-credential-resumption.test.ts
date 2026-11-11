@@ -1,3 +1,4 @@
+import type { TurnOrigin } from "../src/types.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCronStore } from "../src/cron/cron-store.ts";
@@ -6,17 +7,22 @@ import { deriveConnectorKey } from "../src/connectors/connector-client-store.ts"
 import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
 import { fireAskResolution, type AskResolutionDeps } from "../src/triggers/keychain-ask.ts";
 import { runTrigger } from "../src/triggers/run-trigger.ts";
 import type { Principal, ScopeId, TurnRequest } from "../src/types.ts";
 import { materializeGrant } from "./support/materialize-grant.ts";
+import { testAdvisoryLock, testMap, testDatabaseUrl } from "./support/test-database.ts";
+import { createPostgresCronFireStore } from "../src/cron/fire-store.ts";
+
+const automationOrigin = (request?: { origin?: TurnOrigin }) =>
+  request?.origin?.kind === "automation" ? request.origin : undefined;
 
 function keychain(now = Date.now) {
   return createKeychain({
-    creds: createMemoryMap(),
-    grants: createMemoryMap(),
-    asks: createMemoryMap(),
+    lock: testAdvisoryLock(),
+    creds: testMap(),
+    grants: testMap(),
+    asks: testMap(),
     key: deriveConnectorKey("shared-credential-resumption-test"),
     now,
   });
@@ -31,14 +37,11 @@ async function fixture(scope: ScopeId = "channel:C_SHARED") {
     secret: "dummy-only-secret",
     envKey: "DUMMY_TOKEN",
   });
-  const crons = createCronStore();
+  const crons = createCronStore(testMap(), { fires: createPostgresCronFireStore(testDatabaseUrl()) });
   const cron = await crons.create({
-    owner: "U_JOB_OWNER",
-    createdBy: "U_JOB_OWNER",
+    owner: `system:${scope}`,
+    createdBy: `system:${scope}`,
     ownerScopeId: scope,
-    runAs: "scopeFloor",
-    members: [{ id: "U_JOB_OWNER", type: "internal" }],
-    unattendedGrants: ["private-owner-grant"],
     schedule: { everyMs: 60_000 },
     action: "read the dummy account",
     destination: {
@@ -47,15 +50,14 @@ async function fixture(scope: ScopeId = "channel:C_SHARED") {
       audienceScopeId: "personal:U_REQUESTER",
       onBehalfOf: "U_JOB_OWNER",
     },
-    recipientConsent: { recipientId: "U_REQUESTER", status: "accepted" },
   });
   const state: { members: Principal[] } = { members: [{ id: "U_REQUESTER", type: "internal" }] };
   const requests: TurnRequest[] = [];
   const deliveries = createDeliveryStore();
   const deps: AskResolutionDeps = {
     deliveries,
-    idempotency: createIdempotencyStore(),
-    identity: createIdentityService(),
+    idempotency: createIdempotencyStore(testMap()),
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
     currentScopeMembers: async () => state.members,
     getCron: (id) => crons.get(id),
     getGrant: (id) => k.getGrant(id),
@@ -64,7 +66,6 @@ async function fixture(scope: ScopeId = "channel:C_SHARED") {
       return request.surface === "cron" ? { status: "silent" } : { status: "ok", reply: "dummy result" };
     },
   };
-  await deps.identity.deactivate(cron.owner);
   const threadRef = `cron:${cron.id}:fire:first`;
   await runTrigger(deps, {
     ...cron,
@@ -72,16 +73,15 @@ async function fixture(scope: ScopeId = "channel:C_SHARED") {
     fireKey: "original-fire",
     threadRef,
     surface: "cron",
-    recipientConsentRequired: true,
   });
   assert.equal(requests.length, 1);
-  assert.equal(requests[0]!.actor.externalId, "U_REQUESTER");
+  assert.equal(requests[0]!.actor.externalId, `system:${scope}`);
   const { ask } = await k.createAsk({
     credentialId: credential.id,
     requesterId: requests[0]!.actor.externalId,
     requesterScopeId: scope,
     requesterThreadRef: requests[0]!.conversation.threadRef,
-    requesterDestination: requests[0]!.triggerDestination,
+    requesterDestination: automationOrigin(requests[0]!)?.destination,
     triggered: true,
     purpose: cron.action!,
   });
@@ -96,7 +96,7 @@ async function fixture(scope: ScopeId = "channel:C_SHARED") {
 }
 
 for (const scope of ["channel:C_SHARED", "group:G_SHARED", "group:web-project-shared"] as const) {
-  test(`scopeFloor approval resumes another person's credential in ${scope} after the job owner departs`, async () => {
+  test(`scope approval resumes another person's credential for a conversation-owned job in ${scope}`, async () => {
     const f = await fixture(scope);
 
     const outcome = await fireAskResolution(f.deps, f.ask);
@@ -105,15 +105,15 @@ for (const scope of ["channel:C_SHARED", "group:G_SHARED", "group:web-project-sh
     assert.equal(outcome.status, "ok");
     assert.equal(f.requests.length, 1);
     const request = f.requests[0]!;
-    assert.equal(request.actor.externalId, "U_REQUESTER");
-    assert.equal(request.triggered, true);
+    assert.equal(request.actor.externalId, `system:${scope}`);
+    assert.equal(request.origin?.kind, "automation");
     assert.equal(request.conversation.threadRef, f.ask.requesterThreadRef);
     assert.equal(request.conversation.kind, scope.startsWith("channel:") ? "channel" : "group");
     assert.equal(request.conversation.channelRef, scope.slice(scope.indexOf(":") + 1));
     assert.deepEqual(request.conversation.audience, [{ externalId: "U_REQUESTER" }]);
     assert.equal(request.unattendedGrants, undefined);
-    assert.equal(request.ownerKeychainUnion, undefined);
-    assert.deepEqual(request.triggerDestination, f.cron.destination);
+    assert.equal(automationOrigin(request)?.useOwnerKeychain, undefined);
+    assert.deepEqual(automationOrigin(request)?.destination, f.cron.destination);
     assert.match(request.text, /approved access for one credential use/);
     assert.ok(!request.text.includes(f.ask.id) && !request.text.includes(f.ask.purpose));
     assert.equal(f.grant.audienceScopeId, scope);
@@ -131,72 +131,6 @@ for (const scope of ["channel:C_SHARED", "group:G_SHARED", "group:web-project-sh
     const pending = await f.deliveries.pending("principal");
     assert.equal(pending.length, 1);
     assert.equal(pending[0]!.destination.target, "U_REQUESTER");
-  });
-}
-
-test("scopeFloor approval reselects the current actor when the original requester also departed", async () => {
-  const f = await fixture();
-  f.state.members = [{ id: "U_NEW_MEMBER", type: "internal" }];
-  await f.deps.identity.deactivate("U_REQUESTER");
-
-  await fireAskResolution(f.deps, f.ask);
-
-  assert.equal(f.requests.length, 1);
-  assert.equal(f.requests[0]!.actor.externalId, "U_NEW_MEMBER");
-});
-
-test("scopeFloor approval selects the stored job owner again when they return", async () => {
-  const f = await fixture();
-  await f.deps.identity.reactivate(f.cron.owner);
-  f.state.members = [
-    { id: "U_REQUESTER", type: "internal" },
-    { id: f.cron.owner, type: "internal" },
-  ];
-
-  await fireAskResolution(f.deps, f.ask);
-
-  assert.equal(f.requests[0]!.actor.externalId, f.cron.owner);
-});
-
-for (const members of [[], [{ id: "U_JOB_OWNER", type: "internal" as const }]]) {
-  test(`scopeFloor approval fails closed with no active internal member (${members.length} stale members)`, async () => {
-    const f = await fixture();
-    f.state.members = members;
-
-    const outcome = await fireAskResolution(f.deps, f.ask);
-
-    assert.equal(outcome.authzFailed, true);
-    assert.equal(outcome.ran, false);
-    assert.equal(f.requests.length, 0);
-    assert.equal((await f.deliveries.pending("principal")).length, 0);
-    assert.equal((await f.k.getGrant(f.grant.id))?.status, "active");
-  });
-}
-
-test("substituted scopeFloor requester still needs recipient consent for delivery to themselves", async () => {
-  const f = await fixture();
-  await f.crons.setRecipientConsent(f.cron.id, { recipientId: "U_REQUESTER", status: "declined" });
-
-  const outcome = await fireAskResolution(f.deps, f.ask);
-
-  assert.equal(outcome.status, "refused");
-  assert.equal(f.requests.length, 1);
-  const pending = await f.deliveries.pending("principal");
-  assert.equal(pending.length, 1);
-  assert.equal(pending[0]!.destination.target, "U_JOB_OWNER");
-  assert.ok(pending.every((delivery) => !delivery.idempotencyKey?.endsWith(":fallback")));
-});
-
-for (const runAs of ["owner", "scopeShared"] as const) {
-  test(`approval cannot substitute a requester after the cron changes to ${runAs}`, async () => {
-    const f = await fixture();
-    await f.crons.update(f.cron.id, { runAs });
-
-    const outcome = await fireAskResolution(f.deps, f.ask);
-
-    assert.equal(outcome.authzFailed, true);
-    assert.equal(f.requests.length, 0);
-    assert.equal((await f.deliveries.pending("principal")).length, 0);
   });
 }
 

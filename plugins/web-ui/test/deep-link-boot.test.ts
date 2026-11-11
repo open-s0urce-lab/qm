@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { CoreSession } from "../src/core-bridge.ts";
 import { harness, SESSION, type Harness } from "./deep-link-boot-fixture.ts";
 
 test("a share link paints its conversation from the transcript, without waiting for the session list", async () => {
@@ -15,7 +16,7 @@ test("a share link paints its conversation from the transcript, without waiting 
     );
     assert.match(h.mainText(), /Deep linked chat/);
     assert.equal(
-      h.requests.filter((p) => p === "/api/sessions").length,
+      h.requests.filter((p) => p.startsWith("/api/sessions?")).length,
       1,
       "boot must not stampede the expensive list route",
     );
@@ -77,7 +78,13 @@ test("a share link whose transcript fetch flakes still opens from the session li
 
 test("a session list that wins the race keeps its own decorated rows", async () => {
   const listed = { ...SESSION, working: true };
-  const other = { id: "sess-other", threadRef: "web:tester:other", scopeId: "personal:tester", title: "Other" };
+  const other = {
+    id: "sess-other",
+    threadRef: "web:tester:other",
+    scopeId: "personal:tester",
+    title: "Other",
+    canContinue: true,
+  };
   const h = await harness({ path: "/s/sess-deep", holdTranscript: true, listSessions: [other, listed] });
   try {
     const booted = h.boot();
@@ -102,7 +109,13 @@ test("a session list that wins the race keeps its own decorated rows", async () 
 });
 
 test("a list that omits the open conversation does not drop its row", async () => {
-  const other = { id: "sess-other", threadRef: "web:tester:other", scopeId: "personal:tester", title: "Other" };
+  const other = {
+    id: "sess-other",
+    threadRef: "web:tester:other",
+    scopeId: "personal:tester",
+    title: "Other",
+    canContinue: true,
+  };
   const h = await harness({ path: "/s/sess-deep", listSessions: [other] });
   try {
     await h.boot();
@@ -119,15 +132,23 @@ test("a list that omits the open conversation does not drop its row", async () =
 });
 
 test("a list landing mid-open still keeps the row of the conversation being opened", async () => {
-  const other = { id: "sess-other", threadRef: "web:tester:other", scopeId: "personal:tester", title: "Other" };
-  const h = await harness({ path: "/s/sess-deep", holdApprovals: true, listSessions: [other] });
+  const other = {
+    id: "sess-other",
+    threadRef: "web:tester:other",
+    scopeId: "personal:tester",
+    title: "Other",
+    canContinue: true,
+  };
+  const h = await harness({ path: "/", holdTranscript: true, listSessions: [other] });
   try {
-    const booted = h.boot();
+    void h.boot();
+    h.sessionsState.list = [SESSION, ...h.sessionsState.list];
+    const opened = h.openSession(SESSION as CoreSession);
     while (!h.sessionsState.openingKey) await new Promise((resolve) => setTimeout(resolve, 0));
     h.releaseSessions();
     await h.sessionsReady();
-    h.releaseApprovals();
-    await booted;
+    h.releaseTranscript();
+    await opened;
     assert.ok(
       h.sessionsState.list.some((s) => s.id === SESSION.id),
       "the row must survive a refresh that lands between the open starting and the mount finishing",
@@ -173,9 +194,12 @@ test("the sidebar request overlaps runtime settings and paints if it finishes fi
   const h = await harness({ path: "/settings", holdRuntimeConfig: true, listSessions: [SESSION] });
   const booted = h.boot();
   try {
-    for (let i = 0; i < 100 && !h.requests.includes("/api/sessions"); i++)
+    for (let i = 0; i < 100 && !h.requests.some((p) => p.startsWith("/api/sessions?")); i++)
       await new Promise((resolve) => setTimeout(resolve, 5));
-    assert.ok(h.requests.includes("/api/sessions"), "the list must start while runtime settings are pending");
+    assert.ok(
+      h.requests.some((p) => p.startsWith("/api/sessions?")),
+      "the list must start while runtime settings are pending",
+    );
     h.releaseSessions();
     await h.sessionsReady();
     h.releaseRuntimeConfig();
@@ -340,6 +364,60 @@ test("a message link loads older history and highlights the addressed row", asyn
     assert.ok(document.querySelector('[data-entry-seqs="10"]'));
     assert.equal(document.querySelector(".linked-message")?.getAttribute("data-entry-seqs"), "10");
     assert.equal(document.querySelector(".linked-message")?.getAttribute("data-scrolled"), "true");
+  } finally {
+    await h.close();
+  }
+});
+
+async function until(check: () => boolean, label: string): Promise<void> {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(check(), label);
+}
+
+async function openSearchHit(hit: Record<string, unknown>) {
+  const h = await harness({
+    path: "/",
+    messageLink: true,
+    api: (path) => {
+      if (path.startsWith("/api/resources/search?")) return Response.json({ hits: [], failed: [] });
+      if (!path.startsWith("/api/search?")) return undefined;
+      return Response.json({ hits: [{ sessionId: "sess-deep", snippet: "Linked QA message", createdAt: 1, ...hit }] });
+    },
+  });
+  const booted = h.boot();
+  h.releaseSessions();
+  await booted;
+  h.openChatSearch();
+  const input = document.querySelector<HTMLInputElement>(".chat-search-input")!;
+  input.value = "linked";
+  input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  await until(
+    () => Boolean(document.querySelector(".chat-search-who.user, .chat-search-who.agent")),
+    "the hit is listed",
+  );
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  await until(() => h.visibleConversation().state.sessionId === "sess-deep", "the hit's chat opens");
+  return h;
+}
+
+test("opening a search hit loads older history and highlights the matched message", async () => {
+  const h = await openSearchHit({ seq: 10, entryType: "user" });
+  try {
+    await until(() => Boolean(document.querySelector(".linked-message")), "the matched row is highlighted");
+    assert.ok(h.requests.some((p) => p.includes("beforeSeq=80")));
+    assert.equal(document.querySelector(".linked-message")?.getAttribute("data-entry-seqs"), "10");
+    assert.equal(document.querySelector(".linked-message")?.getAttribute("data-scrolled"), "true");
+  } finally {
+    await h.close();
+  }
+});
+
+test("opening a title-only search hit opens the chat at its latest messages", async () => {
+  const h = await openSearchHit({ seq: 0, entryType: "title" });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(!h.requests.some((p) => p.includes("beforeSeq=")));
+    assert.equal(document.querySelector(".linked-message"), null);
   } finally {
     await h.close();
   }

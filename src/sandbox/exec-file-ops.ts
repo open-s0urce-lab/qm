@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
+import { posix } from "node:path";
 import { shq } from "../util/shell.ts";
-import { swallowAs } from "../util/errors.ts";
+import { swallow, swallowAs } from "../util/errors.ts";
 import { makeTar, parseTar } from "./tar.ts";
 import { DISPLACED_DIR_REL } from "../credentials/resident-paths.ts";
 import { proxyExportPrefix } from "./sandbox-env.ts";
@@ -17,6 +18,7 @@ import {
   type SandboxHandle,
   type StageOptions,
 } from "./sandbox.ts";
+import { trimTrailingSlashes } from "../util/text.ts";
 
 const posixDirname = (p: string): string => p.slice(0, Math.max(0, p.lastIndexOf("/"))) || "/";
 
@@ -27,9 +29,14 @@ function workspaceRel(rel: string): string {
   return rel.replace(/^\/+/, "");
 }
 
+export function workspacePathOf(rootDir: string, absPath: string): string | null {
+  const rel = posix.relative(posix.normalize(rootDir), posix.normalize(absPath));
+  return rel && !rel.startsWith("..") && !posix.isAbsolute(rel) ? rel : null;
+}
+
 export function posixJoin(base: string, rel: string): string {
-  const clean = workspaceRel(rel);
-  return clean ? `${base.replace(/\/+$/, "")}/${clean}` : base;
+  const clean = workspaceRel((rel.startsWith("/") && workspacePathOf(base, rel)) || rel);
+  return clean ? `${trimTrailingSlashes(base)}/${clean}` : base;
 }
 
 export interface ExecFileOpsDeps {
@@ -48,6 +55,9 @@ export interface ExecFileOps {
   removeDir(handle: SandboxHandle, relDir: string): Promise<void>;
   removeDirAndList?(handle: SandboxHandle, removeRelDir: string, listRelDir: string): Promise<string[]>;
 }
+
+const listFilesScript = (rootDir: string, rel: string): string =>
+  `cd ${shq(rootDir)} 2>/dev/null && [ -e ${shq(rel)} ] || exit 0; find ${shq(rel)} -type f`;
 
 export function createExecFileOps({ label, exec, writeInline, combineRemoveAndList }: ExecFileOpsDeps): ExecFileOps {
   return {
@@ -69,12 +79,8 @@ export function createExecFileOps({ label, exec, writeInline, combineRemoveAndLi
 
     async listDir(handle, relDir): Promise<string[]> {
       const rel = workspaceRel(relDir) || ".";
-      const r = await exec(
-        handle.id,
-        `cd ${shq(handle.rootDir)} 2>/dev/null && find ${shq(rel)} -type f 2>/dev/null`,
-        60,
-      );
-      if (r.code !== 0) return [];
+      const r = await exec(handle.id, listFilesScript(handle.rootDir, rel), 60);
+      if (r.code !== 0) throw new Error(`${label} listDir failed (exit ${r.code}): ${r.stderr.trim()}`);
       return r.stdout
         .split("\n")
         .map((s) => s.trim().replace(/^\.\//, ""))
@@ -89,10 +95,11 @@ export function createExecFileOps({ label, exec, writeInline, combineRemoveAndLi
             const rel = workspaceRel(listRelDir) || ".";
             const r = await exec(
               handle.id,
-              `${prep}listing=$(cd ${shq(handle.rootDir)} 2>/dev/null && find ${shq(rel)} -type f 2>/dev/null) && printf '%s\\n' "$listing"; exit 0`,
+              `${prep}listing=$(${listFilesScript(handle.rootDir, rel)}) || echo "listing exited $?" >&2; printf '%s\\n' "$listing"; exit 0`,
               60,
             );
             if (r.code !== 0) throw new Error(`${label} removeDir ${removeRelDir} failed: ${r.stderr}`);
+            if (r.stderr.trim()) swallow(`${label} list ${listRelDir}`, new Error(r.stderr.trim()));
             return r.stdout
               .split("\n")
               .map((s) => s.trim().replace(/^\.\//, ""))
@@ -298,7 +305,7 @@ export function createBackendBlobStaging(
 
 function createExecBlobStaging(deps: ExecBlobStagingDeps): ExecBlobStaging {
   const { label, exec, proxyPrefix, capabilityHeader, mintToken } = deps;
-  const base = deps.apiBaseUrl.replace(/\/+$/, "");
+  const base = trimTrailingSlashes(deps.apiBaseUrl);
   const timeoutSec = deps.timeoutSec ?? 300;
   return {
     async stageInAbs(handle, abs, blobId, callTimeoutSec): Promise<void> {

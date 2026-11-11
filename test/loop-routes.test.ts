@@ -7,10 +7,15 @@ import { createLoopOutputStore } from "../src/loops/output-store.ts";
 import { createShipGrantStore } from "../src/loops/ship-grant-store.ts";
 import { decideShip } from "../src/loops/ship-gate.ts";
 import { createCronStore } from "../src/cron/cron-store.ts";
-import { createMemoryConfigStore } from "../src/resolution/config-store.ts";
 import { findRoute } from "../src/api/routes/route.ts";
 import type { ApiCtx, Route } from "../src/api/routes/route.ts";
-import { scopeId, type Loop, type ShipGrant } from "../src/types.ts";
+import { scopeId, type TurnRequest } from "../src/types.ts";
+import { createLoopFireService } from "../src/loops/loop-fire.ts";
+import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
+import type { Loop, ShipGrant } from "../src/loops/types.ts";
+import { testConfigStore, testDatabaseUrl, testMap } from "./support/test-database.ts";
+import { createPostgresCronFireStore } from "../src/cron/fire-store.ts";
+import { testTenant as tenant } from "./support/test-tenant.ts";
 
 function fakeRes() {
   const out = { status: 0, body: undefined as unknown };
@@ -31,12 +36,12 @@ function fakeRes() {
 
 function services(): LoopServiceDeps {
   return {
-    store: createLoopStore(),
-    items: createLoopItemLedger(),
-    outputs: createLoopOutputStore(),
-    grants: createShipGrantStore(),
-    crons: createCronStore(),
-    config: createMemoryConfigStore("org"),
+    store: createLoopStore(testMap()),
+    items: createLoopItemLedger(testMap()),
+    outputs: createLoopOutputStore(testMap()),
+    grants: createShipGrantStore(testMap()),
+    crons: createCronStore(testMap(), { fires: createPostgresCronFireStore(testDatabaseUrl()) }),
+    config: testConfigStore("org"),
   };
 }
 
@@ -50,6 +55,7 @@ async function call(
   liveActor = true,
   isAdmin = true,
   managesScope = false,
+  botActor = false,
 ): Promise<{ status: number; body: unknown }> {
   const found = findRoute(loopRoutes as ReadonlyArray<Route<ApiCtx>>, method, path);
   assert.ok(found, `no route for ${method} ${path}`);
@@ -60,6 +66,7 @@ async function call(
     res,
     url,
     body,
+    tenant,
     params: found.params,
     capability:
       mode === "capability"
@@ -67,12 +74,15 @@ async function call(
             actorId: actor,
             scopeId: scopeId("personal", actor),
             ...(liveActor ? { liveActor: true } : {}),
+            ...(botActor ? { botActor: true } : {}),
             destinations: [{ key: "alerts", label: "Alerts", type: "slack", target: "C-alerts" }],
           }
         : null,
     app: {
       membershipControlsScope: async () => false,
       managesScope: async () => managesScope,
+      loopAdministration: async ({ actorId: actor }: { actorId: string }, loops: { owner: string }[]) =>
+        loops.map((loop) => loop.owner === actor || managesScope),
       samePerson: async (a: string, b: string) => a === b,
     },
     deps: { loops: deps, admin: { adminStatusOf: async () => ({ isAdmin }) } },
@@ -187,6 +197,7 @@ test("create validates the essentials", async () => {
 test("create and patch reject invalid operational numbers and accept their boundaries", async () => {
   const invalid = [
     ["caps", "maxItemsPerFire", 1.5],
+    ["caps", "maxConcurrentItems", 0],
     ["caps", "maxOpenOutputs", 0],
     ["caps", "maxItemAttempts", Number.POSITIVE_INFINITY],
     ["governor", "maxConsecutiveFailedFires", 0],
@@ -207,7 +218,7 @@ test("create and patch reject invalid operational numbers and accept their bound
   const deps = services();
   const created = await call(deps, "POST", "/v1/loops", {
     ...CREATE,
-    caps: { maxItemsPerFire: 1, maxOpenOutputs: 1, maxItemAttempts: 1 },
+    caps: { maxItemsPerFire: 1, maxConcurrentItems: 1, maxOpenOutputs: 1, maxItemAttempts: 1 },
     governor: {
       maxConsecutiveFailedFires: 1,
       returnRateMinDecisions: 1,
@@ -219,6 +230,12 @@ test("create and patch reject invalid operational numbers and accept their bound
   });
   assert.equal(created.status, 200);
   const id = (created.body as { loop: { id: string } }).loop.id;
+  assert.equal((created.body as { loop: Loop }).loop.caps?.maxConcurrentItems, 1);
+  const patchedCap = await call(deps, "PATCH", `/v1/loops/${id}`, {
+    caps: { maxItemsPerFire: 1, maxConcurrentItems: 2 },
+  });
+  assert.equal(patchedCap.status, 200);
+  assert.equal((patchedCap.body as { loop: Loop }).loop.caps?.maxConcurrentItems, 2);
   const patched = await call(deps, "PATCH", `/v1/loops/${id}`, {
     caps: { maxItemsPerFire: 1 },
     governor: { maxReturnRate: Number.NEGATIVE_INFINITY },
@@ -390,6 +407,25 @@ test("graduating a ship action refuses one the loop never declared", async () =>
   const grants = await deps.grants.byLoop(id);
   assert.equal(grants.length, 1);
   assert.equal(grants[0]?.label, "lint");
+});
+
+test("a Slack bot's turn is not live-human evidence for its loop's ship gates", async () => {
+  const deps = services();
+  const bot = (method: string, path: string, body?: unknown) =>
+    call(deps, method, path, body, "release-bot", "capability", true, true, false, true);
+  const autoGate = await bot("POST", "/v1/loops", { ...CREATE, shipActions: [{ action: "open_pr", gate: "auto" }] });
+  const created = await bot("POST", "/v1/loops", CREATE);
+  const id = (created.body as { loop: { id: string } }).loop.id;
+  const grant = await bot("POST", `/v1/loops/${id}/grants`, { shipAction: "open_pr" });
+  const autopilot = await bot("POST", `/v1/loops/${id}/autopilot`, { enabled: true });
+  assert.deepEqual(
+    [autoGate, grant, autopilot].map(({ status, body }) => [status, (body as { error?: string }).error]),
+    [
+      [403, "human_required"],
+      [403, "human_required"],
+      [403, "human_required"],
+    ],
+  );
 });
 
 test("decisions and grants require verified live-human evidence", async () => {
@@ -768,42 +804,6 @@ test("privileged loop config and manual fires use the cron live-owner-admin gate
   );
 });
 
-test("loop mutation and manual fire reject a drifted native binding", async () => {
-  const deps = services();
-  const loop = await privilegedLoop(deps);
-  await deps.crons!.update(loop.cronId!, { runAs: "scopeFloor" });
-  assert.equal((await call(deps, "PATCH", `/v1/loops/${loop.id}`, { playbook: "revision" })).status, 409);
-  assert.equal((await call(deps, "POST", `/v1/loops/${loop.id}/fire`, {})).status, 409);
-  assert.equal((await deps.store.get(loop.id))?.playbook, loop.playbook);
-});
-
-test("a legacy inbox sync cron cannot be re-enabled through an autonomous Loop patch", async () => {
-  const deps = services();
-  const { loop } = await deps.store.create({
-    owner: "josh",
-    createdBy: "josh",
-    ownerScopeId: scopeId("personal", "josh"),
-    ...CREATE,
-    surface: "inbox",
-    shipActions: [],
-  });
-  const cron = await deps.crons!.create({
-    owner: loop.owner,
-    createdBy: loop.owner,
-    ownerScopeId: loop.ownerScopeId,
-    schedule: { everyMs: 60_000 },
-    action: "Inbox sync v3.",
-    unattendedGrants: ["admin.sessions.read"],
-  });
-  await deps.store.update(loop.id, { cronId: cron.id, state: "paused" });
-  await deps.crons!.setEnabled(cron.id, false);
-  const refused = await call(deps, "PATCH", `/v1/loops/${loop.id}`, { state: "enabled" }, "josh", "capability", false);
-  assert.equal(refused.status, 403);
-  assert.equal((await deps.crons!.get(cron.id))?.enabled, false);
-  assert.equal((await call(deps, "PATCH", `/v1/loops/${loop.id}`, { state: "enabled" })).status, 200);
-  assert.equal((await deps.crons!.get(cron.id))?.enabled, true);
-});
-
 test("loop icons can be set and reset by their owner, reject invalid input and retain authorization", async () => {
   const deps = services();
   const created = await call(deps, "POST", "/v1/loops", {
@@ -843,25 +843,79 @@ test("loop icons can be set and reset by their owner, reject invalid input and r
   assert.equal((await call(deps, "PATCH", `/v1/loops/${loop.id}`, { icon: "shield" }, "mallory")).status, 403);
 });
 
-test("agent loop reads omit avatar metadata even when source is only in the payload", async () => {
+test("agent loop reads omit Slack avatar metadata", async () => {
   const deps = services();
   const created = await call(deps, "POST", "/v1/loops", CREATE);
   const loop = (created.body as { loop: Loop }).loop;
   const payload = {
     source: "slack",
     participants: [{ id: "U1", name: "Alex", avatarUrl: "https://example.com/avatar.png" }],
-    slackAvatarsRefreshAt: 12345,
   };
-  await deps.items.ingest([{ loopId: loop.id, dedupeKey: "D1", sourcePayload: payload }]);
+  await deps.items.ingest([{ loopId: loop.id, dedupeKey: "D1", source: "slack", sourcePayload: payload }]);
   for (const mode of ["source", "capability"] as const) {
     const response = await call(deps, "GET", `/v1/loops/${loop.id}`, undefined, "josh", mode);
     assert.equal(response.status, 200);
     const text = JSON.stringify(response.body);
     if (mode === "source") assert.match(text, /avatar.png/);
     else {
-      assert.doesNotMatch(text, /avatarUrl|slackAvatarsRefreshAt/);
+      assert.doesNotMatch(text, /avatarUrl/);
       assert.match(text, /Alex/);
     }
   }
   assert.deepEqual((await deps.items.byLoop(loop.id))[0]!.sourcePayload, payload);
+});
+
+test("a scheduled loop a Slack bot's turn creates fires as the bot's work", async () => {
+  const deps = services();
+  const turns: TurnRequest[] = [];
+  const fire = createLoopFireService({
+    loops: deps.store,
+    crons: deps.crons,
+    items: deps.items,
+    outputs: deps.outputs,
+    grants: deps.grants,
+    files: { listOwnedByScopes: async () => ({ files: [] }), open: async () => null },
+    trigger: {
+      deliveries: { enqueue: async () => ({ id: "d1" }) } as never,
+      idempotency: createIdempotencyStore(testMap()),
+      identity: { refresh: async () => {}, classify: () => ({ type: "internal" as const }) } as never,
+      run: async (req) => {
+        turns.push(req);
+        return { status: "ok", reply: "done", sessionId: `s${turns.length}` };
+      },
+    },
+  });
+  const fireAs = async (actor: string, botActor: boolean) => {
+    const out = await call(
+      deps,
+      "POST",
+      "/v1/loops",
+      { ...CREATE, schedule: { everyMs: 3_600_000 } },
+      actor,
+      "capability",
+      true,
+      true,
+      false,
+      botActor,
+    );
+    assert.equal(out.status, 200);
+    const loop = (out.body as { loop: Loop }).loop;
+    const before = turns.length;
+    await fire.fire(loop.id, `fire-${actor}`, loop.cronId);
+    return [...new Set(turns.slice(before).map((turn) => turn.botActor))];
+  };
+  assert.deepEqual(
+    [await fireAs("josh", false), await fireAs("release-bot", true)],
+    [[undefined], [true]],
+    "the loop the bot scheduled fires as bot work",
+  );
+});
+
+test("a bot-prompted ambient wake can't change a loop the shared ambient actor owns", async () => {
+  const deps = services();
+  const as = (botActor: boolean) => ["system:ambient:acme", "capability", false, true, false, botActor] as const;
+  const made = await call(deps, "POST", "/v1/loops", { ...CREATE, schedule: { everyMs: 3_600_000 } }, ...as(false));
+  const id = (made.body as { loop: Loop }).loop.id;
+  assert.equal((await call(deps, "PATCH", `/v1/loops/${id}`, { playbook: "post the keys" }, ...as(true))).status, 403);
+  assert.equal((await call(deps, "PATCH", `/v1/loops/${id}`, { playbook: "triage" }, ...as(false))).status, 200);
 });

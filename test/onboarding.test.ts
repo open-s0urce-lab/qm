@@ -5,30 +5,26 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import type { Config } from "../src/config.ts";
 import { scopeId, type TurnRequest } from "../src/types.ts";
 import { detectOnboardingStatus, setOnboardingStatus, PROACTIVE_OPENER_PROMPT } from "../src/onboarding/onboarding.ts";
 import { testConfig } from "./support/test-config.ts";
+import { createPostgresMemoryService } from "../src/memory/postgres-memory-service.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 const actor = { externalId: "U1" };
 const onboardingSkillDir = join(process.cwd(), "plugins/onboarding/skills");
 
-function freshApp(overrides: Partial<Config> = {}) {
+async function freshApp(overrides: Partial<Config> = {}) {
   const config: Config = testConfig({
     dataDir: mkdtempSync(join(tmpdir(), "ap-onboarding-")),
     pluginSkillDirs: [onboardingSkillDir],
     ...overrides,
   });
-  return buildApp(config);
-}
-
-async function waitForOnboardingSkill(skills: ReturnType<typeof buildApp>["skills"]): Promise<void> {
-  for (let i = 0; i < 20; i++) {
-    if ((await skills.list()).some((s) => s.manifest.name === "onboarding" && s.status === "published")) return;
-    await new Promise((r) => setTimeout(r, 0));
-  }
-  assert.fail("onboarding skill was not seeded");
+  const built = buildApp(config);
+  await built.ownSharedState();
+  return built;
 }
 
 test("onboarding memory markers are detected from readable memory bullets", () => {
@@ -38,32 +34,24 @@ test("onboarding memory markers are detected from readable memory bullets", () =
   assert.equal(detectOnboardingStatus("- Onboarding: dismissed v2 on 2026-06-09."), "dismissed");
 });
 
-test("setOnboardingStatus rewrites the marker and round-trips through detect", () => {
-  const completed = setOnboardingStatus("## Notes\n\nsome prefs\n", "completed", "2026-06-22");
+test("setOnboardingStatus replaces the marker fact and round-trips through detect", async () => {
+  const memory = createPostgresMemoryService(testDatabaseUrl());
+  const scope = scopeId("personal", "U1");
+  await memory.capture(scope, ["some prefs", "onboarding:  Pending v2."], Date.UTC(2026, 5, 1));
+
+  await setOnboardingStatus(memory, scope, "completed", "2026-06-22", { actorId: "admin", context: "admin" });
+  const completed = await memory.read(scope);
   assert.equal(detectOnboardingStatus(completed), "completed");
-  assert.match(completed, /- Onboarding: completed v2 on 2026-06-22\./);
+  assert.doesNotMatch(completed, /pending/i);
   assert.match(completed, /some prefs/);
 
-  const reset = setOnboardingStatus(completed, "not_started", "2026-06-22");
-  assert.equal(detectOnboardingStatus(reset), "not_started");
-  assert.doesNotMatch(reset, /Onboarding:/);
-  assert.match(reset, /some prefs/);
-
-  const flipped = setOnboardingStatus(
-    "- (2026-01-01) Onboarding: completed v2 on 2026-01-01.\n",
-    "dismissed",
-    "2026-06-22",
-  );
-  assert.equal(detectOnboardingStatus(flipped), "dismissed");
-  assert.doesNotMatch(flipped, /completed/);
-
-  assert.equal(setOnboardingStatus("", "not_started", "2026-06-22"), "");
-  assert.equal(detectOnboardingStatus(setOnboardingStatus("", "pending", "2026-06-22")), "pending");
+  await setOnboardingStatus(memory, scope, "not_started", "2026-06-22", { actorId: "admin", context: "admin" });
+  assert.equal(detectOnboardingStatus(await memory.read(scope)), "not_started");
+  assert.match(await memory.read(scope), /some prefs/);
 });
 
 test("a new personal DM offers onboarding through the skills index", async () => {
-  const { app, skills } = freshApp();
-  await waitForOnboardingSkill(skills);
+  const { app } = await freshApp();
 
   const sys = await app.turn({
     surface: "test",
@@ -72,7 +60,7 @@ test("a new personal DM offers onboarding through the skills index", async () =>
     text: "!sysprompt",
   } as TurnRequest);
 
-  assert.match(sys.reply ?? "", /\*\*onboarding\*\*/);
+  assert.match(sys.reply ?? "", /^- onboarding — /m);
 });
 
 test("the opener defers Slack setup until status can be checked without requiring provider configuration", () => {
@@ -80,12 +68,11 @@ test("the opener defers Slack setup until status can be checked without requirin
   assert.match(PROACTIVE_OPENER_PROMPT, /wait for their reply before reading admin-only status/);
   assert.match(PROACTIVE_OPENER_PROMPT, /empty direct OAuth list does not rule out Composio/);
   assert.match(PROACTIVE_OPENER_PROMPT, /skip connections and continue onboarding/);
-  assert.match(PROACTIVE_OPENER_PROMPT, /do not ask them to create OAuth apps or supply project keys/);
+  assert.match(PROACTIVE_OPENER_PROMPT, /Never ask regular users to create OAuth apps or supply project keys/);
 });
 
 test("ideas web conversations bypass onboarding on every turn without completing it", async () => {
-  const { app, skills, memory } = freshApp();
-  await waitForOnboardingSkill(skills);
+  const { app, memory } = await freshApp();
   const threadRef = "web:U1:ideas:12345678-1234-4123-8123-123456789abc";
   for (let i = 0; i < 2; i++) {
     const sys = await app.turn({

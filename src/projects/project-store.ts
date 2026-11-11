@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { orgId as configOrgId } from "../config.ts";
-import { createNoopAdvisoryLock, type AdvisoryLock } from "../persistence/advisory-lock.ts";
-import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
+import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
+import type { DurableMap } from "../persistence/durable-map.ts";
 import { scopeId, type ScopeId } from "../types.ts";
 import { samePerson } from "../directory/person.ts";
 import { createKeyedQueue } from "../util/async.ts";
@@ -23,23 +23,30 @@ export interface Project {
   memberIds: string[];
   channelMemberIds?: string[];
   slackChannel?: ProjectSlackChannel;
+  icon?: ProjectIcon;
   createdAt: number;
   updatedAt: number;
 }
 
 type ProjectMutation =
   | { status: "ok"; project: Project; changed: boolean }
-  | { status: "not_found" | "forbidden" | "invalid_member" | "invalid_name" };
+  | { status: "not_found" | "forbidden" | "invalid_member" | "invalid_name" | "invalid_icon" };
 
 type ProjectMutationEffect = (result: Extract<ProjectMutation, { status: "ok" }>) => Promise<void>;
 
 export interface ProjectStore {
   create(input: { name: string; ownerId: string }): Promise<Project>;
   get(id: string): Promise<Project | null>;
-  listForMember(principalId: string): Promise<Project[]>;
+  listForMember(principalId: string, ids?: readonly string[]): Promise<Project[]>;
   addMember(id: string, actorId: string, memberId: string, effect?: ProjectMutationEffect): Promise<ProjectMutation>;
   removeMember(id: string, actorId: string, memberId: string, effect?: ProjectMutationEffect): Promise<ProjectMutation>;
   rename(id: string, ownerId: string, name: string, effect?: ProjectMutationEffect): Promise<ProjectMutation>;
+  setIcon(
+    id: string,
+    actorId: string,
+    icon: ProjectIcon | null,
+    effect?: ProjectMutationEffect,
+  ): Promise<ProjectMutation>;
   setSlackChannel(
     id: string,
     actorId: string,
@@ -56,6 +63,7 @@ export interface ProjectStore {
   slackChannel(groupRef: string): Promise<ProjectSlackChannel | undefined>;
   recognizes(groupRef: string): boolean;
   membership(groupRef: string, principalId: string): Promise<boolean | undefined>;
+  membersMany(groupRefs: readonly string[]): Promise<Map<string, string[]>>;
   members(groupRef: string): Promise<string[] | undefined>;
   version(groupRef: string): Promise<string | undefined>;
   withVersion<T>(groupRef: string, version: string | undefined, fn: () => Promise<T>): Promise<T | undefined>;
@@ -81,6 +89,26 @@ export function isProjectGroupRef(ref: string): boolean {
   return ref.startsWith(PROJECT_GROUP_PREFIX);
 }
 
+export type ProjectIcon = { kind: "emoji"; value: string } | { kind: "custom"; name: string };
+
+const ONE_EMOJI = /^\p{RGI_Emoji}$/v;
+
+export function validProjectIcon(value: unknown): value is ProjectIcon | null {
+  if (value === null) return true;
+  if (typeof value !== "object" || !value) return false;
+  const icon = value as Record<string, unknown>;
+  if (icon.kind === "emoji")
+    return Object.keys(icon).length === 2 && typeof icon.value === "string" && ONE_EMOJI.test(icon.value);
+  if (icon.kind === "custom")
+    return Object.keys(icon).length === 2 && typeof icon.name === "string" && icon.name.length > 0;
+  return false;
+}
+
+function sameIcon(a: ProjectIcon | null | undefined, b: ProjectIcon | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  return a.kind === "emoji" ? b.kind === "emoji" && a.value === b.value : b.kind === "custom" && a.name === b.name;
+}
+
 function cleanName(name: string): string {
   return name.trim().replace(/\s+/g, " ").slice(0, 200);
 }
@@ -95,18 +123,18 @@ function visible(project: Project): Project {
 }
 
 export function createProjectStore(
-  backing: DurableMap<Project> = createMemoryMap<Project>(),
+  backing: DurableMap<Project>,
   opts: {
     now?: () => number;
     id?: () => string;
     isActiveMember?: (principalId: string) => boolean;
-    advisoryLock?: AdvisoryLock;
-  } = {},
+    advisoryLock: AdvisoryLock;
+  },
 ): ProjectStore {
   const now = opts.now ?? Date.now;
   const nextId = opts.id ?? randomUUID;
   const isActiveMember = opts.isActiveMember ?? (() => true);
-  const advisoryLock = opts.advisoryLock ?? createNoopAdvisoryLock();
+  const advisoryLock = opts.advisoryLock;
   const queue = createKeyedQueue<string>();
   const withLock = <T>(id: string, fn: () => Promise<T>): Promise<T> =>
     queue(id, () => advisoryLock.withLock(`project:${id}`, fn));
@@ -122,6 +150,10 @@ export function createProjectStore(
     return [...new Set([...project.memberIds, ...(project.channelMemberIds ?? [])])];
   }
 
+  function activeMemberIds(project: Project): string[] {
+    return isActiveMember(project.ownerId) ? effectiveMemberIds(project).filter(isActiveMember) : [];
+  }
+
   async function mutate(
     id: string,
     actorId: string,
@@ -131,7 +163,6 @@ export function createProjectStore(
   ): Promise<ProjectMutation> {
     return withLock(id, async () => {
       if (!memberId) return { status: "invalid_member" };
-      if (!backing.update) throw new Error("project store requires DurableMap.update");
       const outcome: { status: ProjectMutation["status"] } = { status: "not_found" };
       let changed = false;
       const updated = await backing.update(id, (project) => {
@@ -189,10 +220,14 @@ export function createProjectStore(
       const project = await backing.get(id);
       return project ? visible(project) : null;
     },
-    async listForMember(principalId) {
-      return (await backing.all())
+    async listForMember(principalId, ids) {
+      if (ids?.length === 0) return [];
+      const projects = ids ? await backing.select({ where: { field: "id", anyOfFold: ids } }) : await backing.all();
+      const requested = ids && new Set(ids);
+      return projects
         .filter(
           (project) =>
+            (!requested || requested.has(project.id)) &&
             project.orgId === configOrgId() &&
             isActiveMember(project.ownerId) &&
             isActiveMember(principalId) &&
@@ -205,7 +240,6 @@ export function createProjectStore(
     removeMember: (id, ownerId, memberId, effect) => mutate(id, ownerId, memberId, false, effect),
     async rename(id, ownerId, name, effect) {
       return withLock(id, async () => {
-        if (!backing.update) throw new Error("project store requires DurableMap.update");
         const clean = cleanName(name);
         if (!clean) return { status: "invalid_name" };
         const outcome: { status: ProjectMutation["status"] } = { status: "not_found" };
@@ -227,9 +261,35 @@ export function createProjectStore(
         return result;
       });
     },
+    async setIcon(id, actorId, icon, effect) {
+      if (!validProjectIcon(icon)) return { status: "invalid_icon" };
+      return withLock(id, async () => {
+        const outcome: { status: ProjectMutation["status"] } = { status: "not_found" };
+        let changed = false;
+        const updated = await backing.update(id, (project) => {
+          const isMember = effectiveMemberIds(project).some((member) => samePerson(member, actorId));
+          if (!isMember || !isActiveMember(project.ownerId) || !isActiveMember(actorId)) {
+            outcome.status = "forbidden";
+            return project;
+          }
+          outcome.status = "ok";
+          if (sameIcon(project.icon ?? null, icon)) return project;
+          changed = true;
+          if (icon === null) {
+            const { icon: _dropped, ...rest } = project;
+            return rest;
+          }
+          return { ...project, icon };
+        });
+        if (!updated) return { status: "not_found" };
+        if (outcome.status !== "ok") return { status: outcome.status };
+        const result = { status: "ok" as const, project: visible(updated), changed };
+        await effect?.(result);
+        return result;
+      });
+    },
     async setSlackChannel(id, actorId, link, effect) {
       return withLock(id, async () => {
-        if (!backing.update) throw new Error("project store requires DurableMap.update");
         const outcome: { status: ProjectMutation["status"] } = { status: "not_found" };
         let changed = false;
         const updated = await backing.update(id, (project) => {
@@ -268,7 +328,6 @@ export function createProjectStore(
     },
     async syncChannelMembers(id, memberIds, channelName, effect) {
       return withLock(id, async () => {
-        if (!backing.update) throw new Error("project store requires DurableMap.update");
         const outcome: { status: ProjectMutation["status"] } = { status: "not_found" };
         let changed = false;
         const next = [...new Set(memberIds)].sort();
@@ -317,12 +376,21 @@ export function createProjectStore(
             effectiveMemberIds(project).includes(principalId)
         : undefined;
     },
+    async membersMany(groupRefs) {
+      const ids = groupRefs.flatMap((ref) => projectIdFromGroupRef(ref) ?? []);
+      if (!ids.length) return new Map();
+      const wanted = new Set(ids);
+      const projects = await backing.select({ where: { field: "id", anyOfFold: ids } });
+      return new Map(
+        projects
+          .filter((p) => wanted.has(p.id) && p.orgId === configOrgId())
+          .map((p) => [projectGroupRef(p.id), activeMemberIds(p)]),
+      );
+    },
     async members(groupRef) {
       const project = await projectForGroup(groupRef);
       if (!project) return undefined;
-      return isActiveMember(project.ownerId)
-        ? effectiveMemberIds(project).filter((principalId) => isActiveMember(principalId))
-        : [];
+      return activeMemberIds(project);
     },
     async version(groupRef) {
       const project = await projectForGroup(groupRef);

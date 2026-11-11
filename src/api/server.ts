@@ -1,7 +1,7 @@
 import { externalSlackCapabilityAllowed } from "./external-slack-capability.ts";
 import { MemoryDisclosureDenied } from "../memory/disclosure.ts";
-import { reportBackendError, startTiming } from "../../plugins/chassis/src/error-reporting.ts";
-import { traceStatus } from "../../plugins/chassis/src/timing.ts";
+import { MemoryFactsMissing } from "../memory/facts.ts";
+import { nameRequest, reportBackendError, withRequestContext } from "../../plugins/chassis/src/error-reporting.ts";
 import {
   createServer as createHttpServer,
   type IncomingMessage,
@@ -9,6 +9,8 @@ import {
   type ServerResponse,
   type Server,
 } from "node:http";
+import type { Duplex } from "node:stream";
+import { failUpgrade, isWebSocketUpgrade, responseOnSocket } from "../../plugins/chassis/src/websocket-relay.ts";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type HTTPMethods } from "fastify";
 import type { App } from "./app.ts";
 import type { ServerDeps } from "./deps.ts";
@@ -20,54 +22,57 @@ import {
   SOURCE_AUTH_REPLAY_WINDOW_MS,
   type SourceAuth,
 } from "../auth/source-auth.ts";
-import { verifyCapabilityToken, CONTROL_PLANE_AUD, type CapabilityClaims } from "../auth/capability-token.ts";
+import { CONTROL_PLANE_AUD, type CapabilityClaims } from "../auth/capability-token.ts";
+import { bootTenant } from "../tenants/boot.ts";
+import { capabilityToken, identityTenant, requestCapability, withRequestTenant } from "./request-tenant.ts";
+import type { Tenant } from "../tenants/context.ts";
+import { inboundKey, withInboundTenant } from "./inbound-tenant.ts";
 import { verifyPortalIdentity, PORTAL_IDENTITY_HEADER, type PortalIdentity } from "../auth/portal-identity.ts";
-import { isUserScoped, userScopedField, assertedActor, isUnclassifiedWrite } from "./user-scoped-routes.ts";
 import { errMessage } from "../util/errors.ts";
 import { parseScopeId, scopeId } from "../types.ts";
 import { canonicalPayload } from "../../plugins/chassis/src/source-auth-sign.ts";
+import { KEEP_ALIVE_TIMEOUT_MS, logUnansweredCloses } from "../../plugins/chassis/src/http.ts";
 import { armBodyDeadline, PayloadTooLargeError, readRawBody, sendJson, verifyOrReject } from "./http.ts";
-import { findRoute, run, type ApiCtx, type BaseCtx, type Route, type RouteAuth } from "./routes/route.ts";
+import {
+  findRoute,
+  run,
+  usesBrowserSession,
+  type AdminAccess,
+  type ApiCtx,
+  type BaseCtx,
+  type Route,
+} from "./routes/route.ts";
 import { apiRoutes, rawRoutes } from "./routes/index.ts";
 import { proxyDeploymentSubdomain } from "./routes/deployments.ts";
 import { CAPABILITY_HEADER } from "./contract.ts";
 import { livePersonCapability } from "./artifact-share.ts";
 import { canonicalPerson, samePerson } from "../directory/person.ts";
-
-const safeDecode = (s: string): string => {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return "";
-  }
-};
+import {
+  apiAlias,
+  appHostRequest,
+  browserIdentity,
+  browserSessionTenant,
+  withBrowserActor,
+} from "./browser-session.ts";
 
 async function capabilityAdminDenied(
-  method: string,
-  pathname: string,
+  access: AdminAccess,
+  params: Record<string, string>,
   url: URL,
   claims: CapabilityClaims,
   config: ServerDeps["config"],
 ): Promise<string | null> {
-  if (method === "GET" && pathname === "/v1/admin/whoami") return null;
+  if (access.agent === "anyone") return null;
   if (claims.aud !== CONTROL_PLANE_AUD) return "admin routes require the per-turn agent token";
-  if (!livePersonCapability(claims) && !unattendedAdminReadAllowed(method, pathname, claims)) {
-    return "admin actions through the agent require a turn the admin started themselves — autonomous turns (crons, webhooks) cannot act as an admin";
+  if (!livePersonCapability(claims) && !(access.unattended && claims.grants?.includes(access.unattended.grant))) {
+    return access.unattended
+      ? `admin actions through the agent require a turn the admin started themselves — this autonomous run lacks the unattended grant ${access.unattended.grant}, which only a cron's org-admin owner can add, from a live turn in their own DM. Report this failure where the run delivers instead of finishing silently.`
+      : "admin actions through the agent require a turn the admin started themselves — autonomous turns (crons, webhooks) cannot use this route. Report this failure where the run delivers instead of finishing silently.";
   }
-  if (pathname.startsWith("/v1/admin/grants")) {
-    return "admin grant changes (promote/revoke) are portal-only — the agent cannot manage who governs the org";
-  }
-  if (pathname.startsWith("/v1/admin/impersonate")) {
-    return "impersonating a user is portal-only — the agent cannot act as another person";
-  }
-  if (pathname.startsWith("/v1/admin/principal-links")) {
-    return "identity links are portal-only — the agent cannot decide which sign-ins belong to one person";
-  }
-  if (method === "GET" && isAdminContentRead(pathname) && parseScopeId(claims.scopeId).kind !== "personal") {
-    let target = "";
-    if (pathname.startsWith("/v1/admin/scopes/"))
-      target = safeDecode(pathname.slice("/v1/admin/scopes/".length).split("/")[0] ?? "");
-    else if (pathname === "/v1/admin/memory") target = url.searchParams.get("scope") ?? "";
+  if (typeof access.agent === "object") return access.agent.portalOnly;
+  if (access.privateRead && parseScopeId(claims.scopeId).kind !== "personal") {
+    const target =
+      access.privateRead === "unless-org-scope" ? (params.scope ?? url.searchParams.get("scope") ?? "") : "";
     if (
       parseScopeId(target).kind !== "org" &&
       (!livePersonCapability(claims) ||
@@ -79,71 +84,15 @@ async function capabilityAdminDenied(
   return null;
 }
 
-const UNATTENDED_READ_PATHS: Record<string, (pathname: string) => boolean> = {
-  "admin.sessions.read": (p) =>
-    p === "/v1/admin/sessions" ||
-    /^\/v1\/admin\/sessions\/[^/]+$/.test(p) ||
-    p === "/v1/admin/scopes" ||
-    p === "/v1/admin/errors" ||
-    p === "/v1/admin/runs",
-  "admin.audit.read": (p) => p === "/v1/admin/audit",
-  "admin.metrics.read": (p) => p === "/v1/admin/metrics",
-  "admin.egress.read": (p) => p === "/v1/admin/egress",
-  "admin.files.read": (p) =>
-    p === "/v1/admin/files" || p === "/v1/admin/files/read" || p === "/v1/admin/files/download",
-};
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
-function unattendedAdminReadAllowed(method: string, pathname: string, claims: CapabilityClaims): boolean {
-  if (method !== "GET") return false;
-  return (claims.grants ?? []).some((grant) => UNATTENDED_READ_PATHS[grant]?.(pathname) === true);
+function needlessEscape(escaped: string): boolean {
+  const char = String.fromCharCode(Number.parseInt(escaped.slice(0, 2), 16));
+  return encodeURIComponent(char) === char;
 }
 
-function isAdminContentRead(pathname: string): boolean {
-  if (pathname === "/v1/admin/memory" || pathname === "/v1/admin/scopes") return true;
-  if (pathname === "/v1/admin/keychain") return true;
-  if (pathname === "/v1/admin/volumes") return true;
-  if (pathname.startsWith("/v1/admin/scopes/")) return true;
-  if (pathname.startsWith("/v1/admin/sessions")) return true;
-  if (pathname.startsWith("/v1/admin/files")) return true;
-  if (
-    pathname === "/v1/admin/runs" ||
-    pathname === "/v1/admin/audit" ||
-    pathname === "/v1/admin/security/flags" ||
-    pathname === "/v1/admin/errors" ||
-    pathname === "/v1/admin/egress"
-  )
-    return true;
-  if (pathname === "/v1/admin/crons" || pathname === "/v1/admin/deployments" || pathname === "/v1/admin/skills")
-    return true;
-  if (pathname === "/v1/admin/deliveries/shadow") return true;
-  if (pathname.startsWith("/v1/admin/slack-mirror")) return true;
-  if (pathname.startsWith("/v1/admin/ambient-judgments")) return true;
-  if (pathname.startsWith("/v1/admin/ack-emoji-picks")) return true;
-  if (pathname.startsWith("/v1/admin/skills/")) return true;
-  if (pathname.startsWith("/v1/admin/users/")) return true;
-  return false;
-}
-
-function strictPostAllowed(pathname: string, body: unknown): boolean {
-  if (
-    pathname === "/v1/surface-context" ||
-    pathname === "/v1/projects" ||
-    pathname === "/v1/memory/search" ||
-    pathname === "/v1/search" ||
-    pathname === "/v1/memory/restore" ||
-    pathname.startsWith("/v1/run-signals/")
-  )
-    return true;
-  if (/^\/v1\/projects\/[^/]+(?:\/members(?:\/[^/]+)?)?$/.test(pathname)) return true;
-  if (/^\/v1\/skills\/[^/]+\/restore$/.test(pathname)) return true;
-  return (
-    /^\/v1\/triggers\/[^/]+\/consent$/.test(pathname) && (body as { decision?: unknown } | null)?.decision === "decline"
-  );
-}
-
-function capabilityFromHeaders(req: IncomingMessage): string | null {
-  const h = req.headers[CAPABILITY_HEADER];
-  return typeof h === "string" && h ? h : null;
+function canonicalPath(req: IncomingMessage, pathname: string): boolean {
+  return (req.url ?? "/").split("?", 1)[0] === pathname && !pathname.split("%").slice(1).some(needlessEscape);
 }
 
 interface GateResult {
@@ -178,15 +127,16 @@ async function verifyCapability(
   { app, deps, secret }: Wiring,
   method: string,
   pathname: string,
-  requiredAud: string | null,
+  required: { aud: string; bearer?: true } | null,
+  tenant: Tenant | undefined,
 ): Promise<CapabilityClaims | null> {
-  const capToken = capabilityFromHeaders(req);
+  const requiredAud = required?.aud ?? null;
+  const capToken = capabilityToken(req, required?.bearer === true);
   if (!capToken) {
     sendJson(res, 401, { error: "unauthorized", message: `${requiredAud} capability token required` });
     return null;
   }
-  const capSecret = deps.capabilitySecret ?? secret;
-  const capability = capSecret ? await verifyCapabilityToken(capToken, capSecret) : null;
+  const capability = await requestCapability(req, capToken, deps.capabilitySecret ?? secret);
   if (!capability) {
     sendJson(res, 401, { error: "unauthorized", message: "invalid or expired capability token" });
     return null;
@@ -223,7 +173,7 @@ async function verifyCapability(
   }
   if (
     !(capability.externalSlack
-      ? await externalSlackCapabilityAllowed(capability, deps)
+      ? tenant !== undefined && (await externalSlackCapabilityAllowed(tenant, capability, deps))
       : await app.authorizesCapabilityScope({
           actorId: capability.actorId,
           scopeId: capability.scopeId,
@@ -233,7 +183,10 @@ async function verifyCapability(
           ...(capability.members ? { members: capability.members } : {}),
         }))
   ) {
-    sendJson(res, 403, { error: "forbidden", message: "capability scope membership has been revoked" });
+    sendJson(res, 403, {
+      error: "forbidden",
+      message: "the acting user is not currently authorized for this conversation",
+    });
     return null;
   }
   if (requiredAud && capability.aud !== requiredAud) {
@@ -254,25 +207,30 @@ async function gate(
   pathname: string,
   url: URL,
   raw: string,
-  routeAuth: RouteAuth | undefined,
+  route: Pick<Route, "auth" | "actor" | "admin" | "allowedInStrict" | "browser"> | undefined,
+  params: Record<string, string>,
+  tenant: Tenant | undefined,
 ): Promise<GateResult | null> {
+  const routeAuth = route?.auth;
   const { deps, secret, auth, requirePortalIdentity, allowUnsignedSourceAuth } = wiring;
   const isPublicRoute = routeAuth === "public";
-  const requiredAud = typeof routeAuth === "object" ? routeAuth.aud : null;
+  const browser = !isPublicRoute && usesBrowserSession(req, route);
+  const requiredAuth = typeof routeAuth === "object" ? routeAuth : null;
+  const requiredAud = requiredAuth?.aud ?? null;
   let capability: CapabilityClaims | null = null;
-  const capToken = capabilityFromHeaders(req);
+  const capToken = capabilityToken(req, false);
   if (isPublicRoute) {
     void isPublicRoute;
   } else if (requiredAud || capToken) {
-    capability = await verifyCapability(req, res, wiring, method, pathname, requiredAud);
+    capability = await verifyCapability(req, res, wiring, method, pathname, requiredAuth, tenant);
     if (!capability) return null;
     if (routeAuth === "either") {
       if (capability.aud !== undefined && capability.aud !== CONTROL_PLANE_AUD) {
         sendJson(res, 403, { error: "forbidden", message: "capability token audience not valid for this route" });
         return null;
       }
-      if (pathname.startsWith("/v1/admin/")) {
-        const denied = await capabilityAdminDenied(method, pathname, url, capability, deps.config);
+      if (route?.admin) {
+        const denied = await capabilityAdminDenied(route.admin, params, url, capability, deps.config);
         if (denied) {
           sendJson(res, 403, { error: "forbidden", message: denied });
           return null;
@@ -283,6 +241,7 @@ async function gate(
       return null;
     }
   } else if (
+    !browser &&
     !(await verifyOrReject(
       req,
       res,
@@ -308,7 +267,7 @@ async function gate(
     capability &&
     !requiredAud &&
     method !== "GET" &&
-    !strictPostAllowed(pathname, body) &&
+    !route?.allowedInStrict &&
     deps.config &&
     (await deps.config.getSecurityPostureDurable(capability.scopeId)) === "strict"
   ) {
@@ -321,43 +280,59 @@ async function gate(
     const psecret = deps.portalIdentitySecret ?? secret;
     const rawToken = req.headers[PORTAL_IDENTITY_HEADER];
     const token = Array.isArray(rawToken) ? rawToken[0] : rawToken;
-    actor = token && psecret ? await verifyPortalIdentity(token, psecret, Date.now()) : null;
+    if (browser) {
+      const signedIn = await browserIdentity(req, method, deps, route?.browser === "embed", tenant);
+      if ("status" in signedIn) {
+        sendJson(res, signedIn.status, { error: signedIn.error, message: signedIn.message });
+        return null;
+      }
+      if ((route?.browser === "self" || route?.admin) && signedIn.imp) {
+        sendJson(res, 403, { error: "forbidden", message: "Unavailable while impersonating." });
+        return null;
+      }
+      actor = signedIn;
+      const release = await deps.web?.shell.release();
+      if (release) res.setHeader("x-qm-release", release);
+    } else actor = token && psecret ? await verifyPortalIdentity(token, psecret, Date.now()) : null;
     if (actor && deps.identity) {
-      await deps.identity.refresh(Boolean(actor.authenticatedAs));
-      if (
-        deps.identity.classify(actor.p).type !== "internal" ||
-        (actor.authenticatedAs &&
-          (deps.identity.classify(actor.authenticatedAs).type !== "internal" ||
-            !samePerson(actor.authenticatedAs, actor.imp ?? actor.p)))
-      )
-        actor = null;
+      const identity = deps.identity;
+      const verified = ({ p, imp, authenticatedAs }: PortalIdentity) =>
+        identity.classify(p).type === "internal" &&
+        (!authenticatedAs ||
+          (identity.classify(authenticatedAs).type === "internal" && samePerson(authenticatedAs, imp ?? p)));
+      await identity.refresh();
+      if (!verified(actor) && actor.authenticatedAs) await identity.refresh(true);
+      if (!verified(actor)) actor = null;
     }
     if (actor)
       actor = { ...actor, p: canonicalPerson(actor.p), ...(actor.imp ? { imp: canonicalPerson(actor.imp) } : {}) };
-    if (!isPublicRoute && requirePortalIdentity) {
+    if (!isPublicRoute && (requirePortalIdentity || browser)) {
       const webTurn =
         method === "POST" &&
         pathname === "/v1/turns" &&
         body !== null &&
         typeof body === "object" &&
         (body as { surface?: unknown }).surface === "web";
-      const needsActor =
-        isUserScoped(method, pathname) ||
-        webTurn ||
-        pathname.startsWith("/v1/admin/") ||
-        isUnclassifiedWrite(method, pathname);
+      const routeActor = route?.actor ?? (WRITE_METHODS.has(method) ? "person" : undefined);
+      const needsActor = browser || webTurn || (routeActor !== undefined && routeActor !== "system");
       if (needsActor) {
-        if (!psecret || !actor) {
-          sendJson(res, 401, { error: "unauthorized", message: "portal identity required" });
+        if (!actor) {
+          const message = browser ? "principal is no longer active" : "portal identity required";
+          sendJson(res, 401, { error: "unauthorized", message });
           return null;
         }
-        const field = webTurn ? undefined : userScopedField(method, pathname);
-        let asserted: unknown = null;
-        if (webTurn) asserted = (body as { actor?: { externalId?: unknown } }).actor?.externalId ?? null;
-        else if (field) asserted = assertedActor(field, url, body, req);
+        if (browser) body = withBrowserActor(route?.actor, req, url, body, actor.p);
+        const field = !webTurn && routeActor?.includes(".") ? routeActor : undefined;
+        const fields = [field, ...(browser && !route?.admin ? ["query.principalId", "body.principalId"] : [])];
+        const claimed = [
+          ...fields.flatMap((f) => (f ? assertedActorValues(f, url, body) : [])),
+          ...(webTurn
+            ? [(body as { actor?: { externalId?: unknown } }).actor?.externalId ?? null].filter((v) => v !== null)
+            : []),
+        ];
         const actorId = actor.p;
         const matchesActor = (value: unknown): boolean => typeof value === "string" && samePerson(value, actorId);
-        if ((field && !matchesActor(asserted)) || (!field && asserted !== null && !matchesActor(asserted))) {
+        if ((field && claimed.length === 0) || !claimed.every(matchesActor)) {
           sendJson(res, 403, { error: "forbidden", message: "portal identity does not match the requested actor" });
           return null;
         }
@@ -367,14 +342,34 @@ async function gate(
   return { body, capability, actor };
 }
 
+function assertedActorValues(field: string, url: URL, body: unknown): unknown[] {
+  const [where, name] = field.split(".", 2) as [string, string];
+  if (where === "query") return url.searchParams.getAll(name);
+  return body && typeof body === "object" && Object.hasOwn(body, name) ? [(body as Record<string, unknown>)[name]] : [];
+}
+
+const requestTenants = new WeakMap<IncomingMessage, Tenant>();
+
 function baseCtx(req: IncomingMessage, res: ServerResponse, wiring: Wiring): BaseCtx {
   const url = new URL(req.url ?? "/", "http://localhost");
-  return { req, res, ...wiring, url, pathname: url.pathname, method: req.method ?? "GET", params: {} };
+  const tenant = requestTenants.get(req);
+  return {
+    req,
+    res,
+    ...wiring,
+    url,
+    pathname: url.pathname,
+    method: req.method ?? "GET",
+    params: {},
+    ...(tenant ? { tenant } : {}),
+  };
 }
 
 function respondError(req: IncomingMessage, res: ServerResponse, err: unknown): void {
-  if (err instanceof MemoryDisclosureDenied) {
-    if (!res.headersSent) sendJson(res, 403, { error: "forbidden", message: err.message });
+  if (err instanceof MemoryDisclosureDenied || err instanceof MemoryFactsMissing) {
+    const status = err instanceof MemoryFactsMissing ? 404 : 403;
+    if (!res.headersSent)
+      sendJson(res, status, { error: status === 404 ? "not_found" : "forbidden", message: err.message });
     else res.destroy();
     return;
   }
@@ -414,7 +409,18 @@ function buildFastify(wiring: Wiring, server: Server): { fastify: FastifyInstanc
       const base = baseCtx(req, res, wiring);
       const raw = rawBodies.get(req) ?? "";
       const found = findRoute(matchRoutes, base.method, base.pathname);
-      const g = await gate(req, res, wiring, base.method, base.pathname, base.url, raw, found?.route.auth);
+      const g = await gate(
+        req,
+        res,
+        wiring,
+        base.method,
+        base.pathname,
+        base.url,
+        raw,
+        found?.route,
+        found?.params ?? {},
+        base.tenant,
+      );
       if (!g) return;
       if (found) {
         const ctx: ApiCtx = {
@@ -469,7 +475,9 @@ function buildFastify(wiring: Wiring, server: Server): { fastify: FastifyInstanc
       url.pathname,
       url,
       raw,
-      request.routeOptions.config.route?.auth,
+      request.routeOptions.config.route,
+      request.params as Record<string, string>,
+      requestTenants.get(request.raw),
     );
     if (!result) {
       reply.hijack();
@@ -514,14 +522,15 @@ function buildFastify(wiring: Wiring, server: Server): { fastify: FastifyInstanc
 
 type ServerOptions = Omit<ServerDeps, "control">;
 
+type Matched<C extends BaseCtx> = { route: Route<C>; params: Record<string, string> } | null;
+
 function buildServer(app: App, deps: ServerOptions, allowUnsignedSourceAuth: boolean): Server {
   const requirePortalIdentity = Boolean(deps.requireSignedPortalIdentity || deps.production);
-  const auth = deps.signingSecret
-    ? createSourceAuth({
-        signingSecret: deps.signingSecret,
-        ...(deps.replayDedupe ? { dedupe: deps.replayDedupe } : {}),
-      })
-    : null;
+  if (deps.signingSecret && !deps.replayDedupe) throw new Error("source auth requires a replay dedupe store");
+  const auth =
+    deps.signingSecret && deps.replayDedupe
+      ? createSourceAuth({ signingSecret: deps.signingSecret, dedupe: deps.replayDedupe })
+      : null;
   const wiring: Wiring = {
     app,
     deps: { ...deps, control: createControlService(app, deps.scheduler, deps.admin) },
@@ -530,66 +539,138 @@ function buildServer(app: App, deps: ServerOptions, allowUnsignedSourceAuth: boo
     requirePortalIdentity,
     allowUnsignedSourceAuth,
   };
-  const requestNames = new WeakMap<IncomingMessage, string>();
   const server = createHttpServer((req, res) => {
-    const finishTiming =
-      req.url === "/healthz" || req.url === "/readyz"
-        ? undefined
-        : startTiming("http.server", `${req.method ?? "GET"} /*`);
-    if (finishTiming)
-      res.once("close", () =>
-        finishTiming({
-          name: `${req.method ?? "GET"} ${requestNames.get(req) ?? "/*"}`,
-          status: res.writableFinished ? traceStatus(res.statusCode) : "cancelled",
-          data: { url: req.url, http_status: res.writableFinished ? String(res.statusCode) : undefined },
-        }),
-      );
     req.on("error", () => res.destroy());
     res.on("error", () => res.destroy());
-    void front(req, res).catch((err: unknown) => respondError(req, res, err));
+    void withRequestContext("core", req, res, () => front(req, res)).catch((err: unknown) =>
+      respondError(req, res, err),
+    );
+  });
+  server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    socket.on("error", () => socket.destroy());
+    void upgradeFront(req, socket, head).catch((error: unknown) => failUpgrade(socket, "deployment-websocket", error));
   });
   const { fastify, routing } = buildFastify(wiring, server);
   const ready = Promise.resolve(fastify.ready());
   ready.catch((err: unknown) => console.error("[server] fastify initialization failed:", errMessage(err)));
   server.requestTimeout = 0;
   server.headersTimeout = 10_000;
-  server.keepAliveTimeout = 5_000;
+  server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
   server.maxConnections = 1024;
+  logUnansweredCloses(server, "core");
+
+  const capabilitySecret = deps.capabilitySecret ?? deps.signingSecret;
+  async function upgradeFront(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    const res = isWebSocketUpgrade(req) ? responseOnSocket(req, socket) : null;
+    if (!res) return void socket.destroy();
+    const base: BaseCtx = { ...baseCtx(req, res, wiring), upgrade: { socket, head } };
+    await withRequestContext("core", req, res, () =>
+      inRequestTenant(req, res, base, null, async () => {
+        if (await proxyDeploymentSubdomain(base)) return nameRequest(base.method, "/deployment-proxy/websocket");
+        sendJson(res, 404, { error: "not_found" });
+      }),
+    );
+  }
 
   async function front(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    armBodyDeadline(req, 30_000);
-    const base = baseCtx(req, res, wiring);
-    if (await proxyDeploymentSubdomain(base)) {
-      requestNames.set(req, "/deployment-proxy/*");
-      return;
+    let base = baseCtx(req, res, wiring);
+    const alias = appHostRequest(req, deps) ? null : apiAlias(base.method, base.pathname);
+    if (alias && canonicalPath(req, base.pathname)) {
+      req.url = `${alias}${base.url.search}`;
+      base = baseCtx(req, res, wiring);
     }
     const raw = findRoute(rawRoutes, base.method, base.pathname);
+    const matched = raw ? null : findRoute(apiRoutes, base.method, base.pathname);
+    await inRequestTenant(req, res, base, raw ?? matched, () => serve(req, res, base, raw, matched));
+  }
+
+  async function inRequestTenant(
+    req: IncomingMessage,
+    res: ServerResponse,
+    base: BaseCtx,
+    found: Matched<BaseCtx> | Matched<ApiCtx>,
+    then: () => Promise<void>,
+  ): Promise<void> {
+    const route = found?.route;
+    const next = (tenant: Tenant | undefined): Promise<void> => {
+      if (tenant) {
+        requestTenants.set(req, tenant);
+        base.tenant = tenant;
+      }
+      return then();
+    };
+    const inbound = inboundKey(req, deps, found, base.url);
+    if (inbound)
+      return withInboundTenant(
+        app,
+        inbound,
+        next,
+        async () =>
+          (await identityTenant(req, deps.portalIdentitySecret ?? deps.signingSecret)) ??
+          (usesBrowserSession(req, route) ? (browserSessionTenant(req, deps) ?? bootTenant()) : undefined),
+      );
+    await withRequestTenant(
+      req,
+      res,
+      route,
+      capabilitySecret,
+      bootTenant(),
+      next,
+      deps.portalIdentitySecret ?? deps.signingSecret,
+      () => (usesBrowserSession(req, route) ? browserSessionTenant(req, deps) : undefined),
+    );
+  }
+
+  async function serve(
+    req: IncomingMessage,
+    res: ServerResponse,
+    base: BaseCtx,
+    raw: Matched<BaseCtx>,
+    matched: Matched<ApiCtx>,
+  ): Promise<void> {
+    armBodyDeadline(req, deps.requestBodyDeadlineMs ?? 30_000);
+    if (await proxyDeploymentSubdomain(base)) {
+      nameRequest(base.method, "/deployment-proxy/*");
+      return;
+    }
+    if (!canonicalPath(req, base.pathname)) {
+      sendJson(res, 404, { error: "not_found", message: `${base.method} ${base.pathname}` });
+      return void req.resume();
+    }
     if (raw) {
-      if ("path" in raw.route) requestNames.set(req, raw.route.path);
       const routeAuth = raw.route.auth;
       if (typeof routeAuth === "object") {
-        base.capability = await verifyCapability(req, res, wiring, base.method, base.pathname, routeAuth.aud);
+        base.capability = await verifyCapability(req, res, wiring, base.method, base.pathname, routeAuth, base.tenant);
         if (!base.capability) return void req.resume();
       }
       await run(raw.route, raw.params, base);
       return;
     }
-    const matched = findRoute(apiRoutes, base.method, base.pathname);
-    if (matched && "path" in matched.route) requestNames.set(req, matched.route.path);
+    if (matched && "path" in matched.route) nameRequest(base.method, matched.route.path);
     const routeAuth = matched?.route.auth;
     const acceptsSourceAuth = !matched || routeAuth === "source" || routeAuth === "either";
-    if (wiring.secret && !capabilityFromHeaders(req) && routeAuth !== "public" && acceptsSourceAuth) {
+    if (
+      wiring.secret &&
+      !capabilityToken(req, false) &&
+      routeAuth !== "public" &&
+      acceptsSourceAuth &&
+      !usesBrowserSession(req, matched?.route)
+    ) {
       const timestamp = Number(req.headers["x-timestamp"] ?? 0);
       if (
         !Number.isFinite(timestamp) ||
         Math.abs(Date.now() - timestamp * 1000) > SOURCE_AUTH_REPLAY_WINDOW_MS ||
         typeof req.headers["x-signature"] !== "string"
       ) {
-        sendJson(res, 401, { error: "unauthorized", message: "missing, invalid, or stale source-auth headers" });
+        sendJson(res, 401, {
+          error: "unauthorized",
+          message: `missing, invalid, or stale source-auth headers; agent calls must send the capability token as ${CAPABILITY_HEADER}: $AGENT_API_TOKEN`,
+        });
         return;
       }
     }
-    rawBodies.set(req, await readRawBody(req, matched?.route.maxBodyBytes));
+    if (!matched?.route.streamBody || !usesBrowserSession(req, matched.route))
+      rawBodies.set(req, await readRawBody(req, matched?.route.maxBodyBytes));
     await ready;
     routing(req, res);
   }

@@ -1,17 +1,14 @@
 import { cleanupFailedProvision } from "./sandbox.ts";
 import { DeleteObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { orgId as configOrgId } from "../config.ts";
-import type { WorkspaceLayer } from "../types.ts";
-import type { WorkspaceStore } from "../workspace/workspace-store.ts";
-import { createNoopAdvisoryLock, type AdvisoryLock } from "../persistence/advisory-lock.ts";
-import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
+import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
+import type { DurableMap } from "../persistence/durable-map.ts";
 import { createKeyedQueue } from "../util/async.ts";
-import { scopeStorageKey } from "../util/scope-storage-key.ts";
+import { scopeStorageKey } from "../../cli/src/scope-storage-key.ts";
 import { swallowAs, errMessage } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
 import { nonInteractiveShellPrefix } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
-import { materializeRoLayers } from "./ro-layers.ts";
 import {
   createBackendBlobStaging,
   createExecExport,
@@ -30,20 +27,28 @@ import type {
   TeardownOptions,
 } from "./sandbox.ts";
 import { execFailureDetail, visibleNotInstalled, visibleTools } from "./sandbox.ts";
-import { createHomeSnapshotOps, createS3SnapshotStore, HOME_SNAPSHOT_PRUNE, snapshotDue } from "./home-snapshot.ts";
+import {
+  attemptSnapshot,
+  createHomeSnapshotOps,
+  createS3SnapshotStore,
+  HOME_SNAPSHOT_PRUNE,
+  homeSnapshotKeys,
+  snapshotDue,
+  type SnapshotBookkeeping,
+} from "./home-snapshot.ts";
+import { claimThenBind } from "../tenants/claim.ts";
 import {
   ephemeralCredLinkPaths,
   ephemeralCredLinkScript,
   type CredentialPathSpec,
 } from "../credentials/resident-paths.ts";
+import { trimTrailingSlashes } from "../util/text.ts";
 
 const HOME_DIR = "/root";
 const WORKSPACE_BASENAME = "workspace";
 const WORKSPACE_DIR = `${HOME_DIR}/${WORKSPACE_BASENAME}`;
 const PREP_TIMEOUT_SEC = 30;
 const HOME_TAR = "/tmp/agent-home.tar";
-const RO_LAYERS_TAR = ".ro-layers.tar";
-const RO_LAYERS_MANIFEST = ".ro-layers.manifest";
 const SNAPSHOT_PRUNE = [...HOME_SNAPSHOT_PRUNE, "./.npm", "./.aws"];
 
 const DEFAULT_INGRESS = (region: string) =>
@@ -51,14 +56,12 @@ const DEFAULT_INGRESS = (region: string) =>
 const DEFAULT_EGRESS = (region: string) =>
   `arn:aws:lambda:${region}:aws:network-connector:aws-network-connector:INTERNET_EGRESS`;
 
-export interface StoredMicrovm {
+export interface StoredMicrovm extends SnapshotBookkeeping {
   microvmId: string;
   endpoint: string;
   imageVersion?: string;
   createdAtMs: number;
-  lastSnapshotMs?: number;
   lastActivityMs?: number;
-  homeDirty?: boolean;
   provisioning?: boolean;
   orgId?: string;
 }
@@ -81,10 +84,9 @@ export interface AwsSandboxOptions extends BlobStagingOptions {
   snapshotIntervalMs?: number;
   defaultTimeoutSec?: number;
   cpus?: number;
-  memoryMb?: number;
   diskGb?: number;
-  store?: DurableMap<StoredMicrovm>;
-  advisoryLock?: AdvisoryLock;
+  store: DurableMap<StoredMicrovm>;
+  advisoryLock: AdvisoryLock;
   extraTools?: string[];
   credentialPaths?: CredentialPathSpec[];
   onError?: (e: { category: string; code: string; message: string; scopeLabel?: string }) => void;
@@ -98,7 +100,7 @@ interface BodyRef {
   endpoint: string;
 }
 
-export function createAwsSandbox(workspace: WorkspaceStore, opts: AwsSandboxOptions): Sandbox {
+export function createAwsSandbox(opts: AwsSandboxOptions): Sandbox {
   const region = opts.region;
   const api =
     opts.api ??
@@ -109,8 +111,8 @@ export function createAwsSandbox(workspace: WorkspaceStore, opts: AwsSandboxOpti
     });
   const s3: Pick<S3Client, "send"> =
     opts.s3 ?? new S3Client({ region, ...(opts.profile ? { profile: opts.profile } : {}) });
-  const store = opts.store ?? createMemoryMap<StoredMicrovm>();
-  const advisoryLock = opts.advisoryLock ?? createNoopAdvisoryLock();
+  const store = opts.store;
+  const advisoryLock = opts.advisoryLock;
   const provisionQueue = createKeyedQueue<string>();
   const withScopeLock = <T>(scope: string, run: () => Promise<T>): Promise<T> =>
     provisionQueue(scope, () => advisoryLock.withLock(`aws-provision:${scope}`, run));
@@ -118,14 +120,14 @@ export function createAwsSandbox(workspace: WorkspaceStore, opts: AwsSandboxOpti
 
   const ingress = opts.ingressConnectorArns?.length ? opts.ingressConnectorArns : [DEFAULT_INGRESS(region)];
   const egress = opts.egressConnectorArns?.length ? opts.egressConnectorArns : [DEFAULT_EGRESS(region)];
-  const s3Prefix = (opts.s3Prefix ?? "sandbox-home").replace(/\/+$/, "");
+  const s3Prefix = trimTrailingSlashes(opts.s3Prefix ?? "sandbox-home");
   const agentPort = opts.agentPort ?? 8080;
   const defaultTimeoutSec = opts.defaultTimeoutSec ?? 600;
   const maximumDurationInSeconds = opts.maximumDurationInSeconds ?? 28_800;
   const rotateAfterMs = (opts.rotateAfterSeconds ?? 27_000) * 1000;
   const snapshotIntervalMs = opts.snapshotIntervalMs ?? 0;
   const cpus = opts.cpus ?? 4;
-  const memoryMb = opts.memoryMb ?? 8192;
+  const memoryMb = 8192;
   const diskGb = opts.diskGb ?? 8;
   const credentialPaths = opts.credentialPaths ?? [];
 
@@ -138,7 +140,7 @@ export function createAwsSandbox(workspace: WorkspaceStore, opts: AwsSandboxOpti
     onError?.({ category, code, message, ...(scopeLabel ? { scopeLabel } : {}) });
   }
 
-  const s3KeyFor = (scope: string): string => `${s3Prefix}/${scopeStorageKey(scope)}.tar`;
+  const s3LeafFor = (scope: string): string => `${scopeStorageKey(scope)}.tar`;
 
   const client = createMicrovmClient(api, {
     agentPort,
@@ -180,7 +182,7 @@ export function createAwsSandbox(workspace: WorkspaceStore, opts: AwsSandboxOpti
     homeDir: HOME_DIR,
     homeTarPath: HOME_TAR,
     prunePaths: [...SNAPSHOT_PRUNE, ...ephemeralCredLinkPaths(credentialPaths).map(({ rel }) => `./${rel}`)],
-    store: createS3SnapshotStore({ bucket: opts.s3Bucket, prefix: s3Prefix, s3, keyFor: s3KeyFor }),
+    store: createS3SnapshotStore({ bucket: opts.s3Bucket, prefix: s3Prefix, s3, leafFor: s3LeafFor }),
     io: {
       runCommand: async (id, script, timeoutMs) => {
         const r = await execRaw(id, script, Math.ceil(timeoutMs / 1000));
@@ -393,7 +395,9 @@ export function createAwsSandbox(workspace: WorkspaceStore, opts: AwsSandboxOpti
       const id = expectedId ?? stored?.microvmId;
       if (id) await terminateBody(id);
       if (!expectedId || !stored || stored.microvmId === expectedId) {
-        await s3.send(new DeleteObjectCommand({ Bucket: opts.s3Bucket, Key: s3KeyFor(scopeId) }));
+        const { key, legacy } = homeSnapshotKeys(s3Prefix, s3LeafFor(scopeId));
+        for (const Key of legacy === undefined ? [key] : [key, legacy])
+          await s3.send(new DeleteObjectCommand({ Bucket: opts.s3Bucket, Key }));
         await store.delete(scopeId);
       }
       if (id) {
@@ -416,10 +420,8 @@ export function createAwsSandbox(workspace: WorkspaceStore, opts: AwsSandboxOpti
     ...execFileOps,
     ...blobStaging,
 
-    async provision(layers: WorkspaceLayer[], provOpts?: ProvisionOptions): Promise<SandboxHandle> {
+    async provision(scope: string, provOpts?: ProvisionOptions): Promise<SandboxHandle> {
       const scratch = provOpts?.scratch;
-      const writable = layers.find((l) => l.mode === "rw") ?? layers[0];
-      const scope = writable?.scopeId ?? "default";
       const body = scratch ? await ensureScratch(scratch.key) : await ensureBody(scope);
       const id = body.id;
       endpointById.set(id, body.endpoint);
@@ -446,18 +448,6 @@ export function createAwsSandbox(workspace: WorkspaceStore, opts: AwsSandboxOpti
           throw new Error(
             `AWS sandbox credential setup failed: ${execFailureDetail(prepared, PREP_TIMEOUT_SEC).slice(0, 200)}`,
           );
-
-        await materializeRoLayers(
-          workspace,
-          layers,
-          handle,
-          {
-            readFile: (h, rel) => sandbox.readFile(h, rel),
-            writeFileBytes: (h, rel, data) => sandbox.writeFileBytes(h, rel, data),
-            exec: (script, t) => execRaw(id, script, t),
-          },
-          { manifest: RO_LAYERS_MANIFEST, tar: RO_LAYERS_TAR, label: "aws" },
-        );
 
         return handle;
       } catch (error) {
@@ -528,17 +518,17 @@ export function createAwsSandbox(workspace: WorkspaceStore, opts: AwsSandboxOpti
           const stored = await store.get(scope);
           if (stored?.microvmId !== handle.id) return;
           if (!tdOpts?.homeUnchanged) await store.merge(scope, { homeDirty: true });
-          if (snapshotDue(stored, tdOpts, snapshotIntervalMs)) {
-            try {
-              await snapshotHome(scope, handle.id);
-              await store.merge(scope, { lastSnapshotMs: Date.now(), lastActivityMs: Date.now(), homeDirty: false });
-            } catch (e) {
-              reportError("sandbox_snapshot", "teardown_snapshot_failed", errMessage(e), scope);
-              await store.merge(scope, { lastActivityMs: Date.now() }).catch(() => {});
-            }
-          } else {
-            await store.merge(scope, { lastActivityMs: Date.now() }).catch(() => {});
-          }
+          await store.merge(scope, { lastActivityMs: Date.now() }).catch(() => {});
+          if (snapshotDue(stored, tdOpts, snapshotIntervalMs))
+            await attemptSnapshot(
+              stored,
+              (patch) => store.merge(scope, patch),
+              async () => {
+                await snapshotHome(scope, handle.id);
+                await store.merge(scope, { lastSnapshotMs: Date.now(), homeDirty: false });
+              },
+              (message) => reportError("sandbox_snapshot", "teardown_snapshot_failed", message, scope),
+            );
           await api.suspend(handle.id).catch(swallowAs("aws-sandbox: suspend on teardown", undefined));
         });
       }
@@ -548,33 +538,37 @@ export function createAwsSandbox(workspace: WorkspaceStore, opts: AwsSandboxOpti
       if (!(idleMs > 0)) return { reaped: 0 };
       const cutoff = Date.now() - idleMs;
       let reaped = 0;
-      for (const [scope, candidate] of await store.entries()) {
-        await withScopeLock(scope, async () => {
-          const rec = await store.get(scope);
-          if (!rec || rec.microvmId !== candidate.microvmId) return;
-          if (rec.orgId && rec.orgId !== configOrgId()) return;
-          if (!rec.lastActivityMs || rec.lastActivityMs > cutoff) return;
-          if (activeByMicrovm.has(rec.microvmId)) return;
-          const desc = await api.tryGetMicrovm(rec.microvmId);
-          if (!desc || desc.state === "TERMINATED" || desc.state === "TERMINATING") {
-            await store.delete(scope).catch(() => {});
-            return;
-          }
-          try {
-            endpointById.set(rec.microvmId, rec.endpoint);
-            const due = !rec.lastSnapshotMs || (rec.lastActivityMs ?? 0) > rec.lastSnapshotMs;
-            if (due) {
-              await ensureRunning(rec.microvmId);
-              await snapshotHome(scope, rec.microvmId);
-            }
-            await api.terminate(rec.microvmId);
-            await store.delete(scope);
-            reaped++;
-          } catch (e) {
-            reportError("sandbox_reap", "deep_idle_reap_failed", errMessage(e), scope);
-          }
-        });
-      }
+      const idle = (rec: StoredMicrovm): boolean =>
+        !(rec.orgId && rec.orgId !== configOrgId()) &&
+        !!rec.lastActivityMs &&
+        rec.lastActivityMs <= cutoff &&
+        !activeByMicrovm.has(rec.microvmId);
+      await claimThenBind(store.claimTenants, async () => {
+        for (const [scope, listed] of await store.entries())
+          if (idle(listed))
+            await withScopeLock(scope, async () => {
+              const rec = await store.get(scope);
+              if (!rec || !idle(rec)) return;
+              const desc = await api.tryGetMicrovm(rec.microvmId);
+              if (!desc || desc.state === "TERMINATED" || desc.state === "TERMINATING") {
+                await store.delete(scope).catch(() => {});
+                return;
+              }
+              try {
+                endpointById.set(rec.microvmId, rec.endpoint);
+                const due = !rec.lastSnapshotMs || (rec.lastActivityMs ?? 0) > rec.lastSnapshotMs;
+                if (due) {
+                  await ensureRunning(rec.microvmId);
+                  await snapshotHome(scope, rec.microvmId);
+                }
+                await api.terminate(rec.microvmId);
+                await store.delete(scope);
+                reaped++;
+              } catch (e) {
+                reportError("sandbox_reap", "deep_idle_reap_failed", errMessage(e), scope);
+              }
+            });
+      });
       return { reaped };
     },
   };

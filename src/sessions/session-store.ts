@@ -1,7 +1,10 @@
-import { memoryContextPayload } from "../memory/context-boundary.ts";
 import { createHash } from "node:crypto";
-import type { EntryType, ScopeId, Session, SessionEntry, SessionType, SpawnMeta } from "../types.ts";
-import { sleep } from "../util/async.ts";
+import type { TenantLookup } from "../tenants/lookup.ts";
+import type { ScopeId, Session, SessionType, SpawnMeta } from "../types.ts";
+import type { GoalRecord } from "../agent/goal.ts";
+import { isUserItem, type Item, type NewItem } from "./items.ts";
+
+export const LLM_CAPTURE_RETENTION_MS = 30 * 24 * 60 * 60_000;
 
 export function promptEnvelopeBody(envelope: unknown): { hash: string; body: string } | null {
   if (envelope == null) return null;
@@ -15,117 +18,25 @@ export function promptEnvelopeBody(envelope: unknown): { hash: string; body: str
   return { hash: createHash("sha256").update(body).digest("hex"), body };
 }
 
-const CONTEXT_SUMMARY_KIND = "context_summary";
-
-export interface ContextSummaryPayload {
-  kind: typeof CONTEXT_SUMMARY_KIND;
-  throughSeq: number;
-  text: string;
+export function contextSummary(item: Item): { throughSeq: number; text: string } | null {
+  return item.kind === "ContextCompaction" && item.throughSeq !== null
+    ? { throughSeq: item.throughSeq, text: item.text ?? "" }
+    : null;
 }
 
-export function contextSummaryPayload(entry: SessionEntry): ContextSummaryPayload | null {
-  const payload = entry.payload as Partial<ContextSummaryPayload> | null;
-  if (
-    entry.type === "system" &&
-    payload?.kind === CONTEXT_SUMMARY_KIND &&
-    typeof payload.throughSeq === "number" &&
-    typeof payload.text === "string"
-  ) {
-    return { kind: CONTEXT_SUMMARY_KIND, throughSeq: payload.throughSeq, text: payload.text };
-  }
-  return null;
+interface ContextWindow {
+  items: Item[];
+  totalItems: number;
 }
 
-export function createContextSummaryPayload(throughSeq: number, text: string): ContextSummaryPayload {
-  return { kind: CONTEXT_SUMMARY_KIND, throughSeq, text };
-}
-
-export interface ContextWindow {
-  entries: SessionEntry[];
-  totalEntries: number;
-  hasSecurityTaint: boolean;
-}
-
-export function entrySecurityTainted(entry: SessionEntry): boolean {
-  return (entry.payload as { securityTainted?: unknown } | null)?.securityTainted === true;
-}
-
-export function contextWindowFromEntries(entries: SessionEntry[]): ContextWindow {
-  let latest: ContextSummaryPayload | null = null;
-  for (const entry of entries) latest = contextSummaryPayload(entry) ?? latest;
-  const throughSeq = latest?.throughSeq;
-  const memoryContext = entries.findLast((entry) => memoryContextPayload(entry));
-  return {
-    entries:
-      throughSeq === undefined
-        ? [...entries]
-        : entries.filter((entry) => entry.seq > throughSeq || entry === memoryContext),
-    totalEntries: entries.length,
-    hasSecurityTaint: entries.some(entrySecurityTainted),
-  };
-}
-
-export interface Lease {
+export interface SessionWriter {
   sessionId: string;
-  token: string;
-}
-
-export type LeaseHolder = "turn" | "compaction" | "fork" | "backfill";
-
-export interface LeaseAttempt {
-  lease: Lease | null;
-  heldBy?: LeaseHolder;
-  heldSince?: number;
-  heldUntil?: number;
-}
-
-export interface LeasePeek {
-  holder?: LeaseHolder;
-  heldUntil: number;
-}
-
-export interface AcquireLeaseWaitOptions {
-  waitFor?: (heldBy: LeaseHolder | undefined) => boolean;
-}
-
-const LEASE_WAIT_MIN_DELAY_MS = 25;
-const LEASE_WAIT_MAX_DELAY_MS = 1_000;
-
-export async function acquireLeaseWithin(
-  sessions: Pick<SessionStore, "acquireLease" | "peekLease">,
-  sessionId: string,
-  holder: LeaseHolder,
-  budgetMs: number,
-  opts?: AcquireLeaseWaitOptions,
-): Promise<LeaseAttempt & { waitedMs?: number }> {
-  const started = Date.now();
-  const deadline = started + budgetMs;
-  let delay = LEASE_WAIT_MIN_DELAY_MS;
-  for (;;) {
-    const waitedMs = Date.now() - started;
-    const attempt = await sessions.acquireLease(sessionId, holder);
-    if (attempt.lease) return { ...attempt, waitedMs };
-    if (attempt.heldUntil === undefined) return { ...attempt, waitedMs };
-    if (opts?.waitFor && !opts.waitFor(attempt.heldBy)) return { ...attempt, waitedMs };
-    for (;;) {
-      if (Date.now() + LEASE_WAIT_MIN_DELAY_MS > deadline) return { ...attempt, waitedMs: Date.now() - started };
-      await sleep(Math.min(delay, deadline - Date.now()));
-      delay = Math.min(delay * 2, LEASE_WAIT_MAX_DELAY_MS);
-      const seen = await sessions.peekLease(sessionId);
-      if (!seen || seen.heldUntil <= Date.now()) break;
-    }
-  }
+  turnId?: string;
+  runLeaseToken?: string;
 }
 
 export interface StoreOptions {
   now?: () => number;
-  leaseTtlMs?: number;
-}
-
-export interface NewEntry {
-  type: EntryType;
-  payload: unknown;
-  scopeLabel: ScopeId;
 }
 
 interface ParticipantViewPatch {
@@ -133,6 +44,7 @@ interface ParticipantViewPatch {
   archived?: boolean;
   pinned?: boolean;
   color?: string | null;
+  readAt?: number;
 }
 
 export interface NewSessionPin {
@@ -147,149 +59,13 @@ export interface SessionPin extends NewSessionPin {
   createdAt: number;
 }
 
-type TapeKind = "message" | "context_event" | "annotation";
+export const isWebThread = (threadRef: string): boolean => threadRef.startsWith("web:");
 
-export const TAPE_RENDER_VERSION = 1;
-
-export interface TapeCheckpointEntry {
-  type: EntryType;
-  payload: unknown;
-  at: number;
-}
-
-export function tapeCheckpointPayload(
-  bound: "turnEnd" | "subturnEnd",
-  entry?: TapeCheckpointEntry,
-  spanStart?: number,
-): Record<string, unknown> {
-  return {
-    [bound]: true,
-    render: TAPE_RENDER_VERSION,
-    ...(entry ? { entry } : {}),
-    ...(spanStart !== undefined ? { spanStart } : {}),
-  };
-}
-
-export function tapeEntryMirrorRecord(entry: {
-  seq: number;
-  createdAt: number;
-  type: string;
-  payload: unknown;
-  scopeLabel: ScopeId;
-}): NewTapeRecord {
-  return {
-    kind: "annotation",
-    payload: { entry: { type: entry.type, payload: entry.payload, at: entry.createdAt } },
-    scopeLabel: entry.scopeLabel,
-    entrySeq: entry.seq,
-  };
-}
-
-export function tapeTranscriptEntryRecord(entry: SessionEntry): NewTapeRecord {
-  return {
-    kind: "annotation",
-    payload: {
-      event: "transcript_entry",
-      entry: { type: entry.type, payload: entry.payload, at: entry.createdAt, parentSeq: entry.parentSeq },
-    },
-    scopeLabel: entry.scopeLabel,
-    entrySeq: entry.seq,
-  };
-}
-
-export function transcriptEntryFromTape(row: TapeRecord): SessionEntry | null {
-  if (row.kind !== "annotation" || row.entrySeq === undefined) return null;
-  const payload = row.payload as {
-    event?: unknown;
-    entry?: { type?: unknown; payload?: unknown; at?: unknown; parentSeq?: unknown };
-  } | null;
-  const entry = payload?.entry;
-  if (
-    payload?.event !== "transcript_entry" ||
-    !entry ||
-    typeof entry.type !== "string" ||
-    typeof entry.at !== "number" ||
-    (entry.parentSeq !== null && typeof entry.parentSeq !== "number")
-  )
-    return null;
-  return {
-    sessionId: row.sessionId,
-    seq: row.entrySeq,
-    parentSeq: entry.parentSeq,
-    type: entry.type as EntryType,
-    payload: entry.payload ?? null,
-    scopeLabel: row.scopeLabel,
-    createdAt: entry.at,
-  };
-}
-
-export type TranscriptAppendSessions = Pick<SessionStore, "append" | "appendTape" | "latestEntrySeq" | "tapeCoverage">;
-
-export async function appendEntryOutsideTurn(
-  sessions: TranscriptAppendSessions,
-  lease: Lease,
-  entry: NewEntry,
-  modelText?: (appended: SessionEntry) => string,
-): Promise<SessionEntry> {
-  const tapeContiguous =
-    (await sessions.tapeCoverage(lease.sessionId)) === (await sessions.latestEntrySeq(lease.sessionId));
-  const appended = await sessions.append(lease, entry);
-  if (!tapeContiguous) return appended;
-  if (modelText) {
-    await sessions.appendTape(lease, {
-      kind: "message",
-      payload: { role: "user", content: [{ type: "text", text: modelText(appended) }], timestamp: appended.createdAt },
-      scopeLabel: entry.scopeLabel,
-      meta: { entryCreatedAt: appended.createdAt },
-    });
-  }
-  await sessions.appendTape(lease, {
-    kind: "annotation",
-    payload: tapeCheckpointPayload("turnEnd", { type: entry.type, payload: entry.payload, at: appended.createdAt }),
-    scopeLabel: entry.scopeLabel,
-    entrySeq: appended.seq,
-  });
-  return appended;
-}
-
-export const TAPE_IMPORT_MAX_ENTRIES = 500;
-
-interface TapeMeta {
-  bareText?: string;
-  ts?: string;
-  changeTime?: string;
-  hidden?: boolean;
-  overheard?: boolean;
-  sourceRole?: "agent";
-  author?: string;
-  attachments?: unknown[];
-  display?: string;
-  securityTainted?: boolean;
-  entryCreatedAt?: number;
-}
-
-export interface NewTapeRecord {
-  kind: TapeKind;
-  payload: unknown;
-  scopeLabel: ScopeId;
-  harness?: string;
-  meta?: TapeMeta;
-  entrySeq?: number;
-  coversEntrySeq?: number;
-}
-
-export interface TapeRecord extends NewTapeRecord {
-  sessionId: string;
-  seq: number;
-  createdAt: number;
-}
-
-export interface GetTapeOptions {
-  sinceSeq?: number;
-  limit?: number;
-}
-
-export interface GetEntriesOptions {
+export interface GetItemsOptions {
+  seqs?: readonly number[];
+  messagesOnly?: boolean;
+  transcript?: boolean;
+  turnId?: string;
   sinceSeq?: number;
   beforeSeq?: number;
   limit?: number;
@@ -313,32 +89,12 @@ export interface SessionPage {
   signal?: AbortSignal;
 }
 
-export interface CronGroupSummary {
-  cronId: string;
+export interface ScopeActivity {
   scopeId: ScopeId;
-  sessions: number;
-  turns: number;
-  messages: number;
-  lastActivity: number;
-  createdAt: number;
-}
-
-export interface ScopeSessionRollup {
-  scopeId: ScopeId;
-  sessions: number;
-  backgroundSessions: number;
-  lastActivity: number;
-  lastConversationActivity: number;
-  previewSessionId: string | null;
-}
-
-export interface ScopeSessionStats {
-  total: number;
-  turns: number;
-  byType: Record<string, number>;
-  byTypeAll: Record<string, number>;
-  totalByCategory: Record<SessionCategory | "all", number>;
+  conversations: number;
   crons: number;
+  background: number;
+  lastActivity: number;
 }
 
 export interface SpendRow {
@@ -346,6 +102,7 @@ export interface SpendRow {
   model: string | null;
   scopeId: ScopeId;
   origin: SessionOrigin;
+  cronId: string | null;
   calls: number;
   costUsd: number;
   input: number;
@@ -368,43 +125,6 @@ export interface LlmTransportMeta {
   headers?: Record<string, string>;
 }
 
-export type GapPhase =
-  | "provision"
-  | "creds"
-  | "dir_cleanup"
-  | "proc_reconcile"
-  | "auth_probe"
-  | "skills_materialize"
-  | "recall"
-  | "memory_write"
-  | "file_op"
-  | "exec"
-  | "model_dispatch"
-  | "dispatch_glue"
-  | "loop_reentry"
-  | "context_assemble"
-  | "glue_other"
-  | "tool_body"
-  | "pre_tool"
-  | "in_tool_untagged"
-  | "post_tool"
-  | "tool_ledger"
-  | "persist"
-  | "stream_open";
-
-export interface GapWork {
-  phase: GapPhase;
-  start: number;
-  end: number;
-  tool?: string;
-}
-
-export type GapPhases = Partial<Record<GapPhase, number>> & {
-  residual?: number;
-} & {
-  [key: `tool_body.${string}`]: number | undefined;
-};
-
 export interface LlmRequestRecord {
   id: string;
   sessionId: string;
@@ -413,27 +133,11 @@ export interface LlmRequestRecord {
   model: string;
   scopeLabel: ScopeId;
   createdAt: number;
-  request: unknown;
   promptHash: string | null;
   promptEnvelope?: unknown;
   truncated: boolean;
-  ttftMs: number | null;
-  durationMs: number | null;
-  stepGapMs: number | null;
-  toolWallMs: number[] | null;
-  gapPhases: GapPhases | null;
   usage: LlmCallUsage | null;
   transport: LlmTransportMeta | null;
-}
-
-/** A past security screening, recovered from its captured request — the replay corpus for flagger tests. */
-export interface ScreenSample {
-  id: string;
-  sessionId: string;
-  scopeLabel: ScopeId;
-  createdAt: number;
-  model: string;
-  payload: string;
 }
 
 export interface NewLlmRequest {
@@ -443,65 +147,28 @@ export interface NewLlmRequest {
   scopeLabel: ScopeId;
   promptEnvelope?: unknown;
   truncated?: boolean;
-  ttftMs?: number | null;
-  durationMs?: number | null;
-  stepGapMs?: number | null;
-  toolWallMs?: number[] | null;
-  gapPhases?: GapPhases | null;
   usage?: LlmCallUsage | null;
   transport?: LlmTransportMeta | null;
 }
 
-export interface ParticipantWindow {
+export interface Participant {
   sessionId: string;
   principalId: string;
-  validFrom: number;
-  validTo: number | null;
-  validFromSeq: number | null;
-  validToSeq: number | null;
 }
 
-export function entryWithinTenure(
-  entry: Pick<SessionEntry, "seq" | "createdAt">,
-  window: Pick<ParticipantWindow, "validFrom" | "validTo" | "validFromSeq" | "validToSeq">,
-): boolean {
-  const fromOk = window.validFromSeq !== null ? entry.seq >= window.validFromSeq : entry.createdAt >= window.validFrom;
-  const toOk =
-    window.validToSeq !== null
-      ? entry.seq < window.validToSeq
-      : window.validTo === null || entry.createdAt < window.validTo;
-  return fromOk && toOk;
-}
+export type SessionOrigin = "conversation" | "cron" | "webhook" | "monitor" | "loop" | "swarm";
 
-export interface AttributedTurn {
-  principalId: string;
-  sessionId: string;
-  day: number;
-  turns: number;
-  firstAt: number;
-  lastAt: number;
-}
-
-export type SessionOrigin = "conversation" | "cron" | "webhook" | "monitor";
-
-export const stableOriginPattern = (origin: string): string => `^agent:main:${origin}:[^:]+$`;
-export const legacyOriginPattern = (origin: string): string => `^${origin}:[^:]+(:.+)?$`;
-export const ORIGIN_ALTERNATION = "(cron|webhook|monitor)";
-const STABLE_CRON_ID_PATTERN = "^agent:main:cron:([^:]+)$";
-const LEGACY_CRON_ID_PATTERN = "^cron:([^:]+)(:.+)?$";
-export const threadRefCronIdExpr = (threadRef: string): string =>
-  `COALESCE(substring(${threadRef} FROM '${STABLE_CRON_ID_PATTERN}'), substring(${threadRef} FROM '${LEGACY_CRON_ID_PATTERN}'))`;
-
-const STABLE_ORIGIN_RE = new RegExp(stableOriginPattern(ORIGIN_ALTERNATION));
-const LEGACY_ORIGIN_RE = new RegExp(legacyOriginPattern(ORIGIN_ALTERNATION));
-const STABLE_CRON_ID_RE = new RegExp(STABLE_CRON_ID_PATTERN);
-const LEGACY_CRON_ID_RE = new RegExp(LEGACY_CRON_ID_PATTERN);
+const ORIGINS = "(cron|webhook|monitor|loop|swarm)";
+const STABLE_ORIGIN_RE = new RegExp(`^agent:main:${ORIGINS}:[^:]+$`);
+const BARE_ORIGIN_RE = new RegExp(`^${ORIGINS}:[^:]+(:.+)?$`);
+const STABLE_CRON_ID_RE = /^agent:main:cron:([^:]+)$/;
+const BARE_CRON_ID_RE = /^cron:([^:]+)(:.+)?$/;
 
 export function sessionOrigin(threadRef: string | null | undefined): SessionOrigin {
   const stable = STABLE_ORIGIN_RE.exec(threadRef ?? "");
   if (stable) return stable[1] as SessionOrigin;
-  const legacy = LEGACY_ORIGIN_RE.exec(threadRef ?? "");
-  if (legacy) return legacy[1] as SessionOrigin;
+  const bare = BARE_ORIGIN_RE.exec(threadRef ?? "");
+  if (bare) return bare[1] as SessionOrigin;
   return "conversation";
 }
 
@@ -510,12 +177,8 @@ export function sessionCategory(origin: SessionOrigin): SessionCategory {
 }
 
 export function cronIdOf(threadRef: string | null | undefined): string | null {
-  const m = STABLE_CRON_ID_RE.exec(threadRef ?? "") ?? LEGACY_CRON_ID_RE.exec(threadRef ?? "");
+  const m = STABLE_CRON_ID_RE.exec(threadRef ?? "") ?? BARE_CRON_ID_RE.exec(threadRef ?? "");
   return m ? m[1]! : null;
-}
-
-export function sessionBucket(origin: SessionOrigin, type: SessionType): string {
-  return origin === "conversation" ? type : origin;
 }
 
 export interface SessionRef {
@@ -531,19 +194,45 @@ export interface DistinctScope {
   channelName?: string;
 }
 
-export interface EntrySearchHit extends Pick<Session, "scopeId" | "title" | "channelName" | "surface" | "archived"> {
-  entryScopeLabel: ScopeId;
-  sessionId: string;
-  seq: number;
-  type: EntryType;
-  author?: string;
-  text: string;
-  createdAt: number;
+export interface ParticipantPageQuery {
+  limit: number;
+  before?: { activity: number; id: string };
+  archived?: boolean;
+  pinned?: boolean;
+  surface?: string;
+  scopeId?: ScopeId;
+  titleQuery?: string;
+  sessionIds?: readonly string[];
 }
 
-export interface NewSearchEntry {
+export interface ParticipantPage {
+  sessions: Session[];
+  next: { activity: number; id: string } | null;
+}
+
+export interface ToolStep {
+  tool: string;
+  at: number;
+  purpose?: string;
+}
+
+export interface SessionDescendant {
+  id: string;
+  rootId: string;
+  threadRef: string;
+}
+
+export interface ParticipantScope {
+  scopeId: ScopeId;
+  channelName?: string;
+  sessionCount: number;
+  lastActivityAt: number | null;
+}
+
+export interface EntrySearchHit extends Pick<Session, "scopeId" | "title" | "channelName" | "surface" | "archived"> {
+  sessionId: string;
   seq: number;
-  type: EntryType;
+  type: "user" | "text" | "assistant";
   author?: string;
   text: string;
   createdAt: number;
@@ -563,12 +252,7 @@ export interface SessionSummary {
   lastMessage: string;
 }
 
-export function userMessagePreview(payload: unknown, maxLen = 160): string {
-  let text = "";
-  if (typeof payload === "string") text = payload;
-  else if (payload && typeof payload === "object" && typeof (payload as { text?: unknown }).text === "string") {
-    text = (payload as { text: string }).text;
-  }
+export function userMessagePreview(text: string, maxLen = 160): string {
   const kept =
     text
       .split("\n\n")
@@ -579,18 +263,22 @@ export function userMessagePreview(payload: unknown, maxLen = 160): string {
   return oneLine.length > maxLen ? oneLine.slice(0, maxLen - 1) + "…" : oneLine;
 }
 
-export function transcriptEntries(entries: readonly SessionEntry[]): SessionEntry[] {
-  return entries.filter((e) => e.type !== "soul");
-}
-
 export const ENTRY_STRING_BUDGET = 2_000;
 
-export type TranscriptEntry = SessionEntry & { truncated?: true };
+export type TranscriptItem = Item & { truncated?: true };
 
-const PROJECTED_TYPES: ReadonlySet<EntryType> = new Set<EntryType>(["tool_call", "tool_result"]);
-const MODEL_ONLY_FIELDS: Partial<Record<EntryType, ReadonlySet<string>>> = {
-  user: new Set(["environment", "environmentSnapshot", "memoryRecall"]),
-  thinking: new Set(["thinkingSignature"]),
+const MESSAGE_MODEL_CONTEXT: ReadonlySet<string> = new Set([
+  "environment",
+  "environmentSnapshot",
+  "appSource",
+  "rosterSnapshot",
+  "memoryRecall",
+  "memoryRecallOutcomes",
+]);
+const MODEL_ONLY_FIELDS: Partial<Record<Item["kind"], ReadonlySet<string>>> = {
+  UserMessage: MESSAGE_MODEL_CONTEXT,
+  SteeringMessage: MESSAGE_MODEL_CONTEXT,
+  Reasoning: new Set(["thinkingSignature"]),
 };
 const WALK_DEPTH = 8;
 
@@ -624,24 +312,27 @@ function shortenStrings(value: unknown, depth: number): { value: unknown; trunca
   return truncated ? { value: next, truncated } : { value, truncated };
 }
 
-function postsToTheConversation(entry: SessionEntry): boolean {
-  const p = entry.payload as { action?: unknown } | null;
-  return entry.type === "tool_call" && p?.action === "post";
+function withoutModelContext(item: Item, fields: ReadonlySet<string>): TranscriptItem {
+  if (!Object.keys(item.body).some((k) => fields.has(k))) return item;
+  return {
+    ...item,
+    body: Object.fromEntries(Object.entries(item.body).filter(([k]) => !fields.has(k))),
+    truncated: true,
+  };
 }
 
-function withoutModelContext(entry: SessionEntry, fields: ReadonlySet<string>): TranscriptEntry {
-  const payload = entry.payload;
-  if (!payload || typeof payload !== "object" || !Object.keys(payload).some((k) => fields.has(k))) return entry;
-  const visible = Object.fromEntries(Object.entries(payload).filter(([k]) => !fields.has(k)));
-  return { ...entry, payload: visible, truncated: true };
-}
-
-function projectEntry(entry: SessionEntry): TranscriptEntry {
-  const modelOnly = MODEL_ONLY_FIELDS[entry.type];
-  if (modelOnly) return withoutModelContext(entry, modelOnly);
-  if (!PROJECTED_TYPES.has(entry.type) || postsToTheConversation(entry)) return entry;
-  const walked = shortenStrings(entry.payload, 0);
-  return walked.truncated ? { ...entry, payload: walked.value, truncated: true } : entry;
+function projectItem(item: Item): TranscriptItem {
+  const modelOnly = MODEL_ONLY_FIELDS[item.kind];
+  if (modelOnly) return withoutModelContext(item, modelOnly);
+  if (
+    (item.kind !== "ToolCall" && item.kind !== "ToolResult") ||
+    (item.kind === "ToolCall" && item.body.action === "post")
+  )
+    return item;
+  const body = shortenStrings(item.body, 0);
+  const text = shortenStrings(item.text, 0);
+  if (!body.truncated && !text.truncated) return item;
+  return { ...item, body: body.value as Record<string, unknown>, text: text.value as string | null, truncated: true };
 }
 
 function payloadBytes(value: unknown, depth: number): number {
@@ -664,96 +355,106 @@ function payloadBytes(value: unknown, depth: number): number {
 }
 
 export function windowedTranscript(
-  entries: SessionEntry[],
+  items: Item[],
   window?: { tailTurns?: number; sinceSeq?: number; beforeSeq?: number },
-): { entries: TranscriptEntry[]; earlier: number } {
+): { items: TranscriptItem[]; earlier: number } {
   if (window?.beforeSeq !== undefined) {
-    const at = entries.findIndex((e) => e.seq >= window.beforeSeq!);
-    entries = entries.slice(0, at < 0 ? entries.length : at);
+    const at = items.findIndex((e) => e.seq >= window.beforeSeq!);
+    items = items.slice(0, at < 0 ? items.length : at);
   }
   let cut = 0;
   if (window?.sinceSeq !== undefined) {
-    const at = entries.findIndex((e) => e.seq >= window.sinceSeq!);
-    cut = at < 0 ? entries.length : at;
+    const at = items.findIndex((e) => e.seq >= window.sinceSeq!);
+    cut = at < 0 ? items.length : at;
   } else if (window?.tailTurns !== undefined && window.tailTurns > 0) {
     let turns = 0;
-    for (let i = entries.length - 1; i >= 0; i--) {
-      if (entries[i]!.type !== "user") continue;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (!isUserItem(items[i]!)) continue;
       if (++turns === window.tailTurns) {
         cut = i;
         break;
       }
     }
   }
-  return { entries: (cut > 0 ? entries.slice(cut) : entries).map(projectEntry), earlier: cut };
+  return { items: (cut > 0 ? items.slice(cut) : items).map(projectItem), earlier: cut };
 }
 
-export function isOverheardEntry(e: Pick<SessionEntry, "type" | "payload">): boolean {
-  return e.type === "user" && (e.payload as { overheard?: unknown } | null)?.overheard === true;
+export class DuplicateCallError extends Error {
+  constructor(sessionId: string, callIds: readonly string[], options?: { cause?: unknown }) {
+    super(`session ${sessionId} already records one of calls ${callIds.join(", ")}`, options);
+    this.name = "DuplicateCallError";
+  }
 }
 
-export function entryDeliveryKey(entry: Pick<SessionEntry, "payload">): string | undefined {
-  const key = (entry.payload as { deliveryKey?: unknown } | null)?.deliveryKey;
-  return typeof key === "string" ? key : undefined;
-}
-
-interface AddParticipantOptions {
-  includeHistory?: boolean;
+interface SessionFacts {
+  surfaceBinding?: Session["surfaceBinding"];
+  context?: SpawnMeta;
 }
 
 export interface SessionStore {
+  tenantLookup: TenantLookup;
   getOrCreateByThread(
     threadRef: string,
     type: SessionType,
     scopeId: ScopeId,
     channelName?: string,
     surface?: string,
+    clientTools?: Session["clientTools"],
+    facts?: SessionFacts,
   ): Promise<Session>;
   getByThread(threadRef: string): Promise<Session | null>;
   get(sessionId: string): Promise<Session | null>;
+  getMany(refs: { ids: readonly string[]; threadRefs: readonly string[] }): Promise<Session[]>;
+  userItemSeqs(
+    ranges: readonly { sessionId: string; sinceSeq: number }[],
+  ): Promise<Array<{ sessionId: string; seq: number }>>;
 
   updateTitle(sessionId: string, title: string): Promise<void>;
   setParentSession(sessionId: string, parentSessionId: string | null): Promise<void>;
   setSpawnMeta(sessionId: string, meta: SpawnMeta): Promise<void>;
+  setRuntime(sessionId: string, runtime: NonNullable<Session["runtime"]>): Promise<void>;
+  setPersona(sessionId: string, personaId: string | null): Promise<void>;
+  threadsWithPersona(personaId: string, threadRefs: readonly string[]): Promise<Set<string>>;
+  endedInFailure(sessionIds: readonly string[]): Promise<Set<string>>;
   childrenOf(parentSessionId: string): Promise<Session[]>;
-  updateStatus(sessionId: string, status: Session["status"]): Promise<void>;
+  sideChatsOf(sessionId: string, principalId?: string): Promise<Session[]>;
+  expandSideChat(sessionId: string): Promise<void>;
   updateForkProvenance(
     sessionId: string,
-    provenance: { forkedFrom: { sessionId: string; title?: string | null }; forkBoundarySeq: number },
+    provenance: {
+      forkedFrom: { sessionId: string; title?: string | null };
+      forkBoundarySeq: number;
+      sideChat?: Session["sideChat"];
+    },
   ): Promise<void>;
 
-  readonly leaseTtlMs: number;
-  acquireLease(sessionId: string, holder?: LeaseHolder): Promise<LeaseAttempt>;
-  peekLease(sessionId: string): Promise<LeasePeek | null>;
-  renewLease(lease: Lease): Promise<boolean>;
-  releaseLease(lease: Lease): Promise<void>;
-  forceReleaseLease(sessionId: string): Promise<void>;
-
-  append(lease: Lease, entry: NewEntry): Promise<SessionEntry>;
-  appendMany(lease: Lease, entries: readonly NewEntry[]): Promise<SessionEntry[]>;
-  getRecentEntries(sessionIds: readonly string[], lookback: number): Promise<Map<string, SessionEntry[]>>;
-  getEntries(sessionId: string, opts?: GetEntriesOptions): Promise<SessionEntry[]>;
-  getTranscriptEntries(sessionId: string, opts?: GetEntriesOptions): Promise<SessionEntry[]>;
-  canReadTranscriptSuffix(sessionId: string, beforeSeq: number): Promise<boolean>;
+  append(writer: SessionWriter, item: NewItem): Promise<Item>;
+  appendMany(writer: SessionWriter, items: readonly NewItem[]): Promise<Item[]>;
+  getItems(sessionId: string, opts?: GetItemsOptions): Promise<Item[]>;
+  hasDeliveryEntry(sessionId: string, deliveryKey: string, slackTs?: string): Promise<boolean>;
+  countItemsBefore(sessionId: string, beforeSeq: number, principalId?: string): Promise<number>;
   getContextWindow(sessionId: string): Promise<ContextWindow>;
-  getEntry(sessionId: string, seq: number): Promise<SessionEntry | undefined>;
-  latestEntrySeq(sessionId: string): Promise<number>;
-  clearSecurityTaint(sessionId: string): Promise<boolean>;
+  getItem(sessionId: string, seq: number): Promise<Item | undefined>;
+  latestItemSeq(sessionId: string): Promise<number>;
+  latestToolSteps(turnIds: readonly string[]): Promise<Map<string, ToolStep>>;
+  goals(sessionIds: readonly string[]): Promise<Map<string, GoalRecord>>;
+  setGoal(writer: SessionWriter, goal: GoalRecord, notices?: readonly NewItem[]): Promise<void>;
 
-  appendTapeMany(lease: Lease, records: readonly NewTapeRecord[]): Promise<TapeRecord[]>;
-  appendTape(lease: Lease, rec: NewTapeRecord): Promise<TapeRecord>;
-  getTape(sessionId: string, opts?: GetTapeOptions): Promise<TapeRecord[]>;
-  tapeCoverage(sessionId: string): Promise<number>;
-
-  recordLlmRequest(sessionId: string, rec: NewLlmRequest, signal?: AbortSignal): Promise<LlmRequestRecord>;
+  recordLlmRequest(sessionId: string, rec: NewLlmRequest): Promise<LlmRequestRecord>;
+  listLlmRequestsForTurns(turns: readonly { sessionId: string; turnSeq: number }[]): Promise<LlmRequestRecord[]>;
   listLlmRequests(sessionId: string, opts?: ListLlmRequestsOptions): Promise<LlmRequestRecord[]>;
-  /** The most recent security screenings across every scope, newest first. */
-  listScreenSamples(limit: number): Promise<ScreenSample[]>;
+  purgeLlmCaptures?(cutoff: number, opts?: { deadline?: number; stop?: () => boolean }): Promise<number>;
 
-  addParticipant(sessionId: string, principalId: string, title?: string, opts?: AddParticipantOptions): Promise<void>;
+  addParticipant(sessionId: string, principalId: string, title?: string): Promise<void>;
   removeParticipant(sessionId: string, principalId: string): Promise<void>;
   listByParticipant(principalId: string, opts?: { limit: number }): Promise<Session[]>;
+  participantScopes(principalId: string): Promise<ParticipantScope[]>;
+  listParticipantPage(principalId: string, query: ParticipantPageQuery): Promise<ParticipantPage>;
+  descendantsOf(rootIds: readonly string[]): Promise<SessionDescendant[]>;
+  inheritedOrigin(session: Pick<Session, "id" | "parentSessionId">): Promise<SessionOrigin>;
+  listDescendantsForParticipant(rootId: string, principalId: string, limit: number): Promise<Session[]>;
   getForParticipant(sessionId: string, principalId: string): Promise<Session | null>;
+  sameScopeAncestors(threadRefs: readonly string[]): Promise<Session[]>;
 
   deleteSession(sessionId: string): Promise<void>;
   deleteSessionIfEmpty(sessionId: string): Promise<boolean>;
@@ -764,16 +465,11 @@ export interface SessionStore {
   listPins(sessionId: string): Promise<SessionPin[]>;
   removePin(sessionId: string, pinId: string): Promise<boolean>;
 
-  visibleEntries(sessionId: string, principalId: string): Promise<SessionEntry[]>;
+  visibleItems(sessionId: string, principalId: string, opts?: GetItemsOptions): Promise<Item[]>;
 
   searchEntries(principalId: string, query: string, limit?: number): Promise<EntrySearchHit[]>;
 
-  appendSearchEntries(lease: Lease, rows: readonly NewSearchEntry[]): Promise<void>;
-  searchIndexCoverage(sessionId: string): Promise<number>;
-  missingSearchEntries(sessionId: string): Promise<number>;
-  lastSearchableEntrySeq(sessionId: string): Promise<number>;
-
-  scanAll(): Promise<Session[]>;
+  searchSessionTitles(principalId: string, query: string, limit?: number): Promise<Session[]>;
 
   countSessions(): Promise<number>;
 
@@ -787,21 +483,9 @@ export interface SessionStore {
 
   scopeSessionSummaries(scope: ScopeId, orgWide: boolean, page: SessionPage): Promise<SessionSummary[]>;
 
-  lastUserMessages(sessionIds: string[]): Promise<Map<string, string>>;
+  scopeActivity(): Promise<ScopeActivity[]>;
 
-  scopeCronGroups(scope: ScopeId, orgWide: boolean): Promise<CronGroupSummary[]>;
-
-  scopeSessionRollups(scope: ScopeId, orgWide: boolean): Promise<ScopeSessionRollup[]>;
-
-  scopeSessionStats(
-    scope: ScopeId,
-    orgWide: boolean,
-    category?: SessionCategory,
-    origin?: SessionOriginFilter,
-    cronId?: string,
-  ): Promise<ScopeSessionStats>;
-
-  attributedTurns(): Promise<AttributedTurn[]>;
+  scopeConversationCount(scope: ScopeId): Promise<number>;
 
   spendRollup(range: { from: number; to: number }): Promise<SpendRow[]>;
 
@@ -809,11 +493,9 @@ export interface SessionStore {
 
   refreshSpendRollup?(): Promise<void>;
 
-  listParticipants(): Promise<ParticipantWindow[]>;
+  listParticipants(): Promise<Participant[]>;
 
   distinctParticipants(): Promise<string[]>;
-
-  participantWindowsOf(sessionId: string): Promise<ParticipantWindow[]>;
 
   participantsOf(sessionId: string): Promise<string[]>;
 }

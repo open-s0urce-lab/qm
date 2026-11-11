@@ -1,3 +1,4 @@
+import { MIMEType } from "node:util";
 import { likeContains } from "../persistence/like.ts";
 import { createPgPool, withPgTransaction } from "../persistence/pg-pool.ts";
 import type { ScopeId } from "../types.ts";
@@ -15,6 +16,7 @@ import {
   type FileSource,
   type ListOwnedOptions,
 } from "./file-artifact-store.ts";
+import { tenantTables } from "../tenants/migrations.ts";
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS file_artifacts(
@@ -42,6 +44,14 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS file_artifacts_scope_created
     ON file_artifacts (created_in_scope, created_at DESC, id DESC) WHERE enabled = TRUE`,
 ];
+
+function storedMimetype(mimetype: string): string {
+  try {
+    return new MIMEType(mimetype).toString();
+  } catch {
+    return "application/octet-stream";
+  }
+}
 
 function rowToArtifact(r: Record<string, unknown>): FileArtifact {
   return {
@@ -75,6 +85,10 @@ export function createPostgresFileArtifactStore(
         "CREATE TABLE IF NOT EXISTS file_artifact_deletions(id TEXT PRIMARY KEY, deleted_at BIGINT NOT NULL)",
       ],
     },
+    ...tenantTables("files/artifacts/0003-tenants", [
+      { table: "file_artifacts", primaryKey: "id" },
+      { table: "file_artifact_deletions", primaryKey: "id" },
+    ]),
   ]);
 
   async function getRow(id: string): Promise<FileArtifact | null> {
@@ -95,9 +109,9 @@ export function createPostgresFileArtifactStore(
     if (sharedRefs !== undefined) {
       params.push(
         sharedRefs.map((r) => r.ownerScopeId),
-        sharedRefs.map((r) => r.path),
+        sharedRefs.map((r) => r.id),
       );
-      access = `(${access} OR (enabled = TRUE AND (owner_scope_id, path) IN (SELECT * FROM unnest($2::text[], $3::text[]))))`;
+      access = `(${access} OR (enabled = TRUE AND (owner_scope_id, id) IN (SELECT * FROM unnest($2::text[], $3::text[]))))`;
     }
     const filters = [access];
     if (!opts?.includeDisabled) filters.push("enabled = TRUE");
@@ -108,6 +122,10 @@ export function createPostgresFileArtifactStore(
     if (opts?.nameQuery != null) {
       params.push(likeContains(opts.nameQuery));
       filters.push(`name ILIKE $${params.length}::text ESCAPE '\\'`);
+    }
+    if (opts?.name != null) {
+      params.push(opts.name);
+      filters.push(`name = $${params.length}::text`);
     }
     const visible = `SELECT * FROM file_artifacts WHERE ${filters.join(" AND ")}`;
     const documents =
@@ -169,13 +187,13 @@ export function createPostgresFileArtifactStore(
            (id, kind, owner_scope_id, path, name, mimetype, size_bytes, blob_key, sha256,
             direction, created_by, created_in_scope, created_at, updated_at, enabled, source)
          VALUES ($1,'file',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,TRUE,'live')
-         ON CONFLICT (id) DO NOTHING`,
+         ON CONFLICT (tenant_id, id) DO NOTHING`,
           [
             input.id,
             input.ownerScopeId,
             input.path,
             input.name,
-            input.mimetype,
+            storedMimetype(input.mimetype),
             sizeBytes,
             blobKey,
             sha256,
@@ -209,15 +227,15 @@ export function createPostgresFileArtifactStore(
 
     listDocuments: (scopes, sharedRefs, opts) => listFiles(scopes, opts, sharedRefs),
 
-    async resolveByOwnerPaths(refs) {
+    async resolveByIds(refs) {
       if (refs.length === 0) return [];
       const owners = refs.map((r) => r.ownerScopeId as string);
-      const paths = refs.map((r) => r.path);
+      const ids = refs.map((r) => r.id);
       const rows = await q(
         `SELECT * FROM file_artifacts
            WHERE enabled = TRUE
-             AND (owner_scope_id, path) IN (SELECT * FROM unnest($1::text[], $2::text[]))`,
-        [owners, paths],
+             AND (owner_scope_id, id) IN (SELECT * FROM unnest($1::text[], $2::text[]))`,
+        [owners, ids],
       );
       return rows.map(rowToArtifact);
     },
@@ -230,7 +248,7 @@ export function createPostgresFileArtifactStore(
       await withPgTransaction(await pool(), async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`file-artifact:${id}`]);
         await client.query(
-          "INSERT INTO file_artifact_deletions(id,deleted_at) VALUES($1,$2) ON CONFLICT(id) DO NOTHING",
+          "INSERT INTO file_artifact_deletions(id,deleted_at) VALUES($1,$2) ON CONFLICT (tenant_id, id) DO NOTHING",
           [id, Date.now()],
         );
         await client.query("DELETE FROM file_artifacts WHERE id=$1", [id]);

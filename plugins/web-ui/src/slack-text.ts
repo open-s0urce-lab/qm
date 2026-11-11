@@ -66,8 +66,8 @@ export function slackWireToPlain(text: string): string {
     .join("");
 }
 
-const REACTION_DIRECTIVE = /\[\[react:[^\]]*\]\]/gi;
-const TRAILING_OPEN_REACTION = /\[\[react:[^\]]*$/i;
+const REACTION_DIRECTIVE = /\[\[react:[^[\]]*\]\]/gi;
+const TRAILING_OPEN_REACTION = /\[\[react:[^[\]]*$/i;
 const ANY_DIRECTIVE = /\[\[react:/i;
 const CODE_REGION = /```[\s\S]*?```|`[^`\n]*`/g;
 const CODE_PLACEHOLDER = /\u0000CODE(\d+)\u0000/g;
@@ -85,4 +85,21 @@ export function stripSlackDirectives(text: string): string {
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+function replaceShortcodes(text: string, emojiFor: (name: string) => string | null): string {
+  const parts = text.split(":");
+  let out = parts[0] ?? "";
+  for (let i = 1; i < parts.length; i++) {
+    const emoji = i < parts.length - 1 ? emojiFor(parts[i]!) : null;
+    if (emoji) {
+      out += emoji + parts[i + 1]!;
+      i++;
+    } else out += `:${parts[i]}`;
+  }
+  return out;
+}
+
+export function slackPreviewText(text: string, emojiFor: (name: string) => string | null): string {
+  return replaceShortcodes(slackWireToPlain(stripSlackDirectives(text)), emojiFor).trim();
 }

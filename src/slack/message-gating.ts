@@ -12,12 +12,10 @@ export function isOwnStatusCard(
   return Boolean(
     own &&
     Array.isArray(message.blocks) &&
-    message.blocks.some(
-      (block) =>
-        isObj(block) &&
-        block.type === "task_card" &&
-        typeof block.task_id === "string" &&
-        block.task_id.startsWith(SLACK_STATUS_TASK_PREFIX),
+    message.blocks.some((block) =>
+      (isObj(block) && block.type === "plan" && Array.isArray(block.tasks) ? block.tasks : [block]).some(
+        (task) => isObj(task) && typeof task.task_id === "string" && task.task_id.startsWith(SLACK_STATUS_TASK_PREFIX),
+      ),
     ),
   );
 }
@@ -43,6 +41,10 @@ export function threadHasBotStake(
       (botUserId && mentionsBot(text, botUserId)),
     );
   });
+}
+
+export function isBotAuthored(m: { bot_id?: string; bot_profile?: unknown; subtype?: string }): boolean {
+  return Boolean(m.bot_id || m.bot_profile || m.subtype === "bot_message");
 }
 
 export function shouldProcessMessage(
@@ -196,39 +198,5 @@ export async function dedupedRun(
     deduper.forget(key);
     onError(err);
   }
-  return true;
-}
-
-export function isBareStop(text: string): boolean {
-  return /^stop[.!]?$/i.test(text.trim());
-}
-
-export function createInFlightThreadMap(): {
-  set(threadRef: string, runId: string): void;
-  get(threadRef: string): string | undefined;
-  clear(threadRef: string, runId: string): void;
-} {
-  const byThread = new Map<string, string>();
-  return {
-    set: (threadRef, runId) => byThread.set(threadRef, runId),
-    get: (threadRef) => byThread.get(threadRef),
-    clear: (threadRef, runId) => {
-      if (byThread.get(threadRef) === runId) byThread.delete(threadRef);
-    },
-  };
-}
-
-export async function maybeInterceptStop(opts: {
-  text: string;
-  threadRef: string;
-  getInFlightRun: (threadRef: string) => string | undefined | Promise<string | undefined>;
-  signalAbort: (runId: string) => Promise<void>;
-  stopConversation?: (threadRef: string) => Promise<boolean>;
-}): Promise<boolean> {
-  if (!isBareStop(opts.text)) return false;
-  if (opts.stopConversation) return opts.stopConversation(opts.threadRef);
-  const runId = await opts.getInFlightRun(opts.threadRef);
-  if (!runId) return false;
-  await opts.signalAbort(runId);
   return true;
 }

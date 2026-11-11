@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { TEST_TENANT } from "./support/test-tenant.ts";
 import assert from "node:assert/strict";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { constants as http2Constants, createServer as createHttp2Server, type ServerHttp2Session } from "node:http2";
@@ -7,9 +8,14 @@ import { createInsecureTestServer, createServer } from "../src/api/server.ts";
 import type { App } from "../src/api/app.ts";
 import { createAdminService } from "../src/admin/admin-service.ts";
 import { signRequest } from "../src/auth/source-auth.ts";
+import { testAdminGrantStore, testDatabaseUrl, testUsers } from "./support/test-database.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 
 function appWith(endpoint: Record<string, unknown>): App {
-  return { reachDeployment: async () => ({ status: "ok", endpoint }) } as unknown as App;
+  return {
+    tenantFor: async () => TEST_TENANT,
+    reachDeployment: async () => ({ status: "ok", endpoint }),
+  } as unknown as App;
 }
 
 test("/d/ proxy attaches the endpoint's proxyHeaders — the internal path authenticates to a token-gated deployment", async () => {
@@ -240,6 +246,7 @@ test("/d/ proxy keeps the shared HTTP/2 session when one request has invalid hea
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
   const app = {
+    tenantFor: async () => TEST_TENANT,
     reachDeployment: async () => ({
       status: "ok",
       endpoint: {
@@ -402,7 +409,8 @@ test("admin deployment proxy bypasses deployment ACL after admin auth and audits
   const auditEvents: Array<{ principalId: string; action: string; resource: string; scopeLabel: string }> = [];
   let bypassAcl: boolean | undefined;
   const app = {
-    listDeployments: async () => [{ id: "d1", ownerScopeId: "personal:U1" }],
+    tenantFor: async () => TEST_TENANT,
+    getDeployment: async (id: string) => (id === "d1" ? { id: "d1", ownerScopeId: "personal:U1" } : null),
     reachDeployment: async (_id: string, _principal: string, opts?: { bypassAcl?: boolean }) => {
       bypassAcl = opts?.bypassAcl;
       return opts?.bypassAcl
@@ -412,10 +420,11 @@ test("admin deployment proxy bypasses deployment ACL after admin auth and audits
   } as unknown as App;
   const SECRET = "admin-deploy-proxy-secret".repeat(3);
   const server = createServer(app, {
-    admin: createAdminService(),
+    replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+    admin: createAdminService(testAdminGrantStore(), { users: testUsers() }),
     signingSecret: SECRET,
     auditLog: {
-      record: (e) => auditEvents.push(e),
+      record: (_t, e) => auditEvents.push(e),
       events: async () => auditEvents as any,
       tail: async () => auditEvents as any,
     },

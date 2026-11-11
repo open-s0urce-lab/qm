@@ -1,12 +1,14 @@
 import "./support/auto-fake-sprites.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { createLoopFireService } from "../src/loops/loop-fire.ts";
 import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
 import { encodeRef, serviceCredRef } from "../src/acl/resource-ref.ts";
 import { scopeId } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
+import { testMap } from "./support/test-database.ts";
+import { testTenant as tenant } from "./support/test-tenant.ts";
 
 for (const checkResult of ["passed", "failed", "missing"] as const) {
   test(`loop intake executes with granted credentials and ${checkResult} checks gate held outputs`, async () => {
@@ -22,7 +24,7 @@ for (const checkResult of ["passed", "failed", "missing"] as const) {
       secret: "synthetic-error-source-token",
       host: "",
     });
-    await built.acl.grant({
+    await built.acl.grant(tenant, {
       ownerScopeId: org,
       ref: encodeRef(serviceCredRef("error-source")),
       granteeScopeId: org,
@@ -37,10 +39,11 @@ for (const checkResult of ["passed", "failed", "missing"] as const) {
       items,
       outputs,
       grants,
+      files: built.files,
       trigger: {
         identity: built.identity,
         deliveries: built.deliveries,
-        idempotency: createIdempotencyStore(),
+        idempotency: createIdempotencyStore(testMap()),
         run: async (req) => {
           const stage = /^\[Loop (\w+)\]/.exec(req.text ?? "")?.[1];
           assert.ok(stage);
@@ -57,7 +60,7 @@ for (const checkResult of ["passed", "failed", "missing"] as const) {
             ...req,
             text:
               stage === "intake"
-                ? `!execute ${JSON.stringify({ command, credentials: ["service_error-source"] })}`
+                ? `!execute ${JSON.stringify({ command, credentials: ["error-source"] })}`
                 : `!run ${command}`,
           });
           assert.equal(result.status, "ok");

@@ -235,18 +235,6 @@ export function waitForLog(file: string, pattern: RegExp, timeoutSec: number): P
 
 export const tailString = (s: string, lines: number): string => s.split("\n").slice(-lines).join("\n");
 
-export function canonicalJson(value: unknown): string {
-  if (Array.isArray(value))
-    return `[${value.map((element) => (element === undefined ? "null" : canonicalJson(element))).join(",")}]`;
-  if (typeof value !== "object" || value === null) return JSON.stringify(value);
-  const object = value as Record<string, unknown>;
-  return `{${Object.keys(object)
-    .filter((key) => object[key] !== undefined)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`)
-    .join(",")}}`;
-}
-
 export function tail(file: string, lines = 20): string {
   if (!existsSync(file)) return "";
   return tailString(readFileSync(file, "utf8"), lines);
@@ -285,12 +273,6 @@ export function isInvalidSecret(name: string, value: string | undefined): boolea
   );
 }
 
-// One line of a dotenv file, following Node's --env-file semantics for the
-// `export ` prefix and quoted values ('', "", ``: the quotes are stripped and
-// \n expands to a newline inside double quotes). Two deliberate divergences
-// from Node, both pinned by tests: a `#` inside an unquoted value is part of
-// the value (tokens and URL fragments), and a quoted value ends on its own
-// line (writeEnvValue never emits multi-line values).
 function parseEnvLine(raw: string): [key: string, value: string] | undefined {
   let line = raw.trim();
   if (!line || line.startsWith("#")) return undefined;
@@ -427,4 +409,10 @@ export function promptHidden(name: string): Promise<string> {
     stdin.resume();
     stdin.on("data", onData);
   });
+}
+
+export function trimTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === "/") end--;
+  return s.slice(0, end);
 }

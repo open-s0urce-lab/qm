@@ -1,13 +1,10 @@
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createLocalWorkspaceStore } from "../src/workspace/workspace-store.ts";
-import { createMemoryService, readMemory } from "../src/memory/memory-service.ts";
 import { createMemoryStrategy } from "../src/memory/strategy.ts";
-import { createMockHarness } from "../src/harness/mock-harness.ts";
+import { createMockAgent } from "./support/mock-agent.ts";
 import {
   floorFailures,
   formatTable,
@@ -19,6 +16,8 @@ import {
   type BenchConversation,
   type BenchResult,
 } from "../src/memory/bench.ts";
+import { createPostgresMemoryService } from "../src/memory/postgres-memory-service.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 const FIXTURE_DIR = fileURLToPath(new URL("./memory-bench/conversations/", import.meta.url));
 
@@ -38,9 +37,8 @@ test("parseBenchConversation rejects malformed input", () => {
 });
 
 test("replayConversation runs every turn through the strategy and writes the notebook", async () => {
-  const workspace = createLocalWorkspaceStore(mkdtempSync(join(tmpdir(), "membench-")));
-  const memory = createMemoryService(workspace);
-  const { strategy } = createMemoryStrategy("per-turn", { harness: createMockHarness().models, memory, workspace });
+  const memory = createPostgresMemoryService(testDatabaseUrl());
+  const { strategy } = createMemoryStrategy("per-turn", { agent: createMockAgent(), memory });
   const conv: BenchConversation = {
     id: "t",
     description: "test",
@@ -50,18 +48,17 @@ test("replayConversation runs every turn through the strategy and writes the not
     ],
   };
   await replayConversation(strategy, "user:U1", conv);
-  const notebook = (await readMemory(workspace, "user:U1")) ?? "";
+  const notebook = await memory.read("user:U1");
   assert.match(notebook, /billing service/);
   assert.match(notebook, /terse replies/);
 });
 
 test("replayConversation tolerates strategies with no automatic capture (agent-only)", async () => {
-  const workspace = createLocalWorkspaceStore(mkdtempSync(join(tmpdir(), "membench-")));
-  const memory = createMemoryService(workspace);
-  const { strategy } = createMemoryStrategy("agent-only", { harness: createMockHarness().models, memory, workspace });
+  const memory = createPostgresMemoryService(testDatabaseUrl());
+  const { strategy } = createMemoryStrategy("agent-only", { agent: createMockAgent(), memory });
   const conv: BenchConversation = { id: "t", description: "test", turns: [{ input: "hi", reply: "yo" }] };
   await replayConversation(strategy, "user:U1", conv);
-  assert.equal(await readMemory(workspace, "user:U1"), null);
+  assert.equal(await memory.read("user:U1"), "");
 });
 
 test("renderJudgeInput includes the transcript and marks an empty notebook", () => {

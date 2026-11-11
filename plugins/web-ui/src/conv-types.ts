@@ -9,7 +9,8 @@ import type {
   PendingApproval,
   QueuedRun,
   TurnOptions,
-  entriesToMessages,
+  TurnRuntime,
+  itemsToMessages,
 } from "./core-bridge";
 import type { EffortLevel, ModelOption } from "./model-options";
 import type { ComposerMenu } from "./composer";
@@ -58,7 +59,7 @@ interface ChatState {
   earlierCount: number;
   loadingEarlier: boolean;
   forkSession: CoreSession | null;
-  inheritedMessages: ReturnType<typeof entriesToMessages>;
+  inheritedMessages: ReturnType<typeof itemsToMessages>;
   inheritedExpanded: boolean;
   inheritedLoaded: boolean;
 }
@@ -74,6 +75,7 @@ export interface ChatSurface {
   stopLiveRun(): Promise<void>;
   isStopping(): boolean;
   currentTurnOptions(): TurnOptions;
+  turnRuntime(): TurnRuntime | null;
   newChat(context?: { scopeId: string; name: string | null }): string;
   teardown(): void;
   resetChatState(): void;
@@ -81,18 +83,19 @@ export interface ChatSurface {
     threadRef: string,
     sessionId: string | null,
     scopeId: string | null,
-    messages: ReturnType<typeof entriesToMessages>,
+    messages: ReturnType<typeof itemsToMessages>,
     contextName?: string | null,
     session?: CoreSession,
-    inheritedMessages?: ReturnType<typeof entriesToMessages>,
+    inheritedMessages?: ReturnType<typeof itemsToMessages>,
   ): void;
   mountReadOnly(
     s: CoreSession,
-    messages: ReturnType<typeof entriesToMessages>,
+    messages: ReturnType<typeof itemsToMessages>,
     earlierCount?: number,
     anchorSeq?: number | null,
-    inheritedMessages?: ReturnType<typeof entriesToMessages>,
+    inheritedMessages?: ReturnType<typeof itemsToMessages>,
   ): void;
+  attachApprovalsWhenLoaded(sessionId: string, approvals: Promise<{ approvals: PendingApproval[] } | null>): void;
   mountLoadingPane(): () => boolean;
   mountLoadError(retry: () => void): void;
   scrollToBottom(): void;
@@ -100,6 +103,8 @@ export interface ChatSurface {
   drawActiveChat(agent?: Agent | null, opts?: { forceScroll?: boolean }): void;
   setTranscriptWindow(anchorSeq: number | null, earlierCount: number, hasEarlier?: boolean): void;
   setPins(pins: import("./core-bridge").SessionPin[]): void;
+  setGoal(goal: import("./goal-strip").GoalStripState | null): void;
+  setTurnRuntime(runtime: TurnRuntime | null): void;
   requestBackgroundPanel(sessionId: string | null, threadRef: string | null): void;
   activePendingApprovals(): PendingApproval[];
   hasUnresolvedApproval(): boolean;
@@ -108,6 +113,14 @@ export interface ChatSurface {
   notePendingSessionOnSend(): void;
   syncPaneState(): void;
   onDelivery(threadRef: string): void;
+  applyTranscript(
+    s: CoreSession,
+    page: import("./core-bridge").TranscriptPage,
+    approvals: Promise<{ approvals: PendingApproval[] } | null> | null,
+    mountedAnchor: number | null,
+  ): Promise<void>;
+  mountReadOnlyPage(s: CoreSession, page: import("./core-bridge").TranscriptPage): void;
+  transcriptAnchor(): number | null;
   resumeIfIdle(): void;
   redraw(): void;
   dispose(): void;
@@ -126,6 +139,8 @@ interface ComposerState {
   pasteView: { id: string; text: string; initial: string; dirty: boolean } | null;
 }
 
+export type SteeringRun = QueuedRun & { attachments?: Attachment[] };
+
 export interface ComposerSurface {
   composerApprovalPanel(approvals: PendingApproval[], resolve?: (decision: ApprovalDecision) => void): TemplateResult;
   submit(instruction?: string): Promise<void>;
@@ -133,6 +148,7 @@ export interface ComposerSurface {
   state: ComposerState;
   composerForm(agent: Agent, header?: TemplateResult | typeof nothing): TemplateResult;
   queuedStrip(agent: Agent): TemplateResult | typeof import("lit").nothing;
+  waitingSteers(agent: Agent): SteeringRun[];
   queuedRunsFor(threadRef: string | null): QueuedRun[];
   setQueuedRuns(threadRef: string, runs: QueuedRun[]): void;
   resetComposer(): void;
@@ -140,8 +156,12 @@ export interface ComposerSurface {
   fillSuggestedPrompt(prompt: string, agent: Agent): void;
   addAnnotations(text: string, files: File[], annotationId?: string, remove?: boolean): Promise<boolean>;
   sendSuggestedPrompt(prompt: string, agent: Agent): Promise<void>;
+  readyToSend(): boolean;
+  sendText(text: string, agent: Agent): Promise<void>;
   resizeComposer(): void;
   currentModelOption(): ModelOption | undefined;
+  followsDefault(): boolean;
+  followScopeDefault(agent: Agent): Promise<void>;
   carryModelPick(fromThreadRef: string | null, toThreadRef: string): void;
   refreshRuntimeSelection(scopeId: string | null, agent?: Agent, refresh?: boolean): Promise<void>;
   onDragEnter(e: DragEvent): void;

@@ -2,21 +2,25 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createApp, type AppDeps } from "../src/api/app.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
-import {
-  createMemoryFileArtifactStore,
-  fileArtifactId,
-  type FileArtifactStore,
-} from "../src/files/file-artifact-store.ts";
+import { fileArtifactId, type FileArtifactStore } from "../src/files/file-artifact-store.ts";
 import { createMemoryDurableByteStore } from "../src/files/durable-byte-store.ts";
 import { scopeId } from "../src/types.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
+import { createPostgresFileArtifactStore } from "../src/files/postgres-file-artifact-store.ts";
+import { testDatabaseUrl, testMap } from "./support/test-database.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
+import { testTenant as tenant } from "./support/test-tenant.ts";
 
 const ORG = "default-org";
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x7f]);
 const channel = scopeId("channel", "C1");
 
 function makeApp(files: FileArtifactStore, acl: ReturnType<typeof createAclStore>) {
-  return createApp({ acl, files, identity: createIdentityService() } as unknown as AppDeps);
+  return createApp({
+    acl,
+    files,
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
+  } as unknown as AppDeps);
 }
 
 function makeUploadApp(files: FileArtifactStore, acl: ReturnType<typeof createAclStore>) {
@@ -30,7 +34,7 @@ function makeUploadApp(files: FileArtifactStore, acl: ReturnType<typeof createAc
     channelMember: async (channelId: string, principalId: string) =>
       channelId === "C1" && (principalId === "U1" || principalId === "U2"),
   };
-  const sessions = { listByParticipant: async (_p: string) => [] };
+  const sessions = { listByParticipant: async (_p: string) => [], participantScopes: async (_p: string) => [] };
   const auditLog = { record: () => undefined };
   const crons = { list: async () => [] };
   const webhooks = { list: async () => [] };
@@ -61,8 +65,11 @@ async function drain(stream: NodeJS.ReadableStream): Promise<Buffer> {
 }
 
 test("owner sees their own file in owned[] and can open its bytes", async () => {
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
-  const app = makeApp(files, createAclStore());
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const app = makeApp(
+    files,
+    createAclStore(createPostgresGrantStore(testDatabaseUrl()), { resolveFiles: (refs) => files.resolveByIds(refs) }),
+  );
   const id = fileArtifactId("run-1", "out", 0);
   await files.put({
     id,
@@ -75,20 +82,22 @@ test("owner sees their own file in owned[] and can open its bytes", async () => 
     direction: "out",
   });
 
-  const page = await app.listFilesForViewer("U1");
+  const page = await app.listFilesForViewer(tenant, "U1");
   assert.equal(page.owned.length, 1);
   assert.equal(page.owned[0]!.name, "flag.png");
   assert.equal(page.owned[0]!.openable, true);
   assert.equal(page.shared.length, 0);
 
-  const opened = await app.openFileForViewer(id, "U1");
+  const opened = await app.openFileForViewer(tenant, id, "U1");
   assert.ok(opened);
   assert.deepEqual(await drain(opened!.stream), PNG);
 });
 
 test("a grantee sees a shared file in shared[] and can open it; the owner doesn't double-list it", async () => {
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
-  const acl = createAclStore();
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const acl = createAclStore(createPostgresGrantStore(testDatabaseUrl()), {
+    resolveFiles: (refs) => files.resolveByIds(refs),
+  });
   const app = makeApp(files, acl);
   const owner = scopeId("personal", "U1");
   const id = fileArtifactId("share", "out", 0);
@@ -102,28 +111,31 @@ test("a grantee sees a shared file in shared[] and can open it; the owner doesn'
     data: Buffer.from("v1"),
     direction: "out",
   });
-  await acl.grant({
+  await acl.grant(tenant, {
     ownerScopeId: owner,
-    ref: "redline.md",
+    ref: id,
     granteeScopeId: scopeId("personal", "U2"),
     permission: "read",
     grantedBy: "U1",
   });
 
-  const u2 = await app.listFilesForViewer("U2");
+  const u2 = await app.listFilesForViewer(tenant, "U2");
   assert.equal(u2.owned.length, 0, "U2 doesn't own it");
   assert.equal(u2.shared.length, 1, "U2 sees it as shared");
   assert.equal(u2.shared[0]!.id, id);
   assert.equal(u2.shared[0]!.ownerScopeId, owner, "shared rows retain their provenance for an accurate UI label");
 
-  const opened = await app.openFileForViewer(id, "U2");
+  const opened = await app.openFileForViewer(tenant, id, "U2");
   assert.ok(opened, "the grant authorizes the bytes");
   assert.deepEqual(await drain(opened!.stream), Buffer.from("v1"));
 });
 
 test("a stranger sees nothing and cannot open the file (404 = null)", async () => {
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
-  const app = makeApp(files, createAclStore());
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const app = makeApp(
+    files,
+    createAclStore(createPostgresGrantStore(testDatabaseUrl()), { resolveFiles: (refs) => files.resolveByIds(refs) }),
+  );
   const id = fileArtifactId("run-1", "out", 0);
   await files.put({
     id,
@@ -136,15 +148,21 @@ test("a stranger sees nothing and cannot open the file (404 = null)", async () =
     direction: "out",
   });
 
-  const page = await app.listFilesForViewer("U3");
+  const page = await app.listFilesForViewer(tenant, "U3");
   assert.equal(page.owned.length, 0);
   assert.equal(page.shared.length, 0);
-  assert.equal(await app.openFileForViewer(id, "U3"), null, "not-authorized is indistinguishable from not-found");
+  assert.equal(
+    await app.openFileForViewer(tenant, id, "U3"),
+    null,
+    "not-authorized is indistinguishable from not-found",
+  );
 });
 
 test("an org grant surfaces the file to any org member", async () => {
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
-  const acl = createAclStore();
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const acl = createAclStore(createPostgresGrantStore(testDatabaseUrl()), {
+    resolveFiles: (refs) => files.resolveByIds(refs),
+  });
   const app = makeApp(files, acl);
   const owner = scopeId("personal", "U1");
   const id = fileArtifactId("orgshare", "out", 0);
@@ -158,17 +176,17 @@ test("an org grant surfaces the file to any org member", async () => {
     data: PNG,
     direction: "out",
   });
-  await acl.grant({
+  await acl.grant(tenant, {
     ownerScopeId: owner,
-    ref: "poster.png",
+    ref: id,
     granteeScopeId: scopeId("org", ORG),
     permission: "read",
     grantedBy: "U1",
   });
 
-  const page = await app.listFilesForViewer("U9");
+  const page = await app.listFilesForViewer(tenant, "U9");
   assert.equal(page.shared.length, 1, "any org member sees an org-granted file");
-  assert.ok(await app.openFileForViewer(id, "U9"));
+  assert.ok(await app.openFileForViewer(tenant, id, "U9"));
 });
 
 test("openFileForViewer returns null when the bytes are gone (a backfilled history row)", async () => {
@@ -194,16 +212,26 @@ test("openFileForViewer returns null when the bytes are gone (a backfilled histo
     get: async () => row,
     open: async () => null,
   } as unknown as FileArtifactStore;
-  const app = makeApp(files, createAclStore());
+  const app = makeApp(
+    files,
+    createAclStore(createPostgresGrantStore(testDatabaseUrl()), { resolveFiles: (refs) => files.resolveByIds(refs) }),
+  );
 
-  assert.equal(await app.openFileForViewer(id, "U1"), null, "owner is authorized but the bytes are unavailable → 404");
+  assert.equal(
+    await app.openFileForViewer(tenant, id, "U1"),
+    null,
+    "owner is authorized but the bytes are unavailable → 404",
+  );
 });
 
 test("uploadFileForViewer stores a personal inbound file", async () => {
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
-  const app = makeUploadApp(files, createAclStore());
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const app = makeUploadApp(
+    files,
+    createAclStore(createPostgresGrantStore(testDatabaseUrl()), { resolveFiles: (refs) => files.resolveByIds(refs) }),
+  );
 
-  const file = await app.uploadFileForViewer("U1", {
+  const file = await app.uploadFileForViewer(tenant, "U1", {
     name: "../notes.txt",
     mimetype: "text/plain",
     data: chunks(Buffer.from("hello")),
@@ -213,20 +241,22 @@ test("uploadFileForViewer stores a personal inbound file", async () => {
   assert.equal(file!.direction, "in");
   assert.equal(file!.createdInScope, scopeId("personal", "U1"));
 
-  const page = await app.listFilesForViewer("U1");
+  const page = await app.listFilesForViewer(tenant, "U1");
   assert.deepEqual(
     page.owned.map((f) => f.id),
     [file!.id],
   );
-  assert.deepEqual(await drain((await app.openFileForViewer(file!.id, "U1"))!.stream), Buffer.from("hello"));
+  assert.deepEqual(await drain((await app.openFileForViewer(tenant, file!.id, "U1"))!.stream), Buffer.from("hello"));
 });
 
 test("uploadFileForViewer to a shared context is visible to another context member", async () => {
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
-  const acl = createAclStore();
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const acl = createAclStore(createPostgresGrantStore(testDatabaseUrl()), {
+    resolveFiles: (refs) => files.resolveByIds(refs),
+  });
   const app = makeUploadApp(files, acl);
 
-  const file = await app.uploadFileForViewer("U1", {
+  const file = await app.uploadFileForViewer(tenant, "U1", {
     scopeId: channel,
     name: "brief.pdf",
     mimetype: "application/pdf",
@@ -234,36 +264,39 @@ test("uploadFileForViewer to a shared context is visible to another context memb
   });
   assert.ok(file);
   assert.equal(file!.createdInScope, channel);
-  const grants = await acl.grantsFor(scopeId("personal", "U1"), `artifacts/${file!.id}/brief.pdf`);
+  const grants = await acl.grantsFor(tenant, scopeId("personal", "U1"), file!.id);
   assert.equal(
     grants.some((g) => g.granteeScopeId === channel),
     true,
   );
 
-  const context = await app.listScopeResources("U2", channel);
+  const context = await app.listScopeResources(tenant, "U2", channel);
   assert.deepEqual(
     context?.files.map((f) => f.name),
     ["brief.pdf"],
   );
-  assert.deepEqual(await drain((await app.openFileForViewer(file!.id, "U2"))!.stream), PNG);
+  assert.deepEqual(await drain((await app.openFileForViewer(tenant, file!.id, "U2"))!.stream), PNG);
 });
 
 test("scoped file listing pages within the requested context", async () => {
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
-  const app = makeUploadApp(files, createAclStore());
-  await app.uploadFileForViewer("U1", {
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const app = makeUploadApp(
+    files,
+    createAclStore(createPostgresGrantStore(testDatabaseUrl()), { resolveFiles: (refs) => files.resolveByIds(refs) }),
+  );
+  await app.uploadFileForViewer(tenant, "U1", {
     name: "personal.txt",
     mimetype: "text/plain",
     data: chunks(Buffer.from("personal")),
   });
-  const shared = await app.uploadFileForViewer("U1", {
+  const shared = await app.uploadFileForViewer(tenant, "U1", {
     scopeId: channel,
     name: "channel.txt",
     mimetype: "text/plain",
     data: chunks(Buffer.from("channel")),
   });
 
-  const page = await app.listFilesForViewer("U1", { limit: 1 }, channel);
+  const page = await app.listFilesForViewer(tenant, "U1", { limit: 1 }, channel);
   assert.deepEqual(
     page.owned.map((file) => file.id),
     [shared!.id],
@@ -272,8 +305,10 @@ test("scoped file listing pages within the requested context", async () => {
 });
 
 test("project files collapse across contributors and turns before paging owned and shared documents", async () => {
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
-  const acl = createAclStore();
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const acl = createAclStore(createPostgresGrantStore(testDatabaseUrl()), {
+    resolveFiles: (refs) => files.resolveByIds(refs),
+  });
   const app = makeUploadApp(files, acl);
   const ledger: string[] = [];
   for (const [turn, author, documents] of [
@@ -297,7 +332,13 @@ test("project files collapse across contributors and turns before paging owned a
         createdInScope: channel,
         createdAt: turn * 100,
       });
-      await acl.grant({ ownerScopeId, ref: path, granteeScopeId: channel, permission: "read", grantedBy: author });
+      await acl.grant(tenant, {
+        ownerScopeId,
+        ref: id,
+        granteeScopeId: channel,
+        permission: "read",
+        grantedBy: author,
+      });
       ledger.push(id);
     }
   }
@@ -305,7 +346,7 @@ test("project files collapse across contributors and turns before paging owned a
     const pages = [];
     let cursor: string | undefined;
     do {
-      const page = await app.listFilesForViewer(viewer, { limit: 2, ...(cursor ? { cursor } : {}) }, channel);
+      const page = await app.listFilesForViewer(tenant, viewer, { limit: 2, ...(cursor ? { cursor } : {}) }, channel);
       assert.ok(page.owned.length + page.shared.length <= 2, "the page limit applies to the combined document list");
       pages.push(page);
       cursor = page.nextCursor;
@@ -316,17 +357,19 @@ test("project files collapse across contributors and turns before paging owned a
     assert.equal(all.length, 4);
     assert.equal(new Set(all.map((f) => f.name)).size, 4);
     assert.equal(owned.length, viewer === "U1" ? 2 : 4, "owned copies remain owned in the grouped listing");
-    for (const file of all) assert.ok(await app.openFileForViewer(file.id, viewer));
+    for (const file of all) assert.ok(await app.openFileForViewer(tenant, file.id, viewer));
   }
   for (const id of ledger) assert.ok(await files.get(id), "deduplication does not delete the artifact ledger");
-  const stranger = await app.listFilesForViewer("U3", undefined, channel);
+  const stranger = await app.listFilesForViewer(tenant, "U3", undefined, channel);
   assert.deepEqual([...stranger.owned, ...stranger.shared], []);
 });
 
 for (const authors of [["U1"], ["U2"], ["U1", "U2"]]) {
   test("scope resources drain file pages for " + authors.join(" and "), async () => {
-    const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
-    const acl = createAclStore();
+    const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+    const acl = createAclStore(createPostgresGrantStore(testDatabaseUrl()), {
+      resolveFiles: (refs) => files.resolveByIds(refs),
+    });
     const app = makeUploadApp(files, acl);
     for (let n = 0; n < 55; n++) {
       for (const [index, author] of authors.entries()) {
@@ -345,13 +388,64 @@ for (const authors of [["U1"], ["U2"], ["U1", "U2"]]) {
           createdInScope: channel,
           createdAt: n * 2 + index,
         });
-        await acl.grant({ ownerScopeId, ref: path, granteeScopeId: channel, permission: "read", grantedBy: author });
+        await acl.grant(tenant, {
+          ownerScopeId,
+          ref: id,
+          granteeScopeId: channel,
+          permission: "read",
+          grantedBy: author,
+        });
       }
     }
-    const resources = await app.listScopeResources("U1", channel);
+    const resources = await app.listScopeResources(tenant, "U1", channel);
     assert.equal(resources?.files.length, 55 * authors.length);
     assert.equal(new Set(resources?.files.map((file) => file.id)).size, 55 * authors.length);
     for (const author of authors)
       assert.equal(resources?.files.filter((file) => file.ownerScopeId === scopeId("personal", author)).length, 55);
   });
 }
+
+test("file grants name one Files record, not its path or another generation", async () => {
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const acl = createAclStore(createPostgresGrantStore(testDatabaseUrl()), {
+    resolveFiles: (refs) => files.resolveByIds(refs),
+  });
+  const app = makeUploadApp(files, acl);
+  const ownerScopeId = scopeId("personal", "U1");
+  const input = {
+    ownerScopeId,
+    createdBy: "U1",
+    name: "report.txt",
+    path: "report.txt",
+    mimetype: "text/plain",
+    direction: "out" as const,
+  };
+  const original = (await files.put({ ...input, id: "original", data: Buffer.from("old") })).artifact;
+  const replacement = (await files.put({ ...input, id: "replacement", data: Buffer.from("new") })).artifact;
+  const grant = {
+    ownerScopeId,
+    granteeScopeId: scopeId("personal", "U2"),
+    permission: "read" as const,
+    grantedBy: "U1",
+  };
+  for (const ref of [input.path, "artifacts/original/report.txt", "nonexistent"])
+    await assert.rejects(
+      app.grant(tenant, { ...grant, ref }),
+      /put the file in Files first using POST \/v1\/files\/uploads/,
+    );
+  assert.deepEqual(await acl.find(tenant, { ownerScopeId }), []);
+  await app.grant(tenant, { ...grant, ref: original.id });
+  const metadata = await app.getArtifactHome("file", original.id);
+  assert.equal(metadata?.grantRef, original.id);
+  assert.deepEqual(
+    (await app.listFilesForViewer(tenant, "U2")).shared.map((file) => file.id),
+    [original.id],
+  );
+  const opened = await app.openFileForViewer(tenant, original.id, "U2");
+  assert.ok(opened);
+  assert.equal((await drain(opened.stream)).toString(), "old");
+  assert.equal(await app.openFileForViewer(tenant, replacement.id, "U2"), null);
+  await files.delete(original.id);
+  assert.deepEqual((await app.listFilesForViewer(tenant, "U2")).shared, []);
+  assert.equal(await app.openFileForViewer(tenant, replacement.id, "U2"), null);
+});

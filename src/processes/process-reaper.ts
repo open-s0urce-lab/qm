@@ -1,10 +1,11 @@
 import type { ProcessRecord, ProcessRegistry } from "./process-registry.ts";
 import { createSweeper } from "../util/sweeper.ts";
-import { createNoopLeaderLease, type LeaderLease } from "../persistence/leader-lease.ts";
+import type { LeaderLease } from "../persistence/leader-lease.ts";
 import { awaitProcessExit } from "../sandbox/await-process-exit.ts";
-import { processIsGone } from "../sandbox/process-poll.ts";
+import { ProcessSessionGoneError } from "../sandbox/exec-process-session.ts";
 import type { ProcessSandbox, SandboxHandle } from "../sandbox/sandbox.ts";
-import { errMessage } from "../util/errors.ts";
+import { errMessage, swallow } from "../util/errors.ts";
+import { claimThenBind } from "../tenants/claim.ts";
 
 const PROCESS_REAPER_LEASE_KEY = "processes:reaper";
 
@@ -21,10 +22,10 @@ export function createReaperKillHook(
   const termGraceMs = opts?.termGraceMs ?? 5_000;
   const killGraceMs = opts?.killGraceMs ?? 2_000;
   return async (rec) => {
-    const handle = await sandbox.provision(
-      [{ scopeId: rec.scopeId, mode: "rw", mountPath: "" }],
-      rec.sandboxId ? { sandboxId: rec.sandboxId } : undefined,
-    );
+    if (!rec.sandboxId) return;
+    const handle = await sandbox.provision(rec.scopeId, {
+      sandboxId: rec.sandboxId,
+    });
     try {
       try {
         await sandbox.signalProcess(handle, rec.processId, "TERM");
@@ -35,7 +36,7 @@ export function createReaperKillHook(
         }
         if (status.state !== "exited") throw new Error(`process survived TERM+KILL: ${rec.processId}`);
       } catch (e) {
-        if (!processIsGone(e)) throw e;
+        if (!(e instanceof ProcessSessionGoneError)) throw e;
       }
       await opts
         ?.onExit?.(handle, rec.processId)
@@ -62,30 +63,37 @@ export interface ProcessReaperOptions {
   intervalMs: number;
   kill?: (rec: ProcessRecord) => Promise<void>;
   onReaped?: (rec: ProcessRecord) => Promise<void>;
-  leaderLease?: LeaderLease;
+  afterSweep?: () => Promise<void>;
+  leaderLease: LeaderLease;
 }
 
 export function createProcessReaper(registry: ProcessRegistry, opts: ProcessReaperOptions): ProcessReaper {
-  const leaderLease = opts.leaderLease ?? createNoopLeaderLease();
+  const leaderLease = opts.leaderLease;
   async function sweep(): Promise<{ reaped: number }> {
-    const expired = await registry.listExpired();
     let reaped = 0;
-    for (const rec of expired) {
-      if (opts.kill) {
-        try {
-          await opts.kill(rec);
-        } catch {
-          continue;
+    await claimThenBind(
+      () => registry.claimExpired(),
+      async (id) => {
+        const rec = await registry.get(id);
+        if (rec?.status !== "running") return;
+        if (opts.kill) {
+          try {
+            await opts.kill(rec);
+          } catch (error) {
+            swallow(`process reaper: kill ${rec.processId}`, error);
+            return;
+          }
         }
-      }
-      const flipped = await registry.markStatus(rec.processId, "reaped");
-      if (!flipped) continue;
-      reaped++;
-      if (opts.onReaped)
-        await opts
-          .onReaped(rec)
-          .catch((err) => console.error("[process-reaper] onReaped hook failed:", errMessage(err)));
-    }
+        const flipped = await registry.markStatus(rec.processId, "reaped");
+        if (!flipped) return;
+        reaped++;
+        if (opts.onReaped)
+          await opts
+            .onReaped(rec)
+            .catch((err) => console.error("[process-reaper] onReaped hook failed:", errMessage(err)));
+      },
+    );
+    await opts.afterSweep?.();
     return { reaped };
   }
 

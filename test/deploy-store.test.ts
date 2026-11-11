@@ -15,11 +15,13 @@ import { createDeployService } from "../src/deploy/deploy-service.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
 import type { DeployGitArchive } from "../src/deploy/deploy-git-store.ts";
 import { createMemoryDurableByteStore } from "../src/files/durable-byte-store.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
 import { scopeId } from "../src/types.ts";
+import { singleProcessDeps } from "./support/single-process.ts";
+import { testMap, testDeployBackings, testDatabaseUrl } from "./support/test-database.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
 
 test("deploy versions are immutable and rollback flips the pointer", async () => {
-  const s = createDeployStore();
+  const s = createDeployStore(testDeployBackings());
   const d = await s.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -43,13 +45,13 @@ test("deploy versions are immutable and rollback flips the pointer", async () =>
 });
 
 test("addVersion on an unknown deployment throws", async () => {
-  const s = createDeployStore();
+  const s = createDeployStore(testDeployBackings());
   await assert.rejects(s.addVersion("nope", { entrypoint: "x", snapshotDir: "/x" }), /unknown deployment/);
 });
 
 test("addVersionFromCommit registers a pushed commit as a new version inheriting entrypoint/env", async () => {
   const repoRoot = mkdtempSync(join(tmpdir(), "from-commit-"));
-  const s = createDeployStore({ git: { repoRoot } });
+  const s = createDeployStore(testDeployBackings({ git: { repoRoot } }));
   const d = await s.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -77,7 +79,7 @@ test("addVersionFromCommit registers a pushed commit as a new version inheriting
   assert.deepEqual(v2.env, { FOO: "bar" });
   assert.equal((await s.get(d.id))!.currentVersion, 2);
 
-  const v2bundle = await s.bundleOf(d.id, 2);
+  const v2bundle = await s.bundleOf(d.id, pushed);
   assert.ok((v2bundle?.byteLength ?? 0) > 0, "a push-deployed version can be exported as a git bundle");
 
   assert.equal(await s.addVersionFromCommit(d.id, pushed), null);
@@ -86,9 +88,10 @@ test("addVersionFromCommit registers a pushed commit as a new version inheriting
 
 test("a provider without reconcile receives durable Git contents after a push", async () => {
   const root = mkdtempSync(join(tmpdir(), "from-commit-apply-"));
-  const deployStore = createDeployStore({ git: { repoRoot: join(root, "repos") } });
+  const deployStore = createDeployStore(testDeployBackings({ git: { repoRoot: join(root, "repos") } }));
   const applied: string[] = [];
   const deploy = createDeployService({
+    ...singleProcessDeps(),
     deployStore,
     provider: {
       profile: { managedScaleToZero: false },
@@ -100,7 +103,7 @@ test("a provider without reconcile receives durable Git contents after a push", 
     },
     deployDir: join(root, "snapshots"),
     auditLog: { record() {}, events: async () => [], tail: async () => [] },
-    acl: createAclStore(),
+    acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
   });
   const d = await deploy.deploy({
     ownerScopeId: scopeId("personal", "U1"),
@@ -119,7 +122,7 @@ test("a provider without reconcile receives durable Git contents after a push", 
 });
 
 test("homeDir (resident-auth snapshot) round-trips through create + addVersion", async () => {
-  const s = createDeployStore();
+  const s = createDeployStore(testDeployBackings());
   const d = await s.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -135,7 +138,7 @@ test("homeDir (resident-auth snapshot) round-trips through create + addVersion",
 });
 
 test("setVersionImage records the built image ref onto a version (the durable artifact)", async () => {
-  const s = createDeployStore();
+  const s = createDeployStore(testDeployBackings());
   const d = await s.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -155,7 +158,7 @@ test("setVersionImage records the built image ref onto a version (the durable ar
 });
 
 test("setDisplayName sets the free-form label and clearing leaves no undefined noise", async () => {
-  const s = createDeployStore();
+  const s = createDeployStore(testDeployBackings());
   const d = await s.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -172,7 +175,7 @@ test("setDisplayName sets the free-form label and clearing leaves no undefined n
 });
 
 test("touch records last-access for scale-to-zero (C3)", async () => {
-  const s = createDeployStore();
+  const s = createDeployStore(testDeployBackings());
   const d = await s.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -195,7 +198,7 @@ test("the touch debounce is clamped well under the reap TTL so steady traffic ne
 });
 
 test("touch is debounced per id within the window", async () => {
-  const s = createDeployStore({ touchDebounceMs: 10_000 });
+  const s = createDeployStore(testDeployBackings({ touchDebounceMs: 10_000 }));
   const d = await s.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -210,8 +213,9 @@ test("touch is debounced per id within the window", async () => {
 });
 
 test("touch does not rewrite the deployment blob and falls back to the blob's legacy value", async () => {
-  const deployments = createMemoryMap<Deployment>();
-  const s1 = createDeployStore({ deployments });
+  const backing = testDeployBackings();
+  const { deployments } = backing;
+  const s1 = createDeployStore(backing);
   const d = await s1.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -220,7 +224,7 @@ test("touch does not rewrite the deployment blob and falls back to the blob's le
   });
   await deployments.merge(d.id, { lastAccessAt: 777 } as Partial<Deployment>);
 
-  const s2 = createDeployStore({ deployments, touchDebounceMs: 0 });
+  const s2 = createDeployStore({ ...backing, touchDebounceMs: 0 });
   assert.equal((await s2.get(d.id))!.lastAccessAt, 777, "a never-touched row reads the blob's value");
   await s2.touch(d.id, 9_999);
   assert.equal((await s2.get(d.id))!.lastAccessAt, 9_999);
@@ -228,9 +232,9 @@ test("touch does not rewrite the deployment blob and falls back to the blob's le
 });
 
 test("deploy versions carry git commits for app files and rollback moves the current ref", async () => {
-  const deployments = createMemoryMap<Deployment>();
+  const backing = testDeployBackings();
   const repoRoot = mkdtempSync(join(tmpdir(), "deploy-git-"));
-  const s1 = createDeployStore({ deployments, git: { repoRoot } });
+  const s1 = createDeployStore({ ...backing, git: { repoRoot } });
   const d = await s1.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -255,7 +259,7 @@ test("deploy versions carry git commits for app files and rollback moves the cur
     homeDir: "/home/v2",
   });
 
-  const s2 = createDeployStore({ deployments, git: { repoRoot } });
+  const s2 = createDeployStore({ ...backing, git: { repoRoot } });
   const v2 = (await s2.versionOf(d.id, 2))!;
   assert.match(v1.commit ?? "", /^[0-9a-f]{40}$/);
   assert.match(v2.commit ?? "", /^[0-9a-f]{40}$/);
@@ -279,21 +283,7 @@ test("deploy versions carry git commits for app files and rollback moves the cur
     "resident home files are not part of app git history",
   );
 
-  const diff = await s2.diffVersions(d.id, 1, 2);
-  assert.deepEqual(
-    diff?.added.map((f) => f.path),
-    ["public/index.html"],
-  );
-  assert.deepEqual(
-    diff?.modified.map((f) => f.path),
-    ["data.json"],
-  );
-  assert.deepEqual(
-    diff?.deleted.map((f) => f.path),
-    [],
-  );
-
-  const bundle = await s2.bundleOf(d.id, 2);
+  const bundle = await s2.bundleOf(d.id, v2.commit!);
   assert.ok((bundle?.byteLength ?? 0) > 0, "a deploy version can be exported as a git bundle");
   const checkout = mkdtempSync(join(tmpdir(), "deploy-git-bundle-checkout-"));
   const bundlePath = join(checkout, "repo.bundle");
@@ -319,7 +309,7 @@ test("deploy versions carry git commits for app files and rollback moves the cur
 
 test("an upload cannot smuggle files into the deployment repo's own git directory", async () => {
   const repoRoot = mkdtempSync(join(tmpdir(), "deploy-git-dotgit-"));
-  const s = createDeployStore({ git: { repoRoot } });
+  const s = createDeployStore(testDeployBackings({ git: { repoRoot } }));
   await assert.rejects(
     s.create({
       ownerScopeId: scopeId("personal", "U1"),
@@ -376,9 +366,9 @@ test("an upload cannot smuggle files into the deployment repo's own git director
 });
 
 test("uploaded files a .gitignore would exclude still reach the deployment's git history", async () => {
-  const deployments = createMemoryMap<Deployment>();
+  const backing = testDeployBackings();
   const repoRoot = mkdtempSync(join(tmpdir(), "deploy-git-ignored-"));
-  const s = createDeployStore({ deployments, git: { repoRoot } });
+  const s = createDeployStore({ ...backing, git: { repoRoot } });
   const d = await s.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -399,7 +389,7 @@ test("uploaded files a .gitignore would exclude still reach the deployment's git
     "the build output the app serves is archived even though the app's .gitignore excludes it",
   );
 
-  const files = await s.filesOf(d.id, 1, ["dist/index.html"]);
+  const files = await s.filesOf(d.id, (await s.versionOf(d.id, 1))!.commit!, ["dist/index.html"]);
   assert.equal(files?.[0]?.data.toString(), "<h1>built</h1>");
 
   await s.addVersion(d.id, {
@@ -420,10 +410,10 @@ test("uploaded files a .gitignore would exclude still reach the deployment's git
 });
 
 test("deploy git repos restore from the durable archive into a fresh repo root", async () => {
-  const deployments = createMemoryMap<Deployment>();
-  const archiveStore = createMemoryMap<DeployGitArchive>();
+  const backing = testDeployBackings();
+  const archiveStore = testMap<DeployGitArchive>();
   const s1 = createDeployStore({
-    deployments,
+    ...backing,
     git: { repoRoot: mkdtempSync(join(tmpdir(), "deploy-git-a-")), archiveStore },
   });
   const d = await s1.create({
@@ -441,7 +431,7 @@ test("deploy git repos restore from the durable archive into a fresh repo root",
   });
 
   const s2 = createDeployStore({
-    deployments,
+    ...backing,
     git: { repoRoot: mkdtempSync(join(tmpdir(), "deploy-git-b-")), archiveStore },
   });
   const v2 = (await s2.versionOf(d.id, 2))!;
@@ -453,25 +443,28 @@ test("deploy git repos restore from the durable archive into a fresh repo root",
   );
   assert.ok(existsSync(await s2.repoUrl(d.id)), "the restored bare repo exists on the fresh instance");
   assert.deepEqual(
-    (await s2.filesOf(d.id, 2))?.map((f) => [f.path, Buffer.from(f.data).toString("utf8")]),
+    (await s2.filesOf(d.id, (await s2.versionOf(d.id, 2))!.commit!))?.map((f) => [
+      f.path,
+      Buffer.from(f.data).toString("utf8"),
+    ]),
     [["server.js", "console.log('v2')"]],
   );
 
   await s2.setCurrentVersion(d.id, 1);
   await s2.setAppliedVersion(d.id, 1);
   const s3 = createDeployStore({
-    deployments,
+    ...backing,
     git: { repoRoot: mkdtempSync(join(tmpdir(), "deploy-git-c-")), archiveStore },
   });
   assert.equal(await s3.refOf(d.id, deployCurrentGitRef), v1.commit, "ref-only changes are also durably archived");
 });
 
 test("deploy git archives keep bundle bytes in the byte store, not the row", async () => {
-  const deployments = createMemoryMap<Deployment>();
-  const archiveStore = createMemoryMap<DeployGitArchive>();
+  const backing = testDeployBackings();
+  const archiveStore = testMap<DeployGitArchive>();
   const archiveBytes = createMemoryDurableByteStore();
   const s1 = createDeployStore({
-    deployments,
+    ...backing,
     git: { repoRoot: mkdtempSync(join(tmpdir(), "deploy-git-blob-a-")), archiveStore, archiveBytes },
   });
   const d = await s1.create({
@@ -488,11 +481,14 @@ test("deploy git archives keep bundle bytes in the byte store, not the row", asy
   const firstBlobKey = row.blobKey!;
 
   const s2 = createDeployStore({
-    deployments,
+    ...backing,
     git: { repoRoot: mkdtempSync(join(tmpdir(), "deploy-git-blob-b-")), archiveStore, archiveBytes },
   });
   assert.deepEqual(
-    (await s2.filesOf(d.id, 1))?.map((f) => [f.path, Buffer.from(f.data).toString("utf8")]),
+    (await s2.filesOf(d.id, (await s2.versionOf(d.id, 1))!.commit!))?.map((f) => [
+      f.path,
+      Buffer.from(f.data).toString("utf8"),
+    ]),
     [["server.js", "console.log('v1')"]],
   );
 
@@ -510,10 +506,10 @@ test("deploy git archives keep bundle bytes in the byte store, not the row", asy
 });
 
 test("legacy inline-bundle rows still restore and migrate to blob refs on read", async () => {
-  const deployments = createMemoryMap<Deployment>();
-  const archiveStore = createMemoryMap<DeployGitArchive>();
+  const backing = testDeployBackings();
+  const archiveStore = testMap<DeployGitArchive>();
   const s1 = createDeployStore({
-    deployments,
+    ...backing,
     git: { repoRoot: mkdtempSync(join(tmpdir(), "deploy-git-legacy-a-")), archiveStore },
   });
   const d = await s1.create({
@@ -528,11 +524,14 @@ test("legacy inline-bundle rows still restore and migrate to blob refs on read",
 
   const archiveBytes = createMemoryDurableByteStore();
   const s2 = createDeployStore({
-    deployments,
+    ...backing,
     git: { repoRoot: mkdtempSync(join(tmpdir(), "deploy-git-legacy-b-")), archiveStore, archiveBytes },
   });
   assert.deepEqual(
-    (await s2.filesOf(d.id, 1))?.map((f) => [f.path, Buffer.from(f.data).toString("utf8")]),
+    (await s2.filesOf(d.id, (await s2.versionOf(d.id, 1))!.commit!))?.map((f) => [
+      f.path,
+      Buffer.from(f.data).toString("utf8"),
+    ]),
     [["server.js", "console.log('v1')"]],
   );
   const migrated = (await archiveStore.get(d.id))!;
@@ -565,9 +564,10 @@ test("publicUrlOf strips a stale access token from any query position, and leave
 test("resident home files are held to the same path rules as app files", async () => {
   const repoRoot = mkdtempSync(join(tmpdir(), "deploy-git-homefiles-"));
   const deployDir = mkdtempSync(join(tmpdir(), "deploy-home-snap-"));
-  const s = createDeployStore({ git: { repoRoot } });
-  const acl = createAclStore();
+  const s = createDeployStore(testDeployBackings({ git: { repoRoot } }));
+  const acl = createAclStore(createPostgresGrantStore(testDatabaseUrl()));
   const deploy = createDeployService({
+    ...singleProcessDeps(),
     deployStore: s,
     provider: {
       profile: { managedScaleToZero: false },

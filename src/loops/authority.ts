@@ -1,4 +1,5 @@
-import type { Cron, Loop } from "../types.ts";
+import type { Cron } from "../triggers/types.ts";
+import type { Loop } from "./types.ts";
 import type { CronStore } from "../cron/cron-store.ts";
 
 export async function boundLoopCron(
@@ -15,12 +16,10 @@ export async function boundLoopCron(
     !cron ||
     (firingCronId !== undefined && firingCronId !== cron.id) ||
     cron.owner !== loop.owner ||
-    cron.ownerScopeId !== loop.ownerScopeId ||
-    (cron.runAs ?? "owner") !== (loop.runAs ?? "owner")
+    cron.ownerScopeId !== loop.ownerScopeId
   ) {
     throw new Error("loop cron authority binding mismatch");
   }
-  if (loop.surface === "inbox" && cron.loopId === undefined && firingCronId === undefined) return cron;
   if (cron.loopId !== loop.id) throw new Error("loop cron authority binding mismatch");
   return cron;
 }

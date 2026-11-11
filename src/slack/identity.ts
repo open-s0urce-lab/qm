@@ -1,3 +1,4 @@
+import { personLabel } from "../identity/person-names.ts";
 import { LRUCache } from "lru-cache";
 
 export interface ActorAssertion {
@@ -18,7 +19,7 @@ export interface SlackUser {
   is_bot?: boolean;
   real_name?: string;
   name?: string;
-  profile?: { display_name?: string; email?: string; tz?: string };
+  profile?: { display_name?: string; email?: string; tz?: string; image_72?: string };
 }
 
 export type SlackIdentityMode = "slack-id" | "email";
@@ -31,6 +32,7 @@ export interface UserCache {
 export interface CachedUser {
   actor: ActorAssertion;
   timezone?: string;
+  avatarUrl?: string;
 }
 
 export function createUserCache(opts: { ttlMs?: number; max?: number } = {}): UserCache {
@@ -111,7 +113,7 @@ export function groupDmDisplayName(members: readonly ActorAssertion[]): string |
   const seen = new Set<string>();
   for (const member of members) {
     if (member.isExternalGuest) continue;
-    const name = (member.displayName ?? member.externalId).trim();
+    const name = personLabel(member.externalId, { displayName: member.displayName });
     if (!name || seen.has(name)) continue;
     seen.add(name);
     names.push(name);

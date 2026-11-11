@@ -15,7 +15,7 @@ for (const [key, value] of Object.entries({
 
 const { html, render } = await import("lit");
 const { Archive, Link, X } = await import("lucide");
-const { icon } = await import("../src/ui.ts");
+const { icon } = await import("../src/icons.ts");
 const style = document.createElement("style");
 style.textContent = readFileSync(new URL("../src/shell.css", import.meta.url), "utf8");
 document.head.append(style);
@@ -37,6 +37,8 @@ for (const [label, glyph] of [
       >`;
     render(view(), host);
     const button = host.querySelector("button")!;
+    button.focus();
+    assert.equal(document.activeElement, button);
     const before = button.querySelector("svg")!;
     assert.equal(dom.window.getComputedStyle(before).pointerEvents, "none");
     render(view(), host);

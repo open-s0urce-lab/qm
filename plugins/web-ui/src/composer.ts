@@ -1,12 +1,10 @@
+import { sideChatExcerpt } from "./side-chat-excerpt";
 import { emojiCompletion } from "./emoji-completion";
-import { appEditSlug } from "./app-edit";
-import {
-  runtimeConfigKey,
-  getRuntimeConfig,
-  loadRuntimeConfig,
-  saveRuntimeConfig,
-  subscribeRuntimeConfig,
-} from "./runtime-config-store";
+import { composerInput, resizeComposerInput } from "./composer-input";
+import { reportHandledError } from "./browser-errors.ts";
+import { appEditSlug } from "../../chassis/src/app-edit";
+import { runtimeConfigKey, loadRuntimeConfig, saveRuntimeConfig, subscribeRuntimeConfig } from "./runtime-config-store";
+import { getRuntimeConfig, type RuntimeConfig } from "./runtime-config-cache.ts";
 import type { Agent, AgentMessage } from "@earendil-works/pi-agent-core";
 import { createFileDragState } from "./file-drag";
 import type { Attachment } from "@earendil-works/pi-web-ui";
@@ -14,7 +12,7 @@ import { FolderDropError, folderToZipFile, isFolderReadError, splitDropItems, ty
 import { html, nothing, render, type TemplateResult } from "lit";
 import { live } from "lit/directives/live.js";
 import { repeat } from "lit/directives/repeat.js";
-import { ArrowUp, Box, CornerDownRight, FileText, Paperclip, Square, X } from "lucide";
+import { ArrowUp, Box, CornerDownRight, FileText, ListEnd, Paperclip, Square, X, type IconNode } from "lucide";
 import {
   api,
   ApiError,
@@ -34,43 +32,44 @@ import {
   type CoreAttachment,
   type PendingApproval,
   type QueuedRun,
+  alwaysSteer,
+  switchedDefault,
 } from "./core-bridge";
 import { errMessage } from "../../chassis/src/errors";
-import { browserRenderableImage, fieldSelect, icon } from "./ui";
+import { browserRenderableImage, fieldSelect } from "./ui";
+import { icon } from "./icons";
 import {
   defaultEffortForModel,
   defaultModelValue,
   getModelOptions,
-  harnessSupportsFastMode,
-  harnessSupportsSteer,
+  migrateStoredModelValue,
   type EffortLevel,
   type ModelOption,
   type ModelOptionValue,
 } from "./model-options";
 import { modelSupportsFastMode } from "./pi-models";
-import type { ComposerSurface, ConvCtx } from "./conv-types";
+import type { ComposerSurface, ConvCtx, SteeringRun } from "./conv-types";
 import { bumpSessionActivity, dropPendingSession, renderList } from "./sessions";
 import { appState } from "./shell";
 import { base64ToText, bytesToBase64, insertIntoDraft, pasteChipLabel } from "./paste-text";
 import { clearDraft, newChatDraftKey, saveDraft } from "./drafts";
 import { tip } from "./tooltip";
-import { isPhone } from "./viewport";
+import { isCompactLayout } from "./viewport";
 import {
-  LOADOUT_CAP,
-  ULTRAFAST_MODEL_ID,
+  isUltrafastModel,
   presetModelId,
   ultrafastChoice,
   loadLoadout,
   saveLoadout,
   reconcileLoadout,
   upsertLoadout,
-  effortLevelsForHarness,
-  compatibleHarnessOptions,
+  effortLevelsForModel,
   modelLoadoutOptions,
   type LoadoutEntry,
 } from "./composer-loadout";
 
 import { createModelPicker } from "./model-picker";
+import { nextPromptSuggestion } from "./next-prompt";
 
 export type ComposerMenu = "effort" | "model" | "settings" | "loadout";
 
@@ -84,7 +83,10 @@ function loadThreadPicks(): Map<string, ModelOptionValue> {
       const pairs = raw.filter(
         (p): p is [string, string] => Array.isArray(p) && typeof p[0] === "string" && typeof p[1] === "string",
       );
-      return new Map(pairs.slice(-THREAD_PICKS_CAP));
+      const migrated = pairs.map(([ref, value]): [string, string] => [ref, migrateStoredModelValue(value)]);
+      if (migrated.some(([, value], index) => value !== pairs[index]![1]))
+        persistPreference(THREAD_PICKS_STORAGE_KEY, JSON.stringify(migrated));
+      return new Map(migrated.slice(-THREAD_PICKS_CAP));
     }
   } catch {
     void 0;
@@ -107,7 +109,6 @@ if (typeof window !== "undefined") {
 
 function rememberThreadPick(threadRef: string, value: ModelOptionValue): void {
   const merged = loadThreadPicks();
-  for (const [ref, pick] of threadModelPicks) if (!merged.has(ref)) merged.set(ref, pick);
   merged.delete(threadRef);
   merged.set(threadRef, value);
   while (merged.size > THREAD_PICKS_CAP) merged.delete(merged.keys().next().value as string);
@@ -121,7 +122,7 @@ function forgetThreadPick(threadRef: string): void {
   persistPreference(THREAD_PICKS_STORAGE_KEY, JSON.stringify([...threadModelPicks]));
 }
 
-export function carryModelPick(fromThreadRef: string | null, toThreadRef: string): void {
+function carryModelPick(fromThreadRef: string | null, toThreadRef: string): void {
   const pick = fromThreadRef ? threadModelPicks.get(fromThreadRef) : undefined;
   if (pick) rememberThreadPick(toThreadRef, pick);
 }
@@ -170,7 +171,7 @@ export function clearSkillsCache(): void {
 
 const SLASH_TOKEN = /(^|\s)\/([a-zA-Z0-9_-]*)$/;
 
-export function slashQuery(draft: string): string | null {
+function slashQuery(draft: string): string | null {
   const m = SLASH_TOKEN.exec(draft);
   return m ? (m[2] ?? "") : null;
 }
@@ -185,7 +186,6 @@ export function resyncModelSelection(): void {
 
 export interface ComposerSubmission {
   model: string;
-  harness: string;
   thinkingLevel?: string;
   fastMode?: boolean;
   attachments?: CoreAttachment[];
@@ -193,6 +193,7 @@ export interface ComposerSubmission {
 
 export interface ComposerOptions {
   prepareSubmit?: () => (text: string, options: ComposerSubmission) => Promise<void>;
+  includeSideChatExcerpt?: () => boolean;
   placeholder?: string;
   preferenceKey?: string;
   runtimeAccount?: "company";
@@ -211,6 +212,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       void refreshRuntimeSelection(ctx.chat.state.scopeId, ctx.chat.state.agent ?? undefined, true);
   };
   document.addEventListener("visibilitychange", revalidateRuntime);
+  window.addEventListener("online", revalidateRuntime);
   let runtimeRequest = 0;
   let runtimeIdentity = "";
   let unsubscribeRuntime: (() => void) | undefined;
@@ -245,6 +247,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     draft: "",
     attachments: [] as Attachment[],
     error: "",
+    note: "",
     processingFiles: false,
     dragging: false,
     openMenu: null as ComposerMenu | null,
@@ -255,9 +258,9 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       const effort =
         effortOverride ??
         (restoredLoadout?.value === selected?.value ? restoredLoadout?.effort : undefined) ??
-        (getRuntimeConfig(scopeKey())?.effective.effortLevel as EffortLevel | undefined) ??
+        (defaultRuntime()?.effortLevel as EffortLevel | undefined) ??
         defaultEffortForModel(selected?.model);
-      const levels = effortLevelsForHarness(selected?.harnessId ?? "", selected?.model);
+      const levels = effortLevelsForModel(selected?.model);
       return levels.some((level) => level.value === effort) ? effort : levels[0]!.value;
     },
     set effortLevel(value: EffortLevel) {
@@ -269,12 +272,8 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       const fast =
         fastModeOverride ??
         (restoredLoadout?.value === selected?.value ? restoredLoadout?.fast : undefined) ??
-        getRuntimeConfig(scopeKey())?.effective.fastMode === true;
-      return (
-        fast &&
-        harnessSupportsFastMode(selected?.harnessId ?? "") &&
-        modelSupportsFastMode(scopeKey(), selected?.model.id)
-      );
+        defaultRuntime()?.fastMode === true;
+      return fast && modelSupportsFastMode(scopeKey(), selected?.model.id);
     },
     set fastMode(value: boolean | undefined) {
       ++fastSelectionRevision;
@@ -304,9 +303,9 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     );
   }
 
-  const steeringRuns = new Map<string, Array<QueuedRun & { ts: string }>>();
+  const steeringRuns = new Map<string, Array<SteeringRun & { ts: string }>>();
 
-  function steeringRunsFor(threadRef: string | null, agent: Agent): QueuedRun[] {
+  function steeringRunsFor(threadRef: string | null, agent: Agent): SteeringRun[] {
     const steering = threadRef ? steeringRuns.get(threadRef) : undefined;
     if (!threadRef || !steering) return [];
     const settled = !agent.state.isStreaming && !ctx.chat.hasLiveRun();
@@ -338,6 +337,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     composerState.pasteView = null;
     pastedTextIds.clear();
     composerState.error = "";
+    composerState.note = "";
     composerState.processingFiles = false;
     composerState.openMenu = null;
     slashActiveIndex = 0;
@@ -348,10 +348,39 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     return runtimeConfigKey(runtimeScopeKey(ctx.chat.state.scopeId), options.runtimeAccount);
   }
 
+  function appEditRuntime(key = scopeKey()): RuntimeConfig["appEditRuntime"] {
+    return appEditSlug(ctx.chat.state.threadRef, appState.me?.user) ? getRuntimeConfig(key)?.appEditRuntime : undefined;
+  }
+
+  function defaultRuntime(key = scopeKey()): RuntimeConfig["effective"] | undefined {
+    const effective = getRuntimeConfig(key)?.effective;
+    const appEdit = appEditRuntime(key);
+    return appEdit && effective ? { ...effective, ...appEdit } : effective;
+  }
+
+  function defaultModelId(): ModelOptionValue {
+    return appEditRuntime()?.modelId ?? defaultModelValue(scopeKey());
+  }
+
   function currentModelOption(): ModelOption | undefined {
     const picked = ctx.chat.state.threadRef ? threadModelPicks.get(ctx.chat.state.threadRef) : undefined;
-    return modelOptionFor(picked ?? defaultModelValue(scopeKey()), scopeKey());
+    return modelOptionFor(picked ?? defaultModelId(), scopeKey());
   }
+
+  function followsDefault(): boolean {
+    const selected = currentModelOption();
+    const threadRef = ctx.chat.state.threadRef;
+    return (
+      !!selected &&
+      !appEditRuntime() &&
+      !(threadRef && threadModelPicks.has(threadRef)) &&
+      effortOverride === undefined &&
+      fastModeOverride === undefined &&
+      restoredLoadout?.value !== selected.value
+    );
+  }
+
+  const RUNTIME_LOAD_ERROR = "Could not load runtime settings.";
 
   async function refreshRuntimeSelection(scopeId: string | null, agent?: Agent, refresh = false): Promise<void> {
     const request = ++runtimeRequest;
@@ -367,17 +396,15 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       runtimeIdentity = identity;
     }
     unsubscribeRuntime?.();
-    let defaults = getRuntimeConfig(key)?.effective;
+    let defaults = defaultRuntime(key);
     unsubscribeRuntime =
       key === null
         ? undefined
         : subscribeRuntimeConfig(key, () => {
             if (key !== scopeKey()) return;
-            const next = getRuntimeConfig(key)?.effective;
+            const next = defaultRuntime(key);
             if (
-              (["harnessId", "modelId", "effortLevel", "fastMode"] as const).some(
-                (field) => defaults?.[field] !== next?.[field],
-              )
+              (["modelId", "effortLevel", "fastMode"] as const).some((field) => defaults?.[field] !== next?.[field])
             ) {
               restoredLoadout = undefined;
               followDefault(defaults);
@@ -385,11 +412,11 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
             defaults = next;
             syncRuntimeSelection(ctx.chat.state.agent ?? undefined);
           });
-    composerState.error = "";
+    if (composerState.error === RUNTIME_LOAD_ERROR) composerState.error = "";
     syncRuntimeSelection(agent);
     const config = actualScope === null ? null : await loadRuntimeConfig(actualScope, refresh, options.runtimeAccount);
     if (request !== runtimeRequest) return;
-    if (!config) composerState.error = "Could not load runtime settings.";
+    if (!config) composerState.error = RUNTIME_LOAD_ERROR;
     if (config && !loadoutRestored) {
       restoreLoadoutSelection();
       loadoutRestored = true;
@@ -397,12 +424,12 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     syncRuntimeSelection(agent);
   }
 
-  function followDefault(previous: { harnessId: string; modelId: string } | undefined): void {
+  function followDefault(previous: { modelId: string } | undefined): void {
     const threadRef = ctx.chat.state.threadRef;
     const pick = threadRef ? threadModelPicks.get(threadRef) : undefined;
     const picked = pick ? modelOptionFor(pick, scopeKey()) : undefined;
     if (!threadRef || !previous || !picked) return;
-    if (picked.harnessId !== previous.harnessId || picked.model.id !== previous.modelId) return;
+    if (picked.model.id !== previous.modelId) return;
     forgetThreadPick(threadRef);
     effortOverride = undefined;
     fastModeOverride = undefined;
@@ -413,8 +440,8 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     loadout = loadLoadout(loadoutKey);
     let selected = currentModelOption();
     const threadRef = ctx.chat.state.threadRef;
-    if (selected && threadRef && !threadModelPicks.has(threadRef)) {
-      const preferred = modelLoadoutOptions(getModelOptions(scopeKey()), loadout, selected.harnessId).find(
+    if (selected && threadRef && !threadModelPicks.has(threadRef) && !appEditRuntime()) {
+      const preferred = modelLoadoutOptions(getModelOptions(scopeKey()), loadout).find(
         (option) => presetModelId(option.value) === presetModelId(selected!.value),
       );
       if (preferred && preferred.value !== selected.value) {
@@ -443,7 +470,6 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
 
   async function changeScopeRuntime(
     change: {
-      harnessId?: string;
       modelId?: string;
       effortLevel?: string;
       fastMode?: boolean;
@@ -454,7 +480,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     preserveSelection = false,
   ): Promise<void> {
     if (options.prepareSubmit) {
-      if (change.harnessId && change.modelId) selectModel(`${change.harnessId}:${change.modelId}`, agent);
+      if (change.modelId) selectModel(change.modelId, agent);
       return;
     }
     const request = ++runtimeRequest;
@@ -480,10 +506,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
           effortSelectionRevision === effortRevision &&
           fastSelectionRevision === fastRevision
         ) {
-          if (ctx.chat.state.threadRef) forgetThreadPick(ctx.chat.state.threadRef);
-          effortOverride = undefined;
-          fastModeOverride = undefined;
-          restoredLoadout = undefined;
+          clearChatSelection();
         }
       }
       syncRuntimeSelection(agent);
@@ -500,8 +523,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     const selectedModel = currentModelOption();
     if (!selectedModel) {
       const selected =
-        (ctx.chat.state.threadRef ? threadModelPicks.get(ctx.chat.state.threadRef) : undefined) ??
-        defaultModelValue(scopeKey());
+        (ctx.chat.state.threadRef ? threadModelPicks.get(ctx.chat.state.threadRef) : undefined) ?? defaultModelId();
       return html`<div class="composer-wrap">
         ${header} ${composerApprovalPanel(ctx.chat.activePendingApprovals())}
         <p role="status">
@@ -514,16 +536,12 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
             ariaLabel: "Replacement model",
             value: "",
             options: html`<option value="" selected>Select a model…</option>
-              ${getModelOptions(scopeKey()).map((option) => html`<option value=${option.value}>${option.harnessLabel} · ${option.label}</option>`)}`,
+              ${getModelOptions(scopeKey()).map((option) => html`<option value=${option.value}>${option.label}</option>`)}`,
             onChange: async (value) => {
               const option = modelOptionFor(value, scopeKey());
               if (!option) return;
-              await changeScopeRuntime({ harnessId: option.harnessId, modelId: option.model.id }, agent);
-              if (
-                getRuntimeConfig(scopeKey())?.effective.harnessId === option.harnessId &&
-                getRuntimeConfig(scopeKey())?.effective.modelId === option.model.id
-              )
-                selectModel(value, agent);
+              await changeScopeRuntime({ modelId: option.model.id }, agent);
+              if (getRuntimeConfig(scopeKey())?.effective.modelId === option.model.id) selectModel(value, agent);
             },
           })}
         </label>
@@ -542,6 +560,8 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       (appEditSlug(ctx.chat.state.threadRef, appState.me?.user) ? "Describe a change…" : "Ask anything");
     if (inputBlocked) placeholder = runtimePending ? "Loading runtime…" : "Approve or deny to continue";
     else if (agent.state.isStreaming) placeholder = "Queue a message for after this turn…";
+    suggestedNext = inputBlocked ? null : nextPromptFor(agent);
+    if (suggestedNext) placeholder = suggestedNext;
     let composerNotice: TemplateResult | typeof nothing = nothing;
     if (composerState.processingFiles) {
       composerNotice = html`<div class="composer-note">Preparing files...</div>`;
@@ -556,10 +576,17 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
         : html`<div class="composer-note">Loading runtime settings…</div>`;
     } else if (composerState.error) {
       composerNotice = html`<div class="composer-error">${composerState.error}</div>`;
+    } else if (composerState.note) {
+      composerNotice = html`<div class="composer-note">${composerState.note}</div>`;
     }
 
-    const compact = Boolean(ctx.pane) || isPhone();
-    const runtimeControls = modelPicker.render(agent, selectedModel, inputBlocked);
+    const compact = Boolean(ctx.pane) || isCompactLayout();
+    const turnRuntime = ctx.chat.turnRuntime();
+    const routed =
+      turnRuntime?.change && !switchedDefault(turnRuntime) && turnRuntime.modelId !== selectedModel.model.id
+        ? turnRuntime
+        : undefined;
+    const runtimeControls = modelPicker.render(agent, selectedModel, inputBlocked, routed);
     return html`
       <form
         class="composer-wrap ${compact ? "compact" : ""}"
@@ -572,13 +599,11 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
             ? html`<div class="runtime-upgrade">
                 <span
                   >The org now recommends
-                  ${modelOptionFor(`${activeRuntimeConfig.orgDefault.harnessId}:${activeRuntimeConfig.orgDefault.modelId}`, scopeKey())?.harnessLabel ?? activeRuntimeConfig.orgDefault.harnessId}
-                  ·
-                  ${modelOptionFor(`${activeRuntimeConfig.orgDefault.harnessId}:${activeRuntimeConfig.orgDefault.modelId}`, scopeKey())?.buttonLabel ?? activeRuntimeConfig.orgDefault.modelId}.</span
+                  ${modelOptionFor(activeRuntimeConfig.orgDefault.modelId, scopeKey())?.buttonLabel ?? activeRuntimeConfig.orgDefault.modelId}.</span
                 >
                 <button
                   type="button"
-                  @click=${() => changeScopeRuntime({ harnessId: activeRuntimeConfig!.orgDefault.harnessId, modelId: activeRuntimeConfig!.orgDefault.modelId }, agent)}
+                  @click=${() => changeScopeRuntime({ modelId: activeRuntimeConfig!.orgDefault.modelId }, agent)}
                 >
                   Upgrade
                 </button>
@@ -656,20 +681,14 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
         ${
           blockingPauses.length
             ? nothing
-            : html`
-                <textarea
-                  class="composer-input"
-                  dir="auto"
-                  ${emojiCompletion(composerState.draft)}
-                  rows="1"
-                  placeholder=${placeholder}
-                  ?disabled=${inputBlocked}
-                  .value=${live(composerState.draft)}
-                  @input=${(e: InputEvent) => onDraftInput(e, agent)}
-                  @keydown=${(e: KeyboardEvent) => onComposerKeydown(e, agent)}
-                  @paste=${(e: ClipboardEvent) => void onComposerPaste(e, agent)}
-                ></textarea>
-              `
+            : composerInput({
+                value: composerState.draft,
+                placeholder,
+                disabled: inputBlocked,
+                onInput: (e) => onDraftInput(e, agent),
+                onKeydown: (e) => onComposerKeydown(e, agent),
+                onPaste: (e) => void onComposerPaste(e, agent),
+              })
         }
         <div class="composer-toolbar">
           <div class="composer-left">
@@ -783,62 +802,74 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     });
   }
 
+  function sendButton(label: string, glyph: IconNode = ArrowUp): TemplateResult {
+    return html`<button
+      class="send-btn"
+      type="submit"
+      aria-label=${label}
+      ${tip(label)}
+      ?disabled=${!composerCanSend()}
+    >
+      ${icon(glyph, 16)}
+    </button>`;
+  }
+
   function sendControls(agent: Agent): TemplateResult {
-    if (!agent.state.isStreaming || ctx.chat.isStopping()) {
-      return html`<button
-        class="send-btn"
-        type="submit"
-        aria-label="Send"
-        ${tip("Send")}
-        ?disabled=${!composerCanSend()}
-      >
-        ${icon(ArrowUp, 16)}
-      </button>`;
-    }
+    if (!agent.state.isStreaming) return sendButton("Send");
+    if (ctx.chat.isStopping())
+      return html`
+        <button class="stop-btn" type="button" aria-label="Stopping…" disabled>${icon(Square, 16)}</button>
+        ${sendButton("Send")}
+      `;
+    const steer = willSteer(agent, flipHeld);
     return html`
       <button class="stop-btn" type="button" aria-label="Stop" ${tip("Stop")} @click=${() => stopStreaming(agent)}>
         ${icon(Square, 16)}
       </button>
-      <button
-        class="send-btn"
-        type="submit"
-        ${tip("Queue for after this turn")}
-        aria-label="Queue for after this turn"
-        ?disabled=${!composerCanSend()}
-      >
-        ${icon(ArrowUp, 16)}
-      </button>
+      ${sendButton(sendWhileWorkingLabel(agent, steer), steer ? CornerDownRight : ListEnd)}
     `;
   }
 
+  function willSteer(agent: Agent, flip: boolean): boolean {
+    return alwaysSteer() !== flip && canSteer(agent);
+  }
+
+  function sendWhileWorkingLabel(agent: Agent, steer: boolean): string {
+    const action = steer ? "Steer the running task" : "Queue for after this turn";
+    if (!canSteer(agent) || flipHeld) return action;
+    const flipKey = ["Mac", "iPhone", "iPad", "iPod"].some((p) => navigator.platform.startsWith(p)) ? "⌘" : "Ctrl+";
+    return `${action} (${flipKey}↵ to ${steer ? "queue" : "steer"})`;
+  }
+
+  let flipHeld = false;
+  const trackFlipKey = (e: KeyboardEvent | FocusEvent): void => {
+    const held = e instanceof KeyboardEvent && (e.metaKey || e.ctrlKey);
+    if (held === flipHeld) return;
+    flipHeld = held;
+    const agent = ctx.chat.state.agent;
+    if (agent && canSteer(agent)) ctx.chat.drawActiveChat(agent);
+  };
+  window.addEventListener("keydown", trackFlipKey);
+  window.addEventListener("keyup", trackFlipKey);
+  window.addEventListener("blur", trackFlipKey);
+
+  function canSteer(agent: Agent): boolean {
+    return agent.state.isStreaming && !ctx.chat.isStopping() && ctx.chat.hasLiveRun();
+  }
+
   function queuedStrip(agent: Agent): TemplateResult | typeof nothing {
-    const queued = [...queuedRunsFor(ctx.chat.state.threadRef)];
+    const threadRef = ctx.chat.state.threadRef;
+    const queued = queuedRunsFor(threadRef).filter((q) => !pendingSteers.has(q.runId));
     if (queuedEdit?.threadRef === ctx.chat.state.threadRef && !queued.some((q) => q.runId === queuedEdit?.runId))
       queued.push({ runId: queuedEdit.runId, text: queuedEdit.original });
-    const threadRef = ctx.chat.state.threadRef;
-    const steering = steeringRunsFor(threadRef, agent);
-    if (!queued.length && !steering.length) return nothing;
-    const steerable =
-      agent.state.isStreaming &&
-      !ctx.chat.isStopping() &&
-      ctx.chat.hasLiveRun() &&
-      harnessSupportsSteer(currentModelOption()?.harnessId ?? "");
+    if (!queued.length) return nothing;
+    const steerable = canSteer(agent);
     const steerTip = (): string => {
       if (steerable) return "Steer the running task with this instead of waiting";
       return "Nothing running can take this. It will go out as its own turn";
     };
     return html`
       <div class="queued-strip" role="list" aria-label="Queued messages">
-        ${steering.map(
-          (q) => html`
-            <div class="queued-chip queued-steering" role="listitem" aria-busy="true">
-              <span class="queued-tag">Steering</span>
-              <span class="queued-text" dir="auto" ${tip(q.text || "Files, no text")}
-                >${q.text || (q.hasAttachments ? "(files)" : "")}</span
-              >
-            </div>
-          `,
-        )}
         ${queued.map((q) =>
           queuedEdit?.runId === q.runId && queuedEdit.threadRef === ctx.chat.state.threadRef
             ? html` <div class="queued-chip queued-editing" role="listitem">
@@ -1007,16 +1038,18 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     redraw: () => ctx.chat.drawActiveChat(),
     scopeKey,
     state: composerState,
-    entries: seededLoadout,
-    activeEntry: activeLoadoutEntry,
-    saveEntries: (entries) => {
-      loadout = entries;
-      saveLoadout(entries, loadoutKey);
+    presets: {
+      entries: seededLoadout,
+      save: (entries) => {
+        loadout = entries;
+        saveLoadout(entries, loadoutKey);
+      },
+      add: addLoadoutEntry,
+      removesSelected: true,
     },
+    activeEntry: activeLoadoutEntry,
     apply: applyLoadout,
-    add: addLoadoutEntry,
     selectEffort,
-    selectHarness,
     toggleFastMode,
     effectiveFastMode,
     changeDefault: changeScopeRuntime,
@@ -1029,22 +1062,18 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     return {
       value: selected.value,
       effort: composerState.effortLevel,
-      fast:
-        harnessSupportsFastMode(selected.harnessId) &&
-        modelSupportsFastMode(scopeKey(), selected.model.id) &&
-        effectiveFastMode(),
+      fast: modelSupportsFastMode(scopeKey(), selected.model.id) && effectiveFastMode(),
     };
   }
 
   function normalizeLoadoutEntry(entry: LoadoutEntry, option: ModelOption): LoadoutEntry {
-    const levels = effortLevelsForHarness(option.harnessId, option.model);
+    const levels = effortLevelsForModel(option.model);
     const defaultEffort = defaultEffortForModel(option.model);
     const fallbackEffort = levels.some((level) => level.value === defaultEffort) ? defaultEffort : levels[0]!.value;
     return {
       value: option.value,
       effort: levels.some((level) => level.value === entry.effort) ? entry.effort : fallbackEffort,
-      fast:
-        entry.fast && harnessSupportsFastMode(option.harnessId) && modelSupportsFastMode(scopeKey(), option.model.id),
+      fast: entry.fast && modelSupportsFastMode(scopeKey(), option.model.id),
     };
   }
 
@@ -1096,8 +1125,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   function addLoadoutEntry(option: ModelOption, agent: Agent): void {
-    const current = currentModelOption();
-    if (!current || seededLoadout(current).length >= LOADOUT_CAP) return;
+    if (!currentModelOption()) return;
     applyLoadout({ value: option.value, effort: defaultEffortForModel(option.model), fast: false }, agent);
     composerState.menuQuery = "";
   }
@@ -1166,19 +1194,35 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   let pendingComposerFocus = false;
+  let suggestedNext: string | null = null;
+
+  function nextPromptFor(agent: Agent): string | null {
+    const sessionId = ctx.chat.state.sessionId;
+    const messages = agent.state.messages;
+    const last = messages.at(-1);
+    if (!sessionId || options.prepareSubmit || last?.role !== "assistant" || composerState.attachments.length)
+      return null;
+    if (agent.state.isStreaming || ctx.chat.hasLiveRun()) return null;
+    const replyKey = `${messages.length}:${(last as { ts?: string }).ts ?? ""}`;
+    return nextPromptSuggestion(sessionId, replyKey, () => {
+      if (agent === ctx.chat.state.agent && !composerState.draft) ctx.chat.drawActiveChat(agent);
+    });
+  }
 
   function focusComposerEnd(): void {
-    requestAnimationFrame(() => {
+    const focus = () => {
       const ta = ctx.chat.state.host?.querySelector<HTMLTextAreaElement>(".composer-input");
-      if (!ta) return;
+      if (!ta) return false;
       if (ta.disabled) {
         pendingComposerFocus = true;
-        return;
+        return true;
       }
       pendingComposerFocus = false;
       ta.focus({ preventScroll: true });
       ta.setSelectionRange(ta.value.length, ta.value.length);
-    });
+      return true;
+    };
+    if (!focus()) requestAnimationFrame(focus);
   }
 
   function closeSlashMenu(agent: Agent): void {
@@ -1235,7 +1279,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
 
   function submitComposer(e: Event, agent: Agent): void {
     e.preventDefault();
-    void sendPrompt(agent);
+    void sendPrompt(agent, flipHeld);
   }
 
   function onDraftInput(e: InputEvent, agent: Agent): void {
@@ -1244,6 +1288,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     persistDraft();
     const hadError = Boolean(composerState.error);
     composerState.error = "";
+    composerState.note = "";
     composerState.slashDismissed = false;
     slashActiveIndex = 0;
     const armed = slashQuery(composerState.draft) !== null;
@@ -1263,9 +1308,12 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   function composerCanSend(): boolean {
+    return Boolean(composerState.draft.trim() || composerState.attachments.length) && readyToSend();
+  }
+
+  function readyToSend(): boolean {
     if (!currentModelOption()) return false;
     return (
-      Boolean(composerState.draft.trim() || composerState.attachments.length) &&
       !composerState.processingFiles &&
       !submitting &&
       getRuntimeConfig(scopeKey()) !== null &&
@@ -1294,9 +1342,6 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   function onComposerKeydown(e: KeyboardEvent, agent: Agent): void {
-    // During IME composition (Japanese/Chinese/Korean), Enter confirms the
-    // conversion — it must never send. Safari reports composition Enter with
-    // keyCode 229 and may fire after compositionend, so check both.
     if (e.isComposing || e.keyCode === 229) return;
     const slash = currentSlashMenu();
     if (slash.open) {
@@ -1325,9 +1370,13 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
         return;
       }
     }
+    if (e.key === "Tab" && !e.shiftKey && !composerState.draft && suggestedNext) {
+      e.preventDefault();
+      return fillSuggestedPrompt(suggestedNext, agent);
+    }
     if (e.key !== "Enter" || e.shiftKey) return;
     e.preventDefault();
-    void sendPrompt(agent);
+    void sendPrompt(agent, e.metaKey || e.ctrlKey);
   }
 
   function stopStreaming(agent: Agent): void {
@@ -1354,7 +1403,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       : mintSendKey();
   }
 
-  async function queueDraft(agent: Agent): Promise<void> {
+  async function queueDraft(agent: Agent, flipSteer = false): Promise<void> {
     const threadRef = ctx.chat.state.threadRef;
     const text = composerState.draft.trim();
     const staged = composerState.attachments;
@@ -1371,17 +1420,13 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     const droppedIds = new Set(skipped.filter((s) => s.permanent).flatMap((s) => (s.id ? [s.id] : [])));
     const transientIds = new Set(skipped.filter((s) => !s.permanent).flatMap((s) => (s.id ? [s.id] : [])));
     const sendable = staged.filter((a) => !droppedIds.has(a.id));
-    if (!text && !uploaded.length) {
+    if ((!text && !uploaded.length) || transientIds.size) {
       if (stillHere()) restoreStagedOnFailure(text, sendable, composerState.error || "Could not queue the files.");
       return ctx.chat.drawActiveChat(agent);
     }
-    if (!(await enqueueTurn(agent, threadRef, text, uploaded, queuedFilesKey(sendable)))) {
+    const steer = willSteer(agent, flipSteer);
+    if (!(await enqueueTurn(agent, threadRef, text, uploaded, queuedFilesKey(sendable), steer, sendable))) {
       if (stillHere()) restoreStagedOnFailure(text, sendable, composerState.error);
-    } else if (transientIds.size && stillHere()) {
-      restageAttachments(
-        staged.filter((a) => transientIds.has(a.id)),
-        composerState.error,
-      );
     }
     ctx.chat.drawActiveChat(agent);
   }
@@ -1400,13 +1445,25 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     text: string,
     attachments: CoreAttachment[] = [],
     filesKey = "",
+    steer = false,
+    staged: Attachment[] = [],
   ): Promise<boolean> {
     const idempotencyKey = queueSendKey(threadRef, text, filesKey);
     try {
-      const queued = await queueTurn(threadRef, text, agent, ctx.chat.currentTurnOptions, idempotencyKey, attachments);
+      const { steered, steerTs, ...queued } = await queueTurn(
+        threadRef,
+        text,
+        agent,
+        ctx.chat.currentTurnOptions,
+        idempotencyKey,
+        attachments,
+        steer ? "steer" : "queue",
+      );
       failedQueueSend = null;
-      setQueuedRuns(threadRef, [...queuedRunsFor(threadRef).filter((r) => r.runId !== queued.runId), queued]);
       bumpSessionActivity(threadRef);
+      if (steerTs)
+        markSteering(threadRef, { ...queued, ts: steerTs, ...(staged.length ? { attachments: staged } : {}) });
+      else if (!steered) addQueuedRun(threadRef, queued);
       return true;
     } catch (err) {
       failedQueueSend = { threadRef, text, filesKey, idempotencyKey };
@@ -1455,6 +1512,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     const threadRef = ctx.chat.state.threadRef;
     if (!threadRef) return;
     composerState.error = "";
+    composerState.note = "";
     try {
       await withdrawRun(queued.runId);
     } catch (err) {
@@ -1469,21 +1527,38 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
 
   const pendingSteers = new Set<string>();
 
+  function addQueuedRun(threadRef: string, queued: QueuedRun): void {
+    setQueuedRuns(threadRef, [...queuedRunsFor(threadRef).filter((r) => r.runId !== queued.runId), queued]);
+  }
+
+  function markSteering(threadRef: string, steering: SteeringRun & { ts: string }): void {
+    steeringRuns.set(threadRef, [
+      ...(steeringRuns.get(threadRef) ?? []).filter((run) => run.ts !== steering.ts),
+      steering,
+    ]);
+  }
+
+  function unmarkSteering(threadRef: string, ts: string): void {
+    const rest = (steeringRuns.get(threadRef) ?? []).filter((run) => run.ts !== ts);
+    if (rest.length) steeringRuns.set(threadRef, rest);
+    else steeringRuns.delete(threadRef);
+  }
+
   async function steerQueued(agent: Agent, queued: QueuedRun): Promise<void> {
     const threadRef = ctx.chat.state.threadRef;
     if (!threadRef || !ctx.chat.hasLiveRun() || pendingSteers.has(queued.runId)) return;
     pendingSteers.add(queued.runId);
     composerState.error = "";
+    composerState.note = "";
+    const ts = `queued-steer:${threadRef}:${queued.runId}`;
+    markSteering(threadRef, { ...queued, ts });
+    let steered = false;
     try {
       const outcome = await ctx.chat.signalLiveRun("steer", queued.text, queued.runId);
+      steered = outcome.ok;
       if (outcome.ok || outcome.replayed) {
         forgetQueuedRun(threadRef, queued.runId);
         bumpSessionActivity(threadRef);
-        if (outcome.ok)
-          steeringRuns.set(threadRef, [
-            ...(steeringRuns.get(threadRef) ?? []).filter((run) => run.runId !== queued.runId),
-            { ...queued, ts: `queued-steer:${threadRef}:${queued.runId}` },
-          ]);
         if (
           !outcome.ok &&
           outcome.replayed &&
@@ -1496,40 +1571,79 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
             timestamp: Date.now(),
           } as unknown as AgentMessage);
         }
-      } else if (outcome.reason === "queued_changed") {
-        if (agent === ctx.chat.state.agent && threadRef === ctx.chat.state.threadRef)
-          composerState.error = "The queued message changed. Try steering it again.";
       } else if (outcome.reason === "queued_started" || outcome.reason === "not_found") {
         forgetQueuedRun(threadRef, queued.runId);
+      } else {
+        reportHandledError(
+          "web:steer_refused",
+          new Error([outcome.reason ?? "steer refused", outcome.why].filter(Boolean).join(": ")),
+        );
+        if (agent === ctx.chat.state.agent && threadRef === ctx.chat.state.threadRef) {
+          if (outcome.reason === "queued_changed")
+            composerState.error = "The queued message changed. Try steering it again.";
+          if (outcome.reason === "not_steerable")
+            composerState.note = "This message will run as its own turn after the current one.";
+        }
       }
     } catch (err) {
+      reportHandledError("web:steer_queued", err);
       if (agent === ctx.chat.state.agent && threadRef === ctx.chat.state.threadRef)
         composerState.error = errMessage(err, "Could not confirm steering. Try again.");
     } finally {
       pendingSteers.delete(queued.runId);
+      if (!steered) unmarkSteering(threadRef, ts);
     }
     if (agent !== ctx.chat.state.agent || threadRef !== ctx.chat.state.threadRef) return;
     ctx.chat.drawActiveChat(agent);
     ctx.chat.resumeIfIdle();
   }
 
-  async function sendPrompt(agent: Agent): Promise<void> {
+  let pendingSubmissions = 0;
+  let disposed = false;
+  const preventUnsafeUpdate = (event: Event): void => {
+    if (
+      pendingSubmissions ||
+      composerState.attachments.length ||
+      composerState.processingFiles ||
+      composerState.pasteView
+    ) {
+      event.preventDefault();
+    }
+  };
+  window.addEventListener("qm:prepare-update", preventUnsafeUpdate);
+
+  async function sendPrompt(agent: Agent, flipSteer = false): Promise<void> {
+    pendingSubmissions++;
+    try {
+      await sendPromptNow(agent, flipSteer);
+    } finally {
+      pendingSubmissions--;
+      if (disposed && !pendingSubmissions) window.removeEventListener("qm:prepare-update", preventUnsafeUpdate);
+    }
+  }
+
+  async function sendPromptNow(agent: Agent, flipSteer = false): Promise<void> {
     if (!composerCanSend()) return;
     if (composerState.pasteView) closePasteView(agent);
-    if (agent.state.isStreaming) return queueDraft(agent);
-    const text = composerState.draft.trim();
-    if (!text && composerState.attachments.length === 0) return;
+    if (agent.state.isStreaming) return queueDraft(agent, flipSteer);
+    const draft = composerState.draft.trim();
+    if (!draft && composerState.attachments.length === 0) return;
+    const sideChat = ctx.chat.state.forkSession?.sideChat;
+    const text =
+      sideChat?.quote &&
+      !sideChat.expanded &&
+      !agent.state.messages.length &&
+      (options.includeSideChatExcerpt?.() ?? true)
+        ? sideChatExcerpt(sideChat.quote) + draft
+        : draft;
     const submit = options.prepareSubmit?.();
     if (submit) {
       const selected = currentModelOption()!;
       const attachments = [...composerState.attachments];
       const selection: ComposerSubmission = {
         model: selected.model.id,
-        harness: selected.harnessId,
         thinkingLevel: composerState.effortLevel,
-        ...(harnessSupportsFastMode(selected.harnessId)
-          ? { fastMode: modelSupportsFastMode(scopeKey(), selected.model.id) && effectiveFastMode() }
-          : {}),
+        fastMode: modelSupportsFastMode(scopeKey(), selected.model.id) && effectiveFastMode(),
       };
       submitting = true;
       clearActiveDraft();
@@ -1540,7 +1654,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
         if (skipped.length) throw new Error(skipped.map((file) => file.note).join(" "));
         await submit(text, { ...selection, ...(uploaded.length ? { attachments: uploaded } : {}) });
       } catch (error) {
-        restoreStagedOnFailure(text, attachments, errMessage(error, "Could not send message."));
+        restoreStagedOnFailure(draft, attachments, errMessage(error, "Could not send message."));
         persistDraft();
       } finally {
         submitting = false;
@@ -1548,24 +1662,39 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       }
       return;
     }
-    if (ctx.chat.state.threadRef) {
-      bumpSessionActivity(ctx.chat.state.threadRef);
-      ctx.chat.state.pendingSend = ctx.chat.state.threadRef;
-      renderList();
-    }
     const attachments = composerState.attachments;
-    const sentFromThread = ctx.chat.state.threadRef;
-    ctx.chat.notePendingSessionOnSend();
+    const sentFromThread = beginSend();
     clearActiveDraft();
     resetComposer();
     ctx.chat.drawActiveChat(agent);
     clearComposerDom(agent);
+    await deliver(agent, sentFromThread, text, draft, attachments);
+  }
+
+  function beginSend(): string | null {
+    const sentFromThread = ctx.chat.state.threadRef;
+    if (sentFromThread) {
+      bumpSessionActivity(sentFromThread);
+      ctx.chat.state.pendingSend = sentFromThread;
+      renderList();
+    }
+    ctx.chat.notePendingSessionOnSend();
+    return sentFromThread;
+  }
+
+  async function deliver(
+    agent: Agent,
+    sentFromThread: string | null,
+    text: string,
+    draft: string,
+    attachments: Attachment[],
+  ): Promise<void> {
     try {
       if (ctx.chat.state.normalStreamFn) agent.streamFn = ctx.chat.state.normalStreamFn;
       ctx.chat.scrollToBottom();
       await agent.prompt(userSendMessage(text, attachments.length ? attachments : undefined));
-      restoreBlockedSend(agent, sentFromThread, text, attachments);
-      restoreFailedAttachments(agent, text, attachments);
+      restoreBlockedSend(agent, sentFromThread, draft, attachments);
+      restoreFailedAttachments(agent, draft, attachments);
     } catch (err) {
       ctx.chat.state.pendingSend = null;
       if (ctx.chat.state.threadRef && ctx.chat.state.sessionId === null) dropPendingSession(ctx.chat.state.threadRef);
@@ -1861,6 +1990,18 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     ctx.chat.drawActiveChat(agent);
   }
 
+  function clearChatSelection(): void {
+    if (ctx.chat.state.threadRef) forgetThreadPick(ctx.chat.state.threadRef);
+    effortOverride = undefined;
+    fastModeOverride = undefined;
+    restoredLoadout = undefined;
+  }
+
+  async function followScopeDefault(agent: Agent): Promise<void> {
+    clearChatSelection();
+    await refreshRuntimeSelection(ctx.chat.state.scopeId, agent, true);
+  }
+
   function selectModel(value: string, agent: Agent): void {
     const option = getModelOptions(scopeKey()).find((candidate) => candidate.value === value);
     if (!option) return;
@@ -1875,24 +2016,9 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     ctx.chat.drawActiveChat(agent);
   }
 
-  function selectHarness(harnessId: string, agent: Agent): void {
-    const selected = currentModelOption();
-    if (!selected || selected.harnessId === harnessId) return;
-    const target = compatibleHarnessOptions(getModelOptions(scopeKey()), selected.model.id).find(
-      (option) => option.harnessId === harnessId,
-    );
-    if (!target) return;
-    const active = activeLoadoutEntry(selected);
-    applyLoadout({ ...active, value: target.value }, agent);
-  }
-
   function selectEffort(level: EffortLevel, agent: Agent): void {
     const selected = currentModelOption();
-    if (
-      !selected ||
-      !effortLevelsForHarness(selected.harnessId, selected.model).some((option) => option.value === level)
-    )
-      return;
+    if (!selected || !effortLevelsForModel(selected.model).some((option) => option.value === level)) return;
     composerState.effortLevel = level;
     rememberActiveTweaks(selected);
     ctx.chat.drawActiveChat(agent);
@@ -1902,17 +2028,12 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   function toggleFastMode(agent: Agent): void {
     const selected = currentModelOption();
     if (ctx.chat.hasUnresolvedApproval() || ctx.chat.state.resolvingApprovals.size > 0) return;
-    if (selected?.model.id === ULTRAFAST_MODEL_ID) {
+    if (selected && isUltrafastModel(selected.model.id)) {
       const target = ultrafastChoice(getModelOptions(scopeKey()), selected);
       if (target) applyLoadout({ ...activeLoadoutEntry(selected), value: target.value, fast: true }, agent);
       return;
     }
-    if (
-      !selected ||
-      !harnessSupportsFastMode(selected.harnessId) ||
-      !modelSupportsFastMode(scopeKey(), selected.model.id)
-    )
-      return;
+    if (!selected || !modelSupportsFastMode(scopeKey(), selected.model.id)) return;
     composerState.fastMode = !effectiveFastMode();
     rememberActiveTweaks(selected);
     ctx.chat.drawActiveChat(agent);
@@ -1939,20 +2060,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       }
       if (ta.value === autosizedValue) return;
       autosizedValue = ta.value;
-      const wrap = ta.closest<HTMLElement>(".composer-wrap");
-      const wrapHeight = wrap?.style.height ?? "";
-      if (wrap) wrap.style.height = `${wrap.getBoundingClientRect().height}px`;
-      ta.style.height = "auto";
-      const cap = parseFloat(getComputedStyle(ta).maxHeight) || 180;
-      const content = ta.scrollHeight;
-      ta.style.height = `${Math.min(cap, Math.max(ctx.pane ? 0 : 48, content))}px`;
-      if (wrap) wrap.style.height = wrapHeight;
-      if (content > cap) {
-        ta.style.overflowY = "auto";
-      } else {
-        ta.style.overflowY = "hidden";
-        ta.scrollTop = 0;
-      }
+      resizeComposerInput(ta, ctx.pane ? 0 : 48);
     });
   }
 
@@ -1971,8 +2079,14 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   }
 
   function dispose(): void {
+    disposed = true;
+    window.removeEventListener("keydown", trackFlipKey);
+    window.removeEventListener("keyup", trackFlipKey);
+    window.removeEventListener("blur", trackFlipKey);
+    if (!pendingSubmissions) window.removeEventListener("qm:prepare-update", preventUnsafeUpdate);
     window.removeEventListener("model-account-changed", refreshAccount);
     document.removeEventListener("visibilitychange", revalidateRuntime);
+    window.removeEventListener("online", revalidateRuntime);
     modelPicker.dispose();
     unsubscribeRuntime?.();
     ++runtimeRequest;
@@ -1995,6 +2109,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     composerForm,
     composerApprovalPanel,
     queuedStrip,
+    waitingSteers: (agent: Agent) => steeringRunsFor(ctx.chat.state.threadRef, agent),
     queuedRunsFor,
     setQueuedRuns,
     resetComposer,
@@ -2066,8 +2181,23 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       fillSuggestedPrompt(prompt, agent);
       await sendPrompt(agent);
     },
+    readyToSend: () => !options.prepareSubmit && readyToSend(),
+    sendText: async (text: string, agent: Agent): Promise<void> => {
+      if (agent !== ctx.chat.state.agent || agent.state.isStreaming || options.prepareSubmit || !readyToSend()) return;
+      pendingSubmissions++;
+      try {
+        const sentFromThread = beginSend();
+        ctx.chat.drawActiveChat(agent);
+        await deliver(agent, sentFromThread, text, text, []);
+      } finally {
+        pendingSubmissions--;
+        if (disposed && !pendingSubmissions) window.removeEventListener("qm:prepare-update", preventUnsafeUpdate);
+      }
+    },
     resizeComposer,
     currentModelOption,
+    followsDefault,
+    followScopeDefault,
     carryModelPick,
     refreshRuntimeSelection,
     onDragEnter,

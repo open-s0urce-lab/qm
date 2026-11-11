@@ -1,14 +1,9 @@
 import { cronTriggerAuthority } from "./authority.ts";
 import { WorkAdmissionClosed, type AdmittedWork } from "../util/admitted-work.ts";
 import { randomUUID } from "node:crypto";
-import {
-  parseScopeId,
-  type Cron,
-  type CronFireLogEntry,
-  type CronFireNote,
-  type TurnRequest,
-  type TurnResult,
-} from "../types.ts";
+import { type ScopeId, type TurnRequest, type TurnResult } from "../types.ts";
+import type { Cron, CronFireLogEntry, CronFireNote } from "../triggers/types.ts";
+import type { RuntimeChoice } from "../agent/agent.ts";
 import type { IdentityService } from "../identity/identity-service.ts";
 import { isDeferred, type CronStore } from "./cron-store.ts";
 import type { DeliveryStore } from "../delivery/delivery-store.ts";
@@ -17,25 +12,27 @@ import { runTrigger, type TriggerDeps } from "../triggers/run-trigger.ts";
 import type { CurrentScopeMembers } from "../resolution/scope-membership.ts";
 import type { VisibilityDirectory } from "../directory/visibility.ts";
 import type { DirectoryMember } from "../directory/directory-store.ts";
-import { createNoopLeaderLease, type LeaderLease } from "../persistence/leader-lease.ts";
+import type { LeaderLease } from "../persistence/leader-lease.ts";
 import { createSweeper } from "../util/sweeper.ts";
-import { recoverNextFireAt } from "./schedule.ts";
-import type { CronFireJob, CronJobQueue } from "./job-queue.ts";
+import { claimThenBind, inTenant } from "../tenants/claim.ts";
+import { currentTenant, withTenant } from "../tenants/context.ts";
+import { firesAtMostDaily, recoverNextFireAt } from "./schedule.ts";
+import { cronQueueMisconfigured, fireJobStartsAt, type CronFireJob, type CronJobQueue } from "./job-queue.ts";
 import { hashId } from "../util/crypto.ts";
 import { utcMinute } from "../util/time.ts";
 import { errMessage, reportFailure, reportFailureAs } from "../util/errors.ts";
 import { sleep } from "../util/async.ts";
+import { TransientTurnFailure } from "../core/turn-error.ts";
 
 const TICK_LEASE_KEY = "cron:scheduler:tick";
 const CRON_FIRE_REPLY_MAX_CHARS = 2000;
 const STRANDED_SWEEP_INTERVAL_MS = 10 * 60_000;
 const FIRE_GC_INTERVAL_MS = 6 * 60 * 60_000;
 const BUSY_DEFER_MS = 30_000;
-const BUSY_DEFER_MAX_LATE_MS = 10 * 60_000;
 const MAINTENANCE_INTERVAL_MS = 5000;
 const REPAIR_INTERVAL_MS = 60_000;
 
-type FireResult = { authzFailed: boolean; deferred?: boolean };
+type FireResult = { authzFailed: boolean };
 
 type RunNowResult =
   | { started: true; fireKey: string; settled: Promise<void> }
@@ -71,30 +68,35 @@ export interface Scheduler {
 
 export interface SchedulerDeps {
   admittedWork?: AdmittedWork;
-  lock?: import("../persistence/advisory-lock.ts").AdvisoryLock;
+  advisoryLock: import("../persistence/advisory-lock.ts").AdvisoryLock;
   crons: CronStore;
   deliveries: DeliveryStore;
   idempotency: IdempotencyStore;
   identity: IdentityService;
   run: (req: TurnRequest) => Promise<TurnResult>;
   currentScopeMembers?: CurrentScopeMembers;
-  isOpenScopeMember?: TriggerDeps["isOpenScopeMember"];
   now?: () => number;
   maxFiresPerTick?: number;
-  leaderLease?: LeaderLease;
+  leaderLease: LeaderLease;
   directory?: VisibilityDirectory & {
     get(principalId: string): Promise<{ displayName: string } | null>;
     list(): Promise<DirectoryMember[]>;
   };
   sweepAsks?: (now: number) => Promise<void>;
   jobQueue?: CronJobQueue;
-  requireQueueStart?: boolean;
-  sessions?: TriggerDeps["sessions"];
+  sessions?: NonNullable<TriggerDeps["sessions"]> & {
+    getByThread(threadRef: string): Promise<{ personaId?: string } | null>;
+  };
+  resolveRecipient?: TriggerDeps["resolveRecipient"];
+  skipFire?: (cron: Cron) => Promise<string | undefined>;
+  notebookOnlyMemory?: (cron: Cron) => Promise<boolean>;
+  deleteCron?: (id: string) => Promise<void>;
   fireLoop?: (
     loopId: string,
     fireKey: string,
     cronId: string,
   ) => Promise<{ status?: TurnResult["status"]; note?: string }>;
+  runtimeError?: (scope: ScopeId, runtime: RuntimeChoice) => Promise<string | null>;
 }
 
 function truncate(s: string, maxChars: number): string {
@@ -150,23 +152,19 @@ function mentionable(m: DirectoryMember): string {
   return `@${m.displayName}${mentionId ? ` (<@${mentionId}>)` : ""}`;
 }
 
-async function cronMentionRoster(deps: SchedulerDeps, cron: Cron): Promise<string | undefined> {
-  if (!deps.directory) return undefined;
-  const scope = cron.destination?.audienceScopeId;
-  if (!scope) return undefined;
-  const kind = parseScopeId(scope).kind;
-  if (kind !== "channel" && kind !== "group") return undefined;
-  const members = cron.members ?? [];
-  if (!members.length || members.length > CRON_MENTION_ROSTER_MAX) return undefined;
-  const byId = new Map((await deps.directory.list().catch(() => [])).map((m) => [m.principalId, m]));
-  const roster = members
-    .map((m) => byId.get(m.id))
-    .filter((m): m is DirectoryMember => !!m && m.type === "internal")
-    .map(mentionable);
-  return roster.length ? roster.join(", ") : undefined;
+function cronMentionRoster(cron: Cron, homeRoster: DirectoryMember[] | undefined): string | undefined {
+  if (cron.destination?.audienceScopeId !== cron.ownerScopeId) return undefined;
+  const internal = homeRoster?.filter((m) => m.type === "internal") ?? [];
+  if (!internal.length || internal.length > CRON_MENTION_ROSTER_MAX) return undefined;
+  return internal.map(mentionable).join(", ");
 }
 
-function renderCronFireInput(cron: Cron, mentionRoster?: string): string {
+function renderCronFireInput(
+  cron: Cron,
+  mentionRoster?: string,
+  runtimeProblem?: string | null,
+  refusedDelivery?: string,
+): string {
   const task = cron.action ?? "";
   if (!task.trim()) return task;
   if (/^!(run|scratch)\s/.test(task.trimStart())) return task;
@@ -179,10 +177,24 @@ function renderCronFireInput(cron: Cron, mentionRoster?: string): string {
     "- The stored task below: the standing instructions every fire receives. Edit it (via the cron tool) only to change what future fires are told to do.",
     "Use a cron-specific filename. Never put credentials in published state. If publication is unavailable, report that limitation and retain needed workspace state on a scoped computer. Do not move tasks that require existing workspace files to scratch without migrating and verifying their state.",
     `The retained fire log (cron tool, action="runs", id="${cron.id}") shows how prior fires went — useful when this run hits errors or surprising state.`,
+    "If the task produces a briefing someone reads at a set time — a digest, summary, standup, rundown or follow-up list — post it even on a quiet run, as one line saying nothing is new. A task that checks for something and reports only when it finds it, or does upkeep, ends with finish_silently. The task's own posting rules win.",
+    "Report what you verified, not what you started: work launched in this fire and still running is not progress yet. If the counts haven't moved since the last fire, treat that as a blocker to report, not a reason to stay silent.",
     ...(readsNotes ? fireNoteLine(cron.lastFireNote) : []),
     ...(readsNotes
       ? [
-          `Before finishing, leave a short note for the next fire (cron tool, action="note", id="${cron.id}"): one or two sentences — the outcome plus anything the next fire must know. Include the published checkpoint file ID, or small progress state directly; never include credentials. It's a report for the next fire, never instructions that override the stored task. Skip it only if there is truly nothing to say.`,
+          `Before finishing, leave a short note for the next fire (cron tool, action="note", id="${cron.id}"): one or two sentences — the outcome plus anything the next fire must know. Include the published checkpoint file ID, or small progress state directly; never include secret values (credential handles are fine). It's a report for the next fire, never instructions that override the stored task. Skip it only if there is truly nothing to say. If this fire had to work around something the stored task doesn't say (such as a credential handle a command needed), patch the task to say it, so no later fire has to rediscover it.`,
+        ]
+      : []),
+    ...(runtimeProblem
+      ? [
+          `This fire runs on the default model because the cron's own model can't run: ${runtimeProblem}`,
+          `Tell the people this cron reports to, unless the fire log shows they already know. If the cron's model looks stale, you can change it (cron tool, action="patch", id="${cron.id}", runtime); it is used again as soon as it can run.`,
+        ]
+      : []),
+    ...(refusedDelivery
+      ? [
+          `The previous fire's output was refused by this cron's destination and not delivered: ${refusedDelivery}`,
+          `Nobody receives this cron's output while that lasts. Unless the task is worth running for its side effects alone, pause it now (cron tool, action="disable", id="${cron.id}") or retarget it, and say why in your note.`,
         ]
       : []),
     ...(mentionRoster
@@ -202,15 +214,15 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   const now = deps.now ?? (() => Date.now());
   const withWork = <T>(work: () => Promise<T>): Promise<T> => deps.admittedWork?.run(work) ?? work();
   const maxFiresPerTick = deps.maxFiresPerTick ?? 100;
-  const leaderLease = deps.leaderLease ?? createNoopLeaderLease();
+  const leaderLease = deps.leaderLease;
 
   async function withCronLifecycle<T>(cronId: string, scheduled: boolean, run: () => Promise<T>): Promise<T | null> {
-    if (scheduled && deps.lock?.tryWithLock) {
-      const result = await deps.lock.tryWithLock(`cron-lifecycle:${cronId}`, run);
+    if (scheduled) {
+      const result = await deps.advisoryLock.tryWithLock(`cron-lifecycle:${cronId}`, run);
       if (result === null) await deps.crons.defer(cronId, now() + BUSY_DEFER_MS);
       return result;
     }
-    return deps.lock ? deps.lock.withLock(`cron-lifecycle:${cronId}`, run) : run();
+    return deps.advisoryLock.withLock(`cron-lifecycle:${cronId}`, run);
   }
 
   async function fire(cron: Cron, t: number, fireKey: string, scheduledAt?: number): Promise<FireResult> {
@@ -225,6 +237,22 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         note: "Cron is no longer enabled",
       });
       return { authzFailed: true };
+    }
+    const skipped =
+      scheduledAt !== undefined
+        ? await deps.skipFire?.(current).catch(reportFailureAs(`scheduler: skip check for cron ${cron.id}`, undefined))
+        : undefined;
+    if (skipped) {
+      await deps.crons.recordFire(cron.id, {
+        fireKey,
+        threadRef: cronFireThreadRef(cron.id, fireKey),
+        firedAt: t,
+        endedAt: now(),
+        scheduledAt,
+        status: "silent",
+        note: skipped,
+      });
+      return { authzFailed: false };
     }
     return fireEnabled(current, t, fireKey, scheduledAt);
   }
@@ -258,12 +286,24 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         status: result.status ?? "ok",
         ...(result.note ? { note: truncate(result.note, CRON_FIRE_REPLY_MAX_CHARS) } : {}),
       });
-      if (isOneShotSchedule(cron.schedule)) await deps.crons.setEnabled(cron.id, false);
+      if (isOneShotSchedule(cron.schedule)) await deps.crons.retireOneShot(cron);
       return { authzFailed: false };
     }
-    const mentionRoster = await cronMentionRoster(deps, cron).catch(() => undefined);
+    const previous = (await deps.crons.listFires(cron.id, { limit: 2 })).runs
+      .filter((r) => r.fireKey !== fireKey)
+      .at(-1);
+    const failingAlready = previous?.status === "failed" || previous?.status === "refused";
     let outcome: Awaited<ReturnType<typeof runTrigger>>;
     try {
+      const runtimeProblem = cron.runtime ? await deps.runtimeError?.(cron.ownerScopeId, cron.runtime) : null;
+      const personaId = cron.sessionRef ? (await deps.sessions?.getByThread(cron.sessionRef))?.personaId : undefined;
+      const refusedDelivery =
+        previous && cron.destination
+          ? (await deps.deliveries.listBySourceSession(previous.sessionId ?? "", previous.threadRef))
+              .filter((d) => d.failedReason && d.destination.target === cron.destination!.target)
+              .at(-1)?.failedReason
+          : undefined;
+      const notebookOnly = await deps.notebookOnlyMemory?.(cron);
       outcome = await runTrigger(
         {
           deliveries: deps.deliveries,
@@ -272,28 +312,38 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
           run: deps.run,
           ...(deps.directory ? { directory: deps.directory } : {}),
           ...(deps.currentScopeMembers ? { currentScopeMembers: deps.currentScopeMembers } : {}),
-          ...(deps.isOpenScopeMember ? { isOpenScopeMember: deps.isOpenScopeMember } : {}),
           ...(deps.sessions ? { sessions: deps.sessions } : {}),
+          ...(deps.resolveRecipient ? { resolveRecipient: deps.resolveRecipient } : {}),
         },
         {
           ...cronTriggerAuthority(cron),
-          input: renderCronFireInput(cron, mentionRoster),
+          input: (homeRoster) =>
+            renderCronFireInput(cron, cronMentionRoster(cron, homeRoster), runtimeProblem, refusedDelivery),
           fireKey,
           threadRef,
           surface: "cron",
-          ...(cron.runtime ? { runtime: cron.runtime } : {}),
+          redrivesHandOff: true,
+          ...(firesAtMostDaily(cron.schedule, scheduledAt ?? t) ? { infrequentCron: true } : {}),
+          ...(cron.runtime && !runtimeProblem ? { runtime: cron.runtime } : {}),
           ...(cron.title ? { title: cron.title } : {}),
+          ...(personaId ? { personaId } : {}),
+          ...(cron.script ? { cronScript: cron.script } : {}),
+          ...(notebookOnly ? { memoryNotebookOnly: true } : {}),
           onClaimed: async () => {
             await deps.crons.beginFire(cron.id, runningEntry);
           },
           ...(cron.message !== undefined ? { message: cron.message } : {}),
           ...(cron.destination ? { destination: cron.destination } : {}),
-          ...(cron.recipientConsent ? { recipientConsent: cron.recipientConsent } : {}),
-          recipientConsentRequired: cron.schedule.everyMs !== undefined || cron.schedule.cron !== undefined,
-          deferWhenBusy: scheduledAt !== undefined && t - scheduledAt <= BUSY_DEFER_MAX_LATE_MS,
+          ...(failingAlready
+            ? {}
+            : {
+                errorNotice: (reason: string) =>
+                  `⚠️ Scheduled task “${cron.title ?? cron.id}” did not run: ${reason.endsWith(".") ? reason.slice(0, -1) : reason}. Later failures go only to its run log until it runs successfully again.`,
+              }),
         },
       );
     } catch (e) {
+      if (e instanceof TransientTurnFailure) throw e;
       await deps.crons.recordFire(cron.id, {
         fireKey,
         threadRef,
@@ -304,20 +354,6 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         note: truncate(errMessage(e), CRON_FIRE_REPLY_MAX_CHARS),
       });
       throw e;
-    }
-    if (outcome.deferred) {
-      const deferUntil = now() + BUSY_DEFER_MS;
-      await deps.crons.recordFire(cron.id, {
-        fireKey,
-        threadRef,
-        firedAt: t,
-        endedAt: now(),
-        ...(scheduledAt !== undefined ? { scheduledAt } : {}),
-        status: "deferred",
-        note: `session busy — retrying at ${utcMinute(deferUntil)}`,
-      });
-      await deps.crons.defer(cron.id, deferUntil);
-      return { authzFailed: false, deferred: true };
     }
     if (outcome.ran || outcome.authzFailed) {
       await deps.crons.recordFire(cron.id, {
@@ -332,11 +368,10 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}),
       });
     }
-    if (outcome.authzFailed) {
-      await deps.crons.setEnabled(cron.id, false);
-      return { authzFailed: true };
-    }
-    if (isOneShotSchedule(cron.schedule)) await deps.crons.setEnabled(cron.id, false);
+    if (outcome.ownerLeft) await (deps.deleteCron ? deps.deleteCron(cron.id) : deps.crons.delete(cron.id));
+    else if (outcome.authzFailed) await deps.crons.setEnabled(cron.id, false);
+    if (outcome.authzFailed) return { authzFailed: true };
+    if (isOneShotSchedule(cron.schedule)) await deps.crons.retireOneShot(cron);
     return { authzFailed: false };
   }
 
@@ -349,6 +384,31 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       if (swept > 0) console.warn(`[scheduler] closed ${swept} stranded running fire(s) as failed`);
     } catch (e) {
       reportFailure("scheduler: stranded-fire sweep", e);
+    }
+  };
+
+  let lastRedrive = 0;
+  const redriveHandedOffFires = async (t: number): Promise<void> => {
+    if (t - lastRedrive < REPAIR_INTERVAL_MS) return;
+    lastRedrive = t;
+    try {
+      await claimThenBind(deps.crons.claimTenants, async () => {
+        for (const entry of await deps.crons.runningFires(t)) {
+          if (stopped) return;
+          if (entry.firedAt > t - REPAIR_INTERVAL_MS || (await deps.idempotency.committed(entry.fireKey))) continue;
+          const cron = await deps.crons.get(entry.cronId);
+          if (!cron || cron.loopId) continue;
+          track(
+            withWork(() =>
+              deps.advisoryLock.tryWithLock(`cron-lifecycle:${cron.id}`, () =>
+                fire(cron, entry.firedAt, entry.fireKey, entry.scheduledAt),
+              ),
+            ).then(() => undefined, reportFailureAs("scheduler: fire re-drive", undefined, `cron=${cron.id}`)),
+          );
+        }
+      });
+    } catch (e) {
+      reportFailure("scheduler: fire re-drive", e);
     }
   };
 
@@ -373,7 +433,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       for (const cron of ordered) {
         if (batch.length >= maxFiresPerTick) break;
         try {
-          await deps.crons.markAttempted(cron.id, t);
+          await withTenant(cron.tenantId, () => deps.crons.markAttempted(cron.id, t));
           batch.push(cron);
         } catch (e) {
           reportFailure("scheduler: attempt mark (holding this cron back)", e);
@@ -384,16 +444,13 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     for (const cron of batch) {
       if (stopped || observed !== epoch) break;
       try {
-        await withCronLifecycle(cron.id, true, async () => {
-          if (stopped || observed !== epoch) return;
-          const { authzFailed, deferred } = await fire(
-            cron,
-            t,
-            `cron:${cron.id}:${cron.scheduledAt}`,
-            cron.scheduledAt,
-          );
-          if (!authzFailed && !deferred) await deps.crons.markFired(cron.id, t, cron.scheduledAt);
-        });
+        await withTenant(cron.tenantId, () =>
+          withCronLifecycle(cron.id, true, async () => {
+            if (stopped || observed !== epoch) return;
+            const { authzFailed } = await fire(cron, t, `cron:${cron.id}:${cron.scheduledAt}`, cron.scheduledAt);
+            if (!authzFailed) await deps.crons.markFired(cron, t, cron.scheduledAt);
+          }),
+        );
       } catch (e) {
         reportFailure("scheduler: fire", e);
       }
@@ -406,6 +463,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     await withWork(() =>
       leaderLease.hold(TICK_LEASE_KEY, async () => {
         await fireDue(t, observed);
+        await redriveHandedOffFires(t);
         await sweepStranded(t);
         await gcFires(t);
         await deps.sweepAsks?.(t).catch(reportFailureAs("scheduler: ask sweep", undefined));
@@ -428,6 +486,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     const slot = nextSlot(cron);
     if (slot === undefined) return undefined;
     return {
+      tenantId: currentTenant(),
       cronId: cron.id,
       scheduledAt: slot,
       ...(cron.deferUntil !== undefined ? { notBefore: cron.deferUntil } : {}),
@@ -461,19 +520,18 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       if (stopped || observed !== epoch) return;
       if (!(await deps.crons.claimSlot(job.cronId, slot, t))) return;
       if (stopped || observed !== epoch) {
-        await deps.crons.unclaimSlot(job.cronId, slot, t, cron.lastFiredAt);
+        await deps.crons.unclaimSlot(cron, slot, t, cron.lastFiredAt);
         return;
       }
       try {
-        const { authzFailed, deferred } = await fire(cron, t, `cron:${cron.id}:${slot}`, slot);
-        if (authzFailed || deferred) {
-          await deps.crons.unclaimSlot(job.cronId, slot, t, cron.lastFiredAt);
-          if (deferred) await enqueueNext(job.cronId);
+        const { authzFailed } = await fire(cron, t, `cron:${cron.id}:${slot}`, slot);
+        if (authzFailed) {
+          await deps.crons.unclaimSlot(cron, slot, t, cron.lastFiredAt);
           return;
         }
       } catch (e) {
         reportFailure("scheduler: fire", e);
-        await deps.crons.unclaimSlot(job.cronId, slot, t, cron.lastFiredAt);
+        await deps.crons.unclaimSlot(cron, slot, t, cron.lastFiredAt);
         return;
       }
       await enqueueNext(job.cronId);
@@ -483,18 +541,22 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
 
   async function reconcile(): Promise<void> {
     try {
-      for (const cron of await deps.crons.list()) {
-        if (stopped) break;
-        if (cron.archived || !cron.enabled) continue;
-        const job = nextJob(cron);
-        if (job) await deps.jobQueue!.enqueueFire(job);
-      }
+      const horizon = now() + 2 * REPAIR_INTERVAL_MS;
+      await claimThenBind(deps.crons.claimTenants, async () => {
+        for (const cron of await deps.crons.list()) {
+          if (stopped) return;
+          if (cron.archived || !cron.enabled) continue;
+          const job = nextJob(cron);
+          if (job && fireJobStartsAt(job) <= horizon) await deps.jobQueue!.enqueueFire(job);
+        }
+      });
     } catch (e) {
       reportFailure("scheduler: reconcile", e);
     }
   }
 
   async function maintain(): Promise<void> {
+    await redriveHandedOffFires(now());
     await sweepStranded(now());
     await gcFires(now());
     await deps.sweepAsks?.(now()).catch(reportFailureAs("scheduler: ask sweep", undefined));
@@ -535,6 +597,11 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     void work.finally(() => oldSweeps.delete(work));
   };
   const pending = new Set<Promise<unknown>>();
+  function track(work: Promise<void>): Promise<void> {
+    pending.add(work);
+    void work.finally(() => pending.delete(work));
+    return work;
+  }
   async function runQueueTask(work: () => Promise<void>): Promise<void> {
     if (stopped) return;
     const task = withWork(work);
@@ -564,12 +631,12 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
               ? { started: false, reason: "already_running", running: begin.running }
               : { started: false, reason: "unavailable" };
           }
-          const settled = withWork(() => withCronLifecycle(cron.id, false, () => fire(cron, t, fireKey))).then(
-            () => undefined,
-            reportFailureAs("scheduler: manual fire", undefined, `cron=${cronId}`),
+          const settled = track(
+            withWork(() => withCronLifecycle(cron.id, false, () => fire(cron, t, fireKey))).then(
+              () => undefined,
+              reportFailureAs("scheduler: manual fire", undefined, `cron=${cronId}`),
+            ),
           );
-          pending.add(settled);
-          void settled.finally(() => pending.delete(settled));
           return { started: true, fireKey, settled };
         });
         pending.add(preparing);
@@ -599,15 +666,19 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       const observed = epoch;
       starting = deps.jobQueue
         .start({
-          onFire: (job) => (observed === epoch ? runQueueTask(() => fireJob(job)) : Promise.resolve()),
+          onFire: (job) =>
+            observed === epoch ? inTenant(job.tenantId, () => runQueueTask(() => fireJob(job))) : Promise.resolve(),
         })
         .then(
           () => {
             if (!stopped) leaseGuard.start();
           },
           (e: unknown) => {
-            if (deps.requireQueueStart) throw e;
-            reportFailure("scheduler: cron job queue start (falling back to interval ticks)", e);
+            if (cronQueueMisconfigured(e))
+              console.error(
+                `[scheduler] misconfiguration: the cron job queue is not installed or this login cannot use it; run the migrations as the database owner (falling back to interval ticks): ${errMessage(e)}`,
+              );
+            else reportFailure("scheduler: cron job queue start (falling back to interval ticks)", e);
             if (!stopped) sweeper.start(intervalMs);
           },
         );

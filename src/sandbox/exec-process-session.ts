@@ -24,6 +24,13 @@ export interface ExecProcessSessions {
   listProcesses(handle: SandboxHandle): Promise<ProcessSession[]>;
 }
 
+export class ProcessSessionGoneError extends Error {
+  constructor(processId: string) {
+    super(`no such process session: ${processId}`);
+    this.name = "ProcessSessionGoneError";
+  }
+}
+
 const PROC_BASE = "${HOME:-/root}/.agent-proc";
 export const processSessionDir = (processId: string): string => `${PROC_BASE}/${processId}`;
 const REBOOT_RC = 137;
@@ -68,7 +75,7 @@ export function redactCommand(command: string, env?: Record<string, string>): st
   );
   return redactPipedIntoWithToken(flagsRedacted)
     .replace(
-      /(export\s+\w*(?:PASS|PASSWORD|SECRET|TOKEN|KEY|IDENTIFIER|CREDENTIAL|PROXY_USER)\w*=')[^']*'/gi,
+      /(export\s+(?=\w*(?:PASS|PASSWORD|SECRET|TOKEN|KEY|IDENTIFIER|CREDENTIAL|PROXY_USER))\w+=')[^']*'/gi,
       "$1<redacted>'",
     )
     .slice(0, 500);
@@ -122,18 +129,19 @@ export function createExecProcessSessions(io: ExecProcessIo): ExecProcessSession
         `  if [ -f "$P/code" ] || [ "$sz" -gt "$cur" ]; then break; fi`,
         `  sleep 0.1; i=$((i+1))`,
         `done`,
+        `if [ -f "$P/code" ]; then st="exited:$(cat "$P/code")"; else st=running; fi`,
         `sz=$(wc -c < "$P/out" 2>/dev/null || echo 0)`,
         `end=$((cur+${maxBytes})); if [ "$end" -gt "$sz" ]; then end=$sz; fi`,
         `n=$((end-cur)); if [ "$n" -lt 0 ]; then n=0; fi`,
         `echo "CURSOR=$end"`,
-        `if [ -f "$P/code" ]; then echo "STATUS=exited:$(cat "$P/code")"; else echo "STATUS=running"; fi`,
+        `echo "STATUS=$st"`,
         `echo "DATA="`,
         `if [ "$n" -gt 0 ]; then tail -c +$((cur+1)) "$P/out" | head -c "$n" | base64 | tr -d '\\n'; fi`,
         `echo ""`,
       ].join("\n");
       const r = await io.run(handle, script, { timeoutMs: waitMs + 20_000 });
       const out = r.stdout;
-      if (/MISSING=1/.test(out)) throw new Error(`no such process session: ${processId}`);
+      if (/MISSING=1/.test(out)) throw new ProcessSessionGoneError(processId);
       const cur = /CURSOR=(\d+)/.exec(out);
       const st = /STATUS=(running|exited:-?\d+)/.exec(out);
       const dataIdx = out.indexOf("DATA=");

@@ -1,4 +1,4 @@
-import { getRuntimeConfig } from "./runtime-config-store.ts";
+import { getRuntimeConfig } from "./runtime-config-cache.ts";
 import type { Api, Model } from "@earendil-works/pi-ai";
 
 export type ModelMetadata = Pick<
@@ -8,7 +8,7 @@ export type ModelMetadata = Pick<
   label: string;
   buttonLabel: string;
   fastMode: boolean;
-  effortLevelsByHarness?: Record<string, string[]>;
+  effortLevels?: string[];
 };
 
 export function getBaseModel(id: string, metadata?: ModelMetadata): Model<Api> {

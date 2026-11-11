@@ -8,12 +8,18 @@ import type { RecipientResolution } from "../directory/directory-store.ts";
 export const SHARED_SKILL_TRIGGER_REFUSAL =
   "a skill in a shared scope can only be changed by a person, not an automated trigger";
 
-export function triggerBlocksSharedSkill(homeScope: ScopeId, liveActor: boolean): boolean {
-  return isSharedScope(homeScope) && !liveActor;
+export function isMultiMemberSkillScope(scope: ScopeId): boolean {
+  return isSharedScope(scope) || parseScopeId(scope).kind === "team";
 }
 
-export function livePersonCapability(c: { liveActor?: boolean; liveAuthor?: boolean } | undefined): boolean {
-  return c?.liveAuthor === true || c?.liveActor === true;
+export function triggerBlocksSharedSkill(homeScope: ScopeId, liveActor: boolean): boolean {
+  return isMultiMemberSkillScope(homeScope) && !liveActor;
+}
+
+export function livePersonCapability(
+  c: { liveActor?: boolean; liveAuthor?: boolean; botActor?: boolean } | undefined,
+): boolean {
+  return c?.botActor !== true && (c?.liveAuthor === true || c?.liveActor === true);
 }
 
 export const ARTIFACT_TYPES = ["file", "skill", "deploy", "cron"] as const;
@@ -83,6 +89,7 @@ export interface ShareArtifactRequest {
   email?: string;
   permission?: Permission;
   move?: boolean;
+  notify?: boolean;
 }
 
 export type ShareArtifactResult =

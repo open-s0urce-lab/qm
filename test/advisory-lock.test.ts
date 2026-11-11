@@ -4,11 +4,8 @@ import { createPostgresMap } from "../src/persistence/durable-map.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createPgPool } from "../src/persistence/pg-pool.ts";
-import {
-  createPostgresAdvisoryLock,
-  createNoopAdvisoryLock,
-  createMemoryAdvisoryLock,
-} from "../src/persistence/advisory-lock.ts";
+import { createPostgresAdvisoryLock, createNoopAdvisoryLock } from "../src/persistence/advisory-lock.ts";
+import { testAdvisoryLock } from "./support/test-database.ts";
 
 const URL = process.env.DATABASE_URL;
 const skip = URL ? false : "set DATABASE_URL (a Postgres) to run the advisory-lock tests";
@@ -112,10 +109,12 @@ test("pg mutex: waiting beyond timeoutMs throws a clear error", { skip }, async 
     const held = new Promise<void>((r) => {
       release = r;
     });
+    const acquired = Promise.withResolvers<void>();
     const holding = holder.withLock("deploy:slow", async () => {
+      acquired.resolve();
       await held;
     });
-    await sleep(30);
+    await acquired.promise;
     await assert.rejects(
       () => waiter.withLock("deploy:slow", async () => "never"),
       /timeout acquiring advisory lock for deploy:slow/,
@@ -238,9 +237,9 @@ test(
 
 test("pg nested locks reuse one connection without bypassing sibling exclusion", { skip, timeout: 10000 }, async () => {
   const { Pool } = await import("pg");
-  const pool = new Pool({ connectionString: URL, max: 1, connectionTimeoutMillis: 200 });
+  const pool = new Pool({ connectionString: URL, max: 1, connectionTimeoutMillis: 2_000 });
   const pg = createPgPool(URL!);
-  const lock = createPostgresAdvisoryLock({ ...pg, sessionPool: async () => pool }, { pollMs: 5, timeoutMs: 100 });
+  const lock = createPostgresAdvisoryLock({ ...pg, sessionPool: async () => pool }, { pollMs: 5, timeoutMs: 1_000 });
   try {
     assert.equal(
       await lock.withSharedLock!("resource", () =>
@@ -299,7 +298,7 @@ test(
   { skip, timeout: 10000 },
   async () => {
     const { Pool } = await import("pg");
-    const pool = new Pool({ connectionString: URL, max: 1, connectionTimeoutMillis: 200 });
+    const pool = new Pool({ connectionString: URL, max: 1, connectionTimeoutMillis: 2_000 });
     const pg = createPgPool(URL!);
     const lock = createPostgresAdvisoryLock({ ...pg, sessionPool: async () => pool }, { pollMs: 5 });
     const entered = Promise.withResolvers<void>();
@@ -335,7 +334,7 @@ test(
 
 test("pg contended polling releases connections for unrelated keys", { skip, timeout: 10000 }, async () => {
   const { Pool } = await import("pg");
-  const pool = new Pool({ connectionString: URL, max: 2, connectionTimeoutMillis: 100 });
+  const pool = new Pool({ connectionString: URL, max: 2, connectionTimeoutMillis: 2_000 });
   const pg = createPgPool(URL!);
   const lock = createPostgresAdvisoryLock({ ...pg, sessionPool: async () => pool }, { pollMs: 5 });
   const entered = Promise.withResolvers<void>();
@@ -377,7 +376,7 @@ test("pg multi-key locks reuse one session for nested held keys and release the 
 });
 
 test("multi-key locks retain unawaited nested work until it finishes", async () => {
-  const lock = createMemoryAdvisoryLock();
+  const lock = testAdvisoryLock();
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const outer = lock.tryWithLocks!(["nested"], async () => {

@@ -1,5 +1,5 @@
 import type { ScopeId } from "../types.ts";
-import { createTimestampedEventSink } from "./scoped-event-sink.ts";
+import type { Tenant } from "../tenants/context.ts";
 
 export interface CredentialUsageSample {
   ts: number;
@@ -30,34 +30,10 @@ interface CredentialUsageSummary {
 }
 
 export interface CredentialUsageSink {
-  record(s: Omit<CredentialUsageSample, "ts">): void;
-  list(opts?: CredentialUsageQuery): Promise<CredentialUsageSample[]>;
-  summary(slugs: readonly string[]): Promise<CredentialUsageSummary[]>;
+  record(t: Tenant, s: Omit<CredentialUsageSample, "ts">): void;
+  list(t: Tenant, opts?: CredentialUsageQuery): Promise<CredentialUsageSample[]>;
+  summary(t: Tenant, slugs: readonly string[]): Promise<CredentialUsageSummary[]>;
+  admitDailyCall(t: Tenant, slug: string, cap: number): Promise<boolean>;
 }
 
-export function createCredentialUsageSink(): CredentialUsageSink {
-  const sink = createTimestampedEventSink<CredentialUsageSample>({
-    max: 10000,
-    defaultLimit: CREDENTIAL_USAGE_WINDOW,
-    equalityFields: ["slug"],
-  });
-  return {
-    ...sink,
-    async summary(slugs) {
-      return Promise.all(
-        [...new Set(slugs)].map(async (slug) => {
-          const recent = await sink.list({ slug, limit: CREDENTIAL_USAGE_WINDOW });
-          const successful = recent.filter((event) => event.status === "ok");
-          return {
-            slug,
-            usageCount: successful.length,
-            usageTruncated: recent.length === CREDENTIAL_USAGE_WINDOW,
-            usageSince: successful.length ? Math.min(...successful.map((event) => event.ts)) : null,
-            lastUsedAt: successful.length ? Math.max(...successful.map((event) => event.ts)) : null,
-            recentUsagePrincipals: [...new Set(successful.map((event) => event.principalId))].slice(0, 12),
-          };
-        }),
-      );
-    },
-  };
-}
+export const utcDayStart = (ms: number): number => ms - (ms % 86_400_000);

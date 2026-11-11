@@ -1,5 +1,6 @@
 import type { App } from "../../app.ts";
-import { parseScopeId, type Cron, type Delivery, type Session } from "../../../types.ts";
+import { parseScopeId, type Delivery, type Session } from "../../../types.ts";
+import type { Cron } from "../../../triggers/types.ts";
 import type { SessionSummary } from "../../../sessions/session-store.ts";
 import { parseWakeFireKey, wakeTriggerLabel } from "../../../triggers/provenance.ts";
 
@@ -99,7 +100,7 @@ function wakeSessionLabel(trigger: string, monologue?: boolean): string {
   }
 }
 
-export async function cronWakeOrigin(
+async function cronWakeOrigin(
   app: App,
   parsed: AdminWakeRef,
   requestedScope: string,
@@ -117,6 +118,18 @@ export async function cronWakeOrigin(
     ...(parsed.monologue ? { monologue: true } : {}),
     cron: orgWide || cron?.ownerScopeId === sourceScope ? adminCron(cron) : null,
   };
+}
+
+export async function cronOrigins(app: App, refs: readonly (string | undefined)[]): Promise<Map<string, Cron>> {
+  const ids = [
+    ...new Set(
+      refs.flatMap((ref) => {
+        const wake = parseSessionWakeRef(ref);
+        return wake?.trigger === "cron" ? [wake.sourceId] : [];
+      }),
+    ),
+  ];
+  return new Map((await app.listCrons(ids)).map((cron) => [cron.id, cron]));
 }
 
 export async function sessionOrigin(
@@ -143,13 +156,14 @@ export async function deliveryOrigin(
   app: App,
   delivery: Delivery,
   requestedScope: string,
+  cronLookup?: Map<string, Cron>,
 ): Promise<AdminOrigin | null> {
   const provenance = delivery.provenance;
   const parsed = parseWakeFireKey(provenance?.fireKey ?? delivery.idempotencyKey);
   const trigger = parsed?.trigger ?? provenance?.trigger;
   if (!trigger || trigger === "conversation") return null;
   if (trigger === "cron" && parsed?.trigger === "cron")
-    return cronWakeOrigin(app, parsed, requestedScope, requestedScope);
+    return cronWakeOrigin(app, parsed, requestedScope, requestedScope, cronLookup);
   return {
     kind: "background_wake",
     label: wakeTriggerLabel(trigger),

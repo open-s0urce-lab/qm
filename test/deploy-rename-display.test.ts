@@ -11,11 +11,15 @@ import { createDeployService } from "../src/deploy/deploy-service.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
 import { scopeId } from "../src/types.ts";
 import { mintSignedPayload } from "../src/auth/signed-token.ts";
+import { singleProcessDeps } from "./support/single-process.ts";
+import { testDeployBackings, testDatabaseUrl } from "./support/test-database.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
 
 function svc() {
-  const deployStore = createDeployStore();
-  const acl = createAclStore();
+  const deployStore = createDeployStore(testDeployBackings());
+  const acl = createAclStore(createPostgresGrantStore(testDatabaseUrl()));
   const deploy = createDeployService({
+    ...singleProcessDeps(),
     deployStore,
     provider: {
       profile: { managedScaleToZero: false },
@@ -64,7 +68,9 @@ test("setDeploymentDisplayName sets the label, then clears it (independent of th
 
 test("HTTP: the /name (slug) route does not shadow /display-name", async () => {
   const s = svc();
-  const app = createApp({ deploy: s.deploy } as unknown as Parameters<typeof createApp>[0]);
+  const app = createApp({
+    deploy: s.deploy,
+  } as unknown as Parameters<typeof createApp>[0]);
   const identitySecret = "deployment-route-identity-secret";
   const server = createInsecureTestServer(app, {
     portalIdentitySecret: identitySecret,

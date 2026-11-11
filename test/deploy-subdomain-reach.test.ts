@@ -12,21 +12,25 @@ import { createDeployStore } from "../src/deploy/deploy-store.ts";
 import { createDeployService } from "../src/deploy/deploy-service.ts";
 import type { DeployEndpoint, DeployProvider } from "../src/deploy/deploy-provider.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
-import { createDirectoryStore } from "../src/directory/directory-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
-import { createMemorySessionStore } from "../src/sessions/memory-session-store.ts";
 import { scopeId } from "../src/types.ts";
 import { verifyPortalIdentity, PORTAL_IDENTITY_HEADER } from "../src/auth/portal-identity.ts";
 import { viewerIdentityKey } from "../src/deploy/access-token.ts";
 import type { AuditEvent } from "../src/audit/audit-log.ts";
+import { singleProcessDeps } from "./support/single-process.ts";
+import { createPostgresDirectoryStore } from "../src/directory/postgres-directory-store.ts";
+import { createPostgresSessionStore } from "../src/sessions/postgres-session-store.ts";
+import { testDatabaseUrl, testDeployBackings, testMap } from "./support/test-database.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
 
 const audits: Array<(e: AuditEvent) => void> = [];
 const onceKeys = new Set<string>();
 const auditLog = {
-  record(e: AuditEvent) {
+  record(_t: unknown, e: AuditEvent) {
     for (const fn of audits) fn(e);
   },
-  async recordOnce(key: string, e: AuditEvent) {
+  async recordOnce(_t: unknown, key: string, e: AuditEvent) {
     if (onceKeys.has(key)) return;
     onceKeys.add(key);
     for (const fn of audits) fn(e);
@@ -50,12 +54,13 @@ function mintPortalSession(sub: string): string {
 }
 
 function serviceWithProvider(provider: DeployProvider) {
-  const deployStore = createDeployStore();
+  const deployStore = createDeployStore(testDeployBackings());
   const deploy = createDeployService({
+    ...singleProcessDeps(),
     deployStore,
     provider,
     auditLog,
-    acl: createAclStore(),
+    acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
     deployDir: mkdtempSync(join(tmpdir(), "seam-")),
   });
   return { deploy, deployStore };
@@ -65,7 +70,7 @@ test("reachDeployment: a provider's resolveEndpoint refreshes (and persists) the
   let applies = 0;
   let resolved: DeployEndpoint | null = null;
   const provider: DeployProvider = {
-    profile: { managedScaleToZero: true, inPlaceReconcile: true },
+    profile: { managedScaleToZero: true },
     apply: async () => {
       applies++;
       return { host: "stored", port: 443, tls: true };
@@ -97,7 +102,7 @@ test("reachDeployment: a provider's resolveEndpoint refreshes (and persists) the
 test("reachDeployment: a null resolveEndpoint re-applies the current version from source", async () => {
   let applies = 0;
   const provider: DeployProvider = {
-    profile: { managedScaleToZero: true, inPlaceReconcile: true },
+    profile: { managedScaleToZero: true },
     apply: async () => {
       applies++;
       return { host: `body-${applies}`, port: 443, tls: true };
@@ -138,8 +143,10 @@ test("reachDeployment: a provider without resolveEndpoint returns the frozen sto
 });
 
 function appServingUpstream(upstreamPort: number) {
-  const deployStore = createDeployStore();
+  const backings = testDeployBackings();
+  const deployStore = createDeployStore(backings);
   const deploy = createDeployService({
+    ...singleProcessDeps(),
     deployStore,
     provider: {
       profile: { managedScaleToZero: false },
@@ -147,15 +154,15 @@ function appServingUpstream(upstreamPort: number) {
       destroy: async () => {},
     },
     auditLog,
-    acl: createAclStore(),
+    acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
     deployDir: mkdtempSync(join(tmpdir(), "subdomain-")),
   });
   const app = createApp({
     deploy,
-    acl: createAclStore(),
-    directory: createDirectoryStore(),
-    sessions: createMemorySessionStore(),
-    identity: createIdentityService(),
+    acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
+    directory: createPostgresDirectoryStore(testDatabaseUrl()),
+    sessions: createPostgresSessionStore(backings.databaseUrl),
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
   } as unknown as Parameters<typeof createApp>[0]);
   return app;
 }
@@ -365,6 +372,7 @@ test("subdomain ingress: the gateway vouches for the verified viewer with a per-
   });
   const signingSecret = "s".repeat(64);
   const server = createServer(app, {
+    replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
     signingSecret,
     deployAppsDomain: "apps.example.com",
     deployGateSecret: "gate-secret",

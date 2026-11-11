@@ -1,5 +1,15 @@
-import { createPgPool, type PgPool, type PoolClient } from "./pg-pool.ts";
-import { pgTextSafe } from "../util/text.ts";
+import { randomUUID } from "node:crypto";
+import { perTenant } from "../tenants/cache.ts";
+import {
+  createPgPool,
+  withPgTransaction,
+  type PgMigrationDefinition,
+  type PgPool,
+  type PoolClient,
+} from "./pg-pool.ts";
+import { jsonbStringify } from "../util/text.ts";
+import { tenantTables, type TenantTable, type TenantTableOptions } from "../tenants/migrations.ts";
+import { claimFunction, claimRows, servingTenant, type ClaimedRow } from "../tenants/claim.ts";
 
 export interface DurableMapSelect<T, K extends Extract<keyof T, string>> {
   omit?: readonly K[];
@@ -13,174 +23,83 @@ export interface DurableMap<T> {
   all(): Promise<T[]>;
   entries(): Promise<Array<[string, T]>>;
   select<K extends Extract<keyof T, string> = never>(query: DurableMapSelect<T, K>): Promise<Array<Omit<T, K>>>;
+  selectEntries<K extends Extract<keyof T, string> = never>(
+    query: DurableMapSelect<T, K>,
+  ): Promise<Array<[string, Omit<T, K>]>>;
   get(id: string): Promise<T | null>;
   put(id: string, value: T): Promise<void>;
   putIfAbsent(id: string, value: T): Promise<T>;
-  insertIfAbsent?(id: string, value: T): Promise<boolean>;
+  insertIfAbsent(id: string, value: T): Promise<boolean>;
   merge(id: string, patch: Partial<T>): Promise<T | null>;
-  update?(id: string, fn: (value: T) => T): Promise<T | null>;
+  update(id: string, fn: (value: T) => T): Promise<T | null>;
   mutateMany(updates: readonly { id: string; apply: (value: T | null) => T }[]): Promise<T[]>;
-  deleteIf?(id: string, predicate: (value: T) => boolean): Promise<boolean>;
+  deleteIf(id: string, predicate: (value: T) => boolean): Promise<boolean>;
   delete(id: string): Promise<void>;
   take(id: string): Promise<T | null>;
-}
-
-/**
- * Serialize for a Postgres jsonb column. jsonb rejects two things a JS string
- * happily carries: NUL (\u0000) and unpaired surrogate halves — and qm's own
- * truncation helpers can manufacture the latter by slicing mid-emoji. The
- * memory map accepts those values, so production diverged from every
- * in-memory test. Sanitize at the serialization boundary: drop NULs and
- * replace lone surrogates with U+FFFD, recursively, only when a string
- * actually needs it.
- */
-function jsonbSafe(value: unknown): unknown {
-  if (typeof value === "string") return pgTextSafe(value);
-  if (Array.isArray(value)) return value.map(jsonbSafe);
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = Object.create(null);
-    for (const [k, v] of Object.entries(value)) out[pgTextSafe(k)] = jsonbSafe(v);
-    return out;
-  }
-  return value;
-}
-
-export function jsonbStringify(value: unknown): string {
-  return JSON.stringify(jsonbSafe(value));
-}
-
-function fieldText(value: unknown): string | null {
-  if (value == null) return null;
-  return typeof value === "string" ? value : JSON.stringify(value);
-}
-
-function isAscii(text: string): boolean {
-  for (const ch of text) if (ch.codePointAt(0)! > 0x7f) return false;
-  return true;
-}
-
-export function selectValues<T, K extends Extract<keyof T, string>>(
-  values: readonly T[],
-  query: DurableMapSelect<T, K>,
-): Array<Omit<T, K>> {
-  const folded = query.where ? new Set(query.where.anyOfFold.map((v) => v.toLowerCase())) : null;
-  const out: Array<Omit<T, K>> = [];
-  for (const value of values) {
-    if (query.limit !== undefined && out.length >= query.limit) break;
-    if (folded && query.where) {
-      const text = fieldText((value as Record<string, unknown>)[query.where.field]);
-      if (text === null || !(folded.has(text.toLowerCase()) || !isAscii(text))) continue;
-    }
-    const projected = structuredClone(value) as Record<string, unknown>;
-    for (const [field, keys] of Object.entries(query.pickNested ?? {}) as Array<[string, readonly string[]]>) {
-      const nested = projected[field];
-      if (nested && typeof nested === "object" && !Array.isArray(nested))
-        projected[field] = Object.fromEntries(Object.entries(nested).filter(([key]) => keys.includes(key)));
-    }
-    for (const key of query.omit ?? []) delete projected[key];
-    out.push(projected as Omit<T, K>);
-  }
-  return out;
-}
-
-function applyPatch<T>(value: T, patch: Partial<T>): T {
-  const next = { ...value } as Record<string, unknown>;
-  for (const [k, v] of Object.entries(patch)) {
-    if (v === undefined) delete next[k];
-    else next[k] = v;
-  }
-  return next as T;
-}
-
-export function createMemoryMap<T>(): DurableMap<T> {
-  const m = new Map<string, T>();
-  const sortedEntries = () =>
-    [...m.entries()].sort(([a], [b]) => {
-      if (a < b) return -1;
-      if (a > b) return 1;
-      return 0;
-    });
-  return {
-    async all() {
-      return sortedEntries().map(([, v]) => v);
-    },
-    async entries() {
-      return sortedEntries();
-    },
-    async select(query) {
-      return selectValues(
-        sortedEntries()
-          .filter(([id]) => query.afterId === undefined || id > query.afterId)
-          .map(([, v]) => v),
-        query,
-      );
-    },
-    async get(id) {
-      return m.get(id) ?? null;
-    },
-    async put(id, value) {
-      m.set(id, value);
-    },
-    async putIfAbsent(id, value) {
-      const existing = m.get(id);
-      if (existing !== undefined) return existing;
-      m.set(id, value);
-      return value;
-    },
-    async insertIfAbsent(id, value) {
-      if (m.has(id)) return false;
-      m.set(id, value);
-      return true;
-    },
-    async merge(id, patch) {
-      const v = m.get(id);
-      if (v == null) return null;
-      const merged = applyPatch(v, patch);
-      m.set(id, merged);
-      return merged;
-    },
-    async update(id, fn) {
-      const v = m.get(id);
-      if (v == null) return null;
-      const next = fn(v);
-      m.set(id, next);
-      return next;
-    },
-    async mutateMany(updates) {
-      const pending = new Map<string, T>();
-      const results = updates.map(({ id, apply }) => {
-        const next = apply(structuredClone(pending.get(id) ?? m.get(id) ?? null));
-        pending.set(id, next);
-        return next;
-      });
-      for (const [id, value] of pending) m.set(id, value);
-      return results;
-    },
-    async deleteIf(id, predicate) {
-      const value = m.get(id);
-      if (value === undefined || !predicate(value)) return false;
-      m.delete(id);
-      return true;
-    },
-    async delete(id) {
-      m.delete(id);
-    },
-    async take(id) {
-      const v = m.get(id) ?? null;
-      m.delete(id);
-      return v;
-    },
-  };
+  claimIds(): Promise<ClaimedRow[]>;
+  claimTenants(): Promise<ClaimedRow[]>;
+  deleteBefore(field: Extract<keyof T, string>, cutoff: number): Promise<void>;
+  claimTenantsWhere(field: Extract<keyof T, string>, value: string): Promise<ClaimedRow[]>;
+  version(): Promise<string>;
 }
 
 const VERSIONS_TABLE = "durable_map_versions";
 
-export function createPostgresMap<T>(
-  pg: PgPool,
+const VERSIONS_TENANCY = tenantTables(`durable-map/${VERSIONS_TABLE}/0010-tenants`, [
+  { table: VERSIONS_TABLE, primaryKey: "tbl" },
+]);
+
+export function durableMapTenancy(
   table: string,
-  indexedFields: readonly Extract<keyof T, string>[] = [],
-): DurableMap<T> {
+  { tables = [], ...options }: TenantTableOptions & { tables?: readonly TenantTable[] } = {},
+): PgMigrationDefinition[] {
+  return tenantTables(`durable-map/${table}/0010-tenants`, [{ table, primaryKey: "id" }, ...tables], options);
+}
+
+function claimWhereName(table: string, field: string): string {
+  return `claim_${table}_by_${field.toLowerCase()}`;
+}
+
+function claimTenantsWhereName(table: string, field: string): string {
+  return `claim_${table}_tenants_by_${field.toLowerCase()}`;
+}
+
+function assertTableName(table: string): void {
   if (!/^[a-z_][a-z0-9_]*$/i.test(table)) throw new Error(`invalid table name: ${table}`);
+}
+
+function mapMigrations(
+  table: string,
+  indexedFields: readonly string[],
+  tenancy: readonly PgMigrationDefinition[],
+  extraMigrations: readonly PgMigrationDefinition[],
+): PgMigrationDefinition[] {
+  assertTableName(table);
+  const claim = {
+    id: `durable-map/${table}/0020-claim-ids`,
+    statements: [claimFunction(`claim_${table}`, "", `SELECT tenant_id, id FROM ${table} ORDER BY tenant_id, id`)],
+  };
+  const claimTenants = {
+    id: `durable-map/${table}/0021-claim-tenants`,
+    statements: [
+      claimFunction(`claim_${table}_tenants`, "", `SELECT DISTINCT tenant_id, '${table}'::text FROM ${table}`),
+    ],
+  };
+  const servingClaims = {
+    id: `durable-map/${table}/0022-serving-claims`,
+    statements: [
+      claimFunction(
+        `claim_${table}`,
+        "",
+        `SELECT tenant_id, id FROM ${table} WHERE true${servingTenant("tenant_id")} ORDER BY tenant_id, id`,
+      ),
+      claimFunction(
+        `claim_${table}_tenants`,
+        "",
+        `SELECT DISTINCT tenant_id, '${table}'::text FROM ${table} WHERE true${servingTenant("tenant_id")}`,
+      ),
+    ],
+  };
   const migration = {
     id: `durable-map/${table}/0001`,
     statements: [
@@ -188,11 +107,47 @@ export function createPostgresMap<T>(
       `CREATE TABLE IF NOT EXISTS ${VERSIONS_TABLE} (tbl TEXT PRIMARY KEY, v BIGINT NOT NULL)`,
     ],
   };
-  const migrations = [
+  return [
     migration,
+    ...extraMigrations,
+    ...VERSIONS_TENANCY,
+    ...tenancy,
+    ...(tenancy.length ? [claim, claimTenants, servingClaims] : []),
     ...indexedFields.flatMap((field) => {
       if (!/^[a-z_][a-z0-9_]*$/i.test(field)) throw new Error(`invalid index field: ${field}`);
       return [
+        {
+          id: `durable-map/${table}/claim-${field.toLowerCase()}`,
+          statements: [
+            claimFunction(
+              claimWhereName(table, field),
+              "value text",
+              `SELECT tenant_id, id FROM ${table} WHERE lower(json->>'${field}') = lower(value) ORDER BY tenant_id, id`,
+            ),
+          ],
+        },
+        {
+          id: `durable-map/${table}/claim-tenants-${field.toLowerCase()}`,
+          statements: [
+            claimFunction(
+              claimTenantsWhereName(table, field),
+              "value text",
+              `SELECT DISTINCT tenant_id, '${table}'::text FROM ${table} WHERE lower(json->>'${field}') = lower(value)`,
+            ),
+            `DROP FUNCTION IF EXISTS ${claimWhereName(table, field)}(text)`,
+          ],
+        },
+        {
+          id: `durable-map/${table}/claim-tenants-${field.toLowerCase()}-serving`,
+          statements: [
+            claimFunction(
+              claimTenantsWhereName(table, field),
+              "value text",
+              `SELECT DISTINCT tenant_id, '${table}'::text FROM ${table}
+                WHERE lower(json->>'${field}') = lower(value)${servingTenant("tenant_id")}`,
+            ),
+          ],
+        },
         {
           id: `durable-map/${table}/lookup-${field.toLowerCase()}-drop`,
           statements: [`SET LOCAL lock_timeout = '3s'`, `DROP INDEX IF EXISTS ${table}_${field.toLowerCase()}_fold`],
@@ -213,51 +168,118 @@ export function createPostgresMap<T>(
            ON ${table} (id) WHERE json->>'${field}' ~ '[^\\x01-\\x7f]'`,
           ],
         },
+        {
+          id: `durable-map/${table}/stats-${field.toLowerCase()}`,
+          statements: [
+            `SET LOCAL lock_timeout = '3s'`,
+            `CREATE STATISTICS IF NOT EXISTS ${table}_${field.toLowerCase()}_stats ON (json->>'${field}') FROM ${table}`,
+            `ANALYZE ${table}`,
+          ],
+        },
       ];
     }),
   ];
+}
+
+export function durableMapMigrations(table: string): PgMigrationDefinition[] {
+  return mapMigrations(table, [], durableMapTenancy(table), []);
+}
+
+export function processMapMigrations(table: string): PgMigrationDefinition[] {
+  return mapMigrations(table, [], [], [processLevelMap(table)]);
+}
+
+export function createPostgresMap<T>(
+  pg: PgPool,
+  table: string,
+  indexedFields: readonly Extract<keyof T, string>[] = [],
+  tenancyOverride?: readonly PgMigrationDefinition[],
+  extraMigrations: readonly PgMigrationDefinition[] = [],
+): DurableMap<T> {
+  assertTableName(table);
+  const tenancy = tenancyOverride ?? durableMapTenancy(table);
+  const migrations = mapMigrations(table, indexedFields, tenancy, extraMigrations);
   for (const definition of migrations) pg.registerMigration(definition);
   let readyP: Promise<void> | null = null;
   function ready(): Promise<void> {
     if (!readyP) {
-      readyP = (async () => {
-        for (const definition of migrations) await pg.migrate(definition);
-      })().catch((e) => {
+      readyP = pg.migrate(migrations).catch((e) => {
         readyP = null;
         throw e;
       });
     }
     return readyP;
   }
+  const tenanted = tenancy.length > 0;
+  const key = tenanted ? "tenant_id, id" : "id";
   const bumpSql = `INSERT INTO ${VERSIONS_TABLE} (tbl, v) VALUES ('${table}', 1)
-     ON CONFLICT (tbl) DO UPDATE SET v = ${VERSIONS_TABLE}.v + 1`;
+     ON CONFLICT (tenant_id, tbl) DO UPDATE SET v = ${VERSIONS_TABLE}.v + 1`;
   async function withBump<R>(fn: (client: PoolClient) => Promise<R>): Promise<R> {
     await ready();
-    const client = await (await pg.pool()).connect();
-    try {
-      await client.query("BEGIN");
-      await client.query(bumpSql);
-      const result = await fn(client);
-      await client.query("COMMIT");
-      return result;
-    } catch (e) {
-      await client.query("ROLLBACK");
-      throw e;
-    } finally {
-      client.release();
-    }
+    return withPgTransaction(await pg.pool(), async (client) => {
+      if (tenanted) await client.query(bumpSql);
+      return fn(client);
+    });
   }
   const CACHE_MAX_AGE_MS = 15_000;
-  let cache: { v: string; fetchedAt: number; entries: Array<[string, T]> } | null = null;
+  const caches = perTenant<{ last?: { v: string; fetchedAt: number; entries: Array<[string, T]> } }>(() => ({}));
+  async function version(): Promise<string> {
+    await ready();
+    if (!tenanted) return randomUUID();
+    const vRows = await pg.q(`SELECT v FROM ${VERSIONS_TABLE} WHERE tbl = '${table}'`);
+    return vRows.length ? String(vRows[0]!.v) : "";
+  }
   async function snapshot(): Promise<Array<[string, T]>> {
     await ready();
-    const vRows = await pg.q(`SELECT v FROM ${VERSIONS_TABLE} WHERE tbl = '${table}'`);
-    const v = vRows.length ? String(vRows[0]!.v) : "";
-    if (!cache || cache.v !== v || Date.now() - cache.fetchedAt > CACHE_MAX_AGE_MS) {
+    if (!tenanted) {
       const rows = await pg.q(`SELECT id, json FROM ${table} ORDER BY id`);
-      cache = { v, fetchedAt: Date.now(), entries: rows.map((row) => [row.id as string, row.json as T]) };
+      return rows.map((row) => [row.id as string, row.json as T]);
     }
-    return structuredClone(cache.entries);
+    const v = await version();
+    const cache = caches();
+    if (!cache.last || cache.last.v !== v || Date.now() - cache.last.fetchedAt > CACHE_MAX_AGE_MS) {
+      const rows = await pg.q(`SELECT id, json FROM ${table} ORDER BY id`);
+      cache.last = { v, fetchedAt: Date.now(), entries: rows.map((row) => [row.id as string, row.json as T]) };
+    }
+    return structuredClone(cache.last.entries);
+  }
+  async function selectRows<K extends Extract<keyof T, string>>(
+    query: DurableMapSelect<T, K>,
+  ): Promise<Array<[string, Omit<T, K>]>> {
+    await ready();
+    const params: unknown[] = [[...(query.omit ?? [])]];
+    let projection = "json";
+    for (const [field, keys] of Object.entries(query.pickNested ?? {})) {
+      params.push(field, keys);
+      const fieldParam = `$${params.length - 1}`;
+      const keysParam = `$${params.length}`;
+      const nested = `CASE WHEN jsonb_typeof(json->${fieldParam}) = 'object' THEN
+          COALESCE((SELECT jsonb_object_agg(key, value) FROM jsonb_each(json->${fieldParam})
+            WHERE key = ANY(${keysParam}::text[])), '{}'::jsonb) ELSE json->${fieldParam} END`;
+      projection = `(${projection} || CASE WHEN json ? ${fieldParam} THEN
+          jsonb_build_object(${fieldParam}::text, ${nested}) ELSE '{}'::jsonb END)`;
+    }
+    let sql = `SELECT id, ${projection} - $1::text[] AS json FROM ${table}`;
+    if (query.where) {
+      const field = query.where.field;
+      if (!/^[a-z_][a-z0-9_]*$/i.test(field)) throw new Error(`invalid select field: ${field}`);
+      params.push(query.where.anyOfFold.map((v) => v.toLowerCase()));
+      sql += ` WHERE id IN (
+          SELECT id FROM ${table} WHERE lower(json->>'${field}') = ANY($${params.length}::text[])
+          UNION
+          SELECT id FROM ${table} WHERE json->>'${field}' ~ '[^\\x01-\\x7f]')`;
+    }
+    if (query.afterId !== undefined) {
+      params.push(query.afterId);
+      sql += `${query.where ? " AND" : " WHERE"} id > $${params.length}`;
+    }
+    sql += " ORDER BY id";
+    if (query.limit !== undefined) {
+      params.push(query.limit);
+      sql += ` LIMIT $${params.length}`;
+    }
+    const rows = await pg.q(sql, params);
+    return rows.map((row) => [row.id as string, row.json as Omit<T, K>]);
   }
   return {
     async all() {
@@ -267,42 +289,30 @@ export function createPostgresMap<T>(
       return snapshot();
     },
     async select<K extends Extract<keyof T, string> = never>(query: DurableMapSelect<T, K>) {
-      await ready();
-      const params: unknown[] = [[...(query.omit ?? [])]];
-      let projection = "json";
-      for (const [field, keys] of Object.entries(query.pickNested ?? {})) {
-        params.push(field, keys);
-        const fieldParam = `$${params.length - 1}`;
-        const keysParam = `$${params.length}`;
-        const nested = `CASE WHEN jsonb_typeof(json->${fieldParam}) = 'object' THEN
-          COALESCE((SELECT jsonb_object_agg(key, value) FROM jsonb_each(json->${fieldParam})
-            WHERE key = ANY(${keysParam}::text[])), '{}'::jsonb) ELSE json->${fieldParam} END`;
-        projection = `(${projection} || CASE WHEN json ? ${fieldParam} THEN
-          jsonb_build_object(${fieldParam}::text, ${nested}) ELSE '{}'::jsonb END)`;
-      }
-      let sql = `SELECT ${projection} - $1::text[] AS json FROM ${table}`;
-      if (query.where) {
-        params.push(
-          query.where.field,
-          query.where.anyOfFold.map((v) => v.toLowerCase()),
-        );
-        sql += ` WHERE id IN (
-          SELECT id FROM ${table} WHERE lower(json->>$${params.length - 1}) = ANY($${params.length}::text[])
-          UNION
-          SELECT id FROM ${table} WHERE json->>$${params.length - 1} ~ '[^\\x01-\\x7f]')`;
-      }
-      if (query.afterId !== undefined) {
-        params.push(query.afterId);
-        sql += `${query.where ? " AND" : " WHERE"} id > $${params.length}`;
-      }
-      sql += " ORDER BY id";
-      if (query.limit !== undefined) {
-        params.push(query.limit);
-        sql += ` LIMIT $${params.length}`;
-      }
-      const rows = await pg.q(sql, params);
-      return rows.map((row) => row.json as Omit<T, K>);
+      return (await selectRows(query)).map(([, value]) => value);
     },
+    selectEntries: selectRows,
+    async claimIds() {
+      if (!tenanted) throw new Error(`${table} holds no tenant rows to claim`);
+      await ready();
+      return claimRows(pg, `claim_${table}`);
+    },
+    async claimTenants() {
+      if (!tenanted) throw new Error(`${table} holds no tenant rows to claim`);
+      await ready();
+      return claimRows(pg, `claim_${table}_tenants`);
+    },
+    async deleteBefore(field, cutoff) {
+      await withBump((client) =>
+        client.query(`DELETE FROM ${table} WHERE (json->>$2)::double precision < $1`, [cutoff, field]),
+      );
+    },
+    async claimTenantsWhere(field, value) {
+      if (!indexedFields.includes(field)) throw new Error(`${table}.${field} is not an indexed field`);
+      await ready();
+      return claimRows(pg, claimTenantsWhereName(table, field), [value]);
+    },
+    version,
     async get(id) {
       await ready();
       const rows = await pg.q(`SELECT json FROM ${table} WHERE id = $1`, [id]);
@@ -312,7 +322,7 @@ export function createPostgresMap<T>(
       await withBump((client) =>
         client.query(
           `INSERT INTO ${table} (id, json) VALUES ($1, $2)
-           ON CONFLICT (id) DO UPDATE SET json = EXCLUDED.json`,
+           ON CONFLICT (${key}) DO UPDATE SET json = EXCLUDED.json`,
           [id, jsonbStringify(value)],
         ),
       );
@@ -321,7 +331,7 @@ export function createPostgresMap<T>(
       const res = await withBump((client) =>
         client.query(
           `INSERT INTO ${table} (id, json) VALUES ($1, $2)
-           ON CONFLICT (id) DO UPDATE SET json = ${table}.json
+           ON CONFLICT (${key}) DO UPDATE SET json = ${table}.json
            RETURNING json`,
           [id, jsonbStringify(value)],
         ),
@@ -332,7 +342,7 @@ export function createPostgresMap<T>(
       const inserted = await withBump((client) =>
         client.query(
           `INSERT INTO ${table} (id, json) VALUES ($1, $2)
-           ON CONFLICT (id) DO NOTHING`,
+           ON CONFLICT (${key}) DO NOTHING`,
           [id, jsonbStringify(value)],
         ),
       );
@@ -376,7 +386,7 @@ export function createPostgresMap<T>(
         });
         await client.query(
           `INSERT INTO ${table} (id, json) SELECT id, json FROM jsonb_to_recordset($1::jsonb) AS batch(id text, json jsonb)
-           ON CONFLICT (id) DO UPDATE SET json = EXCLUDED.json`,
+           ON CONFLICT (${key}) DO UPDATE SET json = EXCLUDED.json`,
           [jsonbStringify([...pending].map(([id, json]) => ({ id, json })))],
         );
         return results;
@@ -400,16 +410,45 @@ export function createPostgresMap<T>(
   };
 }
 
+export function processLevelMap(table: string): PgMigrationDefinition {
+  return {
+    id: `durable-map/${table}/0030-process-level`,
+    statements: [
+      `DO $process_level$
+       BEGIN
+         IF EXISTS (SELECT 1 FROM pg_attribute
+                     WHERE attrelid = '${table}'::regclass AND attname = 'tenant_id' AND NOT attisdropped) THEN
+           DELETE FROM ${table} a USING ${table} b WHERE a.id = b.id AND a.ctid < b.ctid;
+           DROP POLICY IF EXISTS tenant_isolation ON ${table};
+           ALTER TABLE ${table} DISABLE ROW LEVEL SECURITY;
+           ALTER TABLE ${table} DROP CONSTRAINT ${table}_pkey;
+           ALTER TABLE ${table} DROP COLUMN tenant_id;
+           ALTER TABLE ${table} ADD CONSTRAINT ${table}_pkey PRIMARY KEY (id);
+         END IF;
+       END $process_level$`,
+      `DROP FUNCTION IF EXISTS claim_${table}()`,
+      `DELETE FROM ${VERSIONS_TABLE} WHERE tbl = '${table}'`,
+    ],
+  };
+}
+
 export interface PostgresArtifactMaps {
-  map<T>(table: string, indexedFields?: readonly Extract<keyof T, string>[]): DurableMap<T>;
+  map<T>(
+    table: string,
+    indexedFields?: readonly Extract<keyof T, string>[],
+    tenancy?: readonly PgMigrationDefinition[],
+  ): DurableMap<T>;
   pool: PgPool;
 }
 
 export function createPostgresMapFactory(connectionString: string): PostgresArtifactMaps {
   const pg = createPgPool(connectionString);
   return {
-    map: <T>(table: string, indexedFields?: readonly Extract<keyof T, string>[]): DurableMap<T> =>
-      createPostgresMap<T>(pg, table, indexedFields),
+    map: <T>(
+      table: string,
+      indexedFields?: readonly Extract<keyof T, string>[],
+      tenancy?: readonly PgMigrationDefinition[],
+    ): DurableMap<T> => createPostgresMap<T>(pg, table, indexedFields, tenancy),
     pool: pg,
   };
 }

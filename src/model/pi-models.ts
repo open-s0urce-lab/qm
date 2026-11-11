@@ -1,25 +1,53 @@
-import { gatewayModelCatalog, gatewayModelsVersion, isGatewayModelId, resolveGatewayModel } from "./gateway-models.ts";
+import {
+  resolveGatewayEmbeddingModel,
+  gatewayEmbeddingModelIds,
+  gatewayModelCatalog,
+  isGatewayModelId,
+  resolveGatewayModel,
+} from "./gateway-models.ts";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { parseModelOverlay, type ModelOverlay } from "./model-overlay.ts";
-import { providerBaseUrl } from "./provider-endpoints.ts";
-import { isCustomModelId, resolveCustomModel } from "./custom-providers.ts";
+import {
+  isEmbeddingModel,
+  overlayModel,
+  overlayModels,
+  overlayUnavailableReason,
+  type EmbeddingModel,
+  type EmbeddingModelDefinition,
+  type ModelOverlay,
+} from "./model-overlay.ts";
+import { MODEL_REGISTRY, type ModelEntry } from "./model-registry.ts";
+import { MODEL_PROVIDERS, providerBaseUrl, type ModelProvider } from "./provider-endpoints.ts";
+import { type CustomRuntimeModel, isCustomModelId, resolveCustomModel } from "./custom-providers.ts";
+import type { ProviderKeys } from "./model-runtime.ts";
 
 const getModel = getBuiltinModel as unknown as (provider: string, id: string) => Model<Api> | undefined;
 
 export const DEFAULT_AGENT_MODEL_ID = "claude-opus-5";
-export const DEFAULT_CODEX_MODEL_ID = "gpt-5.6-sol";
-/**
- * pi-ai's ChatGPT-subscription provider: the same model ids as "openai",
- * served from the Codex backend and authenticated with a ChatGPT OAuth
- * access token instead of an API key. Model ids are namespaced "codex/<id>"
- * so an id can never silently flip between metered and subscription serving.
- */
+export const DEFAULT_CODEX_MODEL_ID = "gpt-6.1-sol";
+const PROVIDER_DEFAULT_MODEL_IDS = [DEFAULT_AGENT_MODEL_ID, DEFAULT_CODEX_MODEL_ID, "openrouter/auto"];
 export const CODEX_SUBSCRIPTION_PROVIDER = "openai-codex";
 const CODEX_SUBSCRIPTION_PREFIX = "codex/";
 
 export function codexSubscriptionModelId(id: string): string {
   return id.startsWith(CODEX_SUBSCRIPTION_PREFIX) ? id : CODEX_SUBSCRIPTION_PREFIX + id;
+}
+function subscriptionServedId(id: string): string {
+  const subscription = codexSubscriptionModelId(id);
+  return resolveModel(subscription, false)?.provider === CODEX_SUBSCRIPTION_PROVIDER ? subscription : id;
+}
+export function personalModelId(id: string, keys: ProviderKeys): string {
+  return keys[CODEX_SUBSCRIPTION_PROVIDER] ? subscriptionServedId(id) : id;
+}
+export function companyModelId(id: string, providers: Pick<ModelProviderAvailability, "codexOAuth">): string {
+  if (
+    !providers.codexOAuth ||
+    resolveModel(id)?.provider !== "openai" ||
+    isOverlayModel(id) ||
+    modelRequestOverrides(id)
+  )
+    return id;
+  return subscriptionServedId(id);
 }
 export function codexProviderModelId(id: string): string {
   return id.startsWith(CODEX_SUBSCRIPTION_PREFIX) ? id.slice(CODEX_SUBSCRIPTION_PREFIX.length) : id;
@@ -35,8 +63,6 @@ export const THINKING_LEVELS = [
   "max",
   "ultracode",
 ] as const;
-export const HARNESS_IDS = ["pi", "opencode", "codex", "claude", "mock"] as const;
-export type HarnessId = (typeof HARNESS_IDS)[number];
 
 export function modelSupportsAdaptiveThinking(model: Pick<Model<Api>, "api" | "reasoning" | "compat">): boolean {
   return (
@@ -54,395 +80,61 @@ export function modelSupportsProviderDefault(model: Pick<Model<Api>, "api" | "co
   );
 }
 
-export function thinkingLevelsForHarness(harnessId: HarnessId, modelId?: string): readonly string[] {
+export function thinkingLevelsFor(modelId?: string): readonly string[] {
   const model = modelId ? resolveModel(modelId) : undefined;
   return THINKING_LEVELS.filter((level) => {
-    if (level === "adaptive")
-      return harnessId === "pi" && (!modelId || (!!model && modelSupportsAdaptiveThinking(model)));
-    if (level === "default")
-      return harnessId === "pi" && (!modelId || (!!model && modelSupportsProviderDefault(model)));
-    if (harnessId === "pi") return true;
-    if (harnessId === "claude") return level !== "ultracode";
-    if (harnessId === "codex") return level !== "max" && level !== "ultracode";
-    return level === "auto";
+    if (level === "adaptive") return !modelId || (!!model && modelSupportsAdaptiveThinking(model));
+    if (level === "default") return !modelId || (!!model && modelSupportsProviderDefault(model));
+    return true;
   });
 }
-
-export function harnessSupportsFastMode(harnessId: HarnessId): boolean {
-  return harnessId === "pi" || harnessId === "claude" || harnessId === "codex" || harnessId === "opencode";
-}
-export const MODEL_PROVIDERS = ["anthropic", "openai", "openrouter"] as const;
-export type ModelProvider = (typeof MODEL_PROVIDERS)[number];
-
-export function isModelProvider(value: unknown): value is ModelProvider {
-  return typeof value === "string" && (MODEL_PROVIDERS as readonly string[]).includes(value);
-}
-
-export function isHarnessId(value: unknown): value is HarnessId {
-  return typeof value === "string" && (HARNESS_IDS as readonly string[]).includes(value);
-}
-
 type PiModel = Model<Api>;
 
-interface ModelEntry {
-  id: string;
-  name: string;
-  fastMode: boolean;
-  label?: string;
-  buttonLabel?: string;
-  webui: boolean;
-  base: boolean;
-  auxiliary?: boolean;
-  request?: { model: string; service_tier: "ultrafast" };
-  clone?: {
-    template: string;
-    input: number;
-    output: number;
-    cacheRead?: number;
-    cacheWrite?: number;
-    contextWindow: number;
-    maxTokens: number;
-    thinkingLevelMap?: PiModel["thinkingLevelMap"];
-
-    tiers?: ReadonlyArray<{
-      inputTokensAbove: number;
-      input: number;
-      output: number;
-      cacheRead: number;
-      cacheWrite: number;
-    }>;
-  };
-}
-
-const GPT_56_CLONE = {
-  template: "gpt-5.5",
-  contextWindow: 1_050_000,
-  maxTokens: 128_000,
-  thinkingLevelMap: { max: "max" },
-} as const;
-
-export const MODEL_REGISTRY: readonly ModelEntry[] = [
-  {
-    id: "claude-opus-5-5",
-    name: "Claude Opus 5.5",
-    fastMode: true,
-    webui: true,
-    base: true,
-    clone: {
-      template: "claude-opus-4-8",
-      thinkingLevelMap: { off: null },
-      input: 4,
-      output: 20,
-      cacheRead: 0.2,
-      cacheWrite: 5,
-      contextWindow: 1_000_000,
-      maxTokens: 128_000,
-    },
-  },
-  {
-    id: "claude-fable-5-1",
-    name: "Claude Fable 5.1",
-    fastMode: false,
-    webui: true,
-    base: true,
-    clone: {
-      template: "claude-fable-5",
-      input: 10,
-      output: 50,
-      cacheRead: 0.25,
-      cacheWrite: 12.5,
-      contextWindow: 1_000_000,
-      maxTokens: 128_000,
-    },
-  },
-  { id: "claude-fable-5", name: "Claude Fable 5", fastMode: false, webui: true, base: true },
-  {
-    id: "claude-opus-5",
-    name: "Claude Opus 5",
-    fastMode: true,
-    webui: true,
-    base: true,
-    clone: {
-      template: "claude-opus-4-8",
-      input: 5,
-      output: 25,
-      cacheWrite: 6.25,
-      contextWindow: 1_000_000,
-      maxTokens: 128_000,
-    },
-  },
-  { id: "claude-opus-4-8", name: "Claude Opus 4.8", fastMode: true, webui: true, base: true },
-  {
-    id: "claude-sonnet-5-5",
-    name: "Claude Sonnet 5.5",
-    fastMode: false,
-    webui: true,
-    base: true,
-    clone: {
-      template: "claude-opus-4-8",
-      thinkingLevelMap: { off: null },
-      input: 2,
-      output: 10,
-      cacheRead: 0.1,
-      cacheWrite: 2.5,
-      contextWindow: 1_000_000,
-      maxTokens: 128_000,
-    },
-  },
-  { id: "claude-sonnet-5", name: "Claude Sonnet 5", fastMode: false, webui: true, base: true },
-  {
-    id: "claude-haiku-5-5",
-    name: "Claude Haiku 5.5",
-    fastMode: false,
-    webui: true,
-    base: true,
-    auxiliary: true,
-    clone: {
-      template: "claude-opus-4-8",
-      input: 0.1,
-      output: 0.5,
-      cacheRead: 0.01,
-      cacheWrite: 0.125,
-      contextWindow: 1_000_000,
-      maxTokens: 128_000,
-      tiers: [{ inputTokensAbove: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 }],
-    },
-  },
-  { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", fastMode: false, webui: true, base: true },
-  {
-    id: "gpt-5.6-sol",
-    buttonLabel: "5.6 Sol",
-    name: "GPT-5.6 Sol",
-    fastMode: true,
-    webui: true,
-    base: true,
-    clone: {
-      ...GPT_56_CLONE,
-      input: 4,
-      output: 20,
-      cacheWrite: 5,
-      tiers: [{ inputTokensAbove: 272_000, input: 8, output: 30, cacheRead: 0.8, cacheWrite: 10 }],
-    },
-  },
-  {
-    id: "gpt-5.6-terra",
-    buttonLabel: "5.6 Terra",
-    name: "GPT-5.6 Terra",
-    fastMode: true,
-    webui: true,
-    base: true,
-    clone: {
-      ...GPT_56_CLONE,
-      input: 2,
-      output: 12,
-      cacheWrite: 2.5,
-      tiers: [{ inputTokensAbove: 272_000, input: 4, output: 18, cacheRead: 0.4, cacheWrite: 5 }],
-    },
-  },
-  {
-    id: "gpt-5.6-luna",
-    buttonLabel: "5.6 Luna",
-    name: "GPT-5.6 Luna",
-    fastMode: true,
-    webui: true,
-    base: true,
-    auxiliary: true,
-    clone: {
-      ...GPT_56_CLONE,
-      input: 0.2,
-      output: 1.2,
-      cacheWrite: 0.25,
-      tiers: [{ inputTokensAbove: 272_000, input: 0.4, output: 1.8, cacheRead: 0.04, cacheWrite: 0.5 }],
-    },
-  },
-  {
-    id: "gpt-6-astra",
-    buttonLabel: "Astra",
-    name: "GPT-6 Astra",
-    fastMode: true,
-    webui: true,
-    base: true,
-    clone: {
-      ...GPT_56_CLONE,
-      thinkingLevelMap: { ...GPT_56_CLONE.thinkingLevelMap, off: null },
-      input: 10,
-      output: 50,
-      cacheRead: 1,
-      cacheWrite: 12.5,
-      tiers: [{ inputTokensAbove: 272_000, input: 20, output: 75, cacheRead: 2, cacheWrite: 25 }],
-    },
-  },
-  {
-    id: "gpt-6-astra-ultrafast",
-    buttonLabel: "Astra Ultrafast",
-    name: "GPT-6 Astra · Ultrafast (6× cost)",
-    fastMode: false,
-    webui: true,
-    base: true,
-    request: { model: "gpt-6-astra", service_tier: "ultrafast" },
-    clone: {
-      ...GPT_56_CLONE,
-      thinkingLevelMap: { ...GPT_56_CLONE.thinkingLevelMap, off: null },
-      input: 60,
-      output: 300,
-      cacheRead: 6,
-      cacheWrite: 75,
-      tiers: [{ inputTokensAbove: 272_000, input: 120, output: 450, cacheRead: 12, cacheWrite: 150 }],
-    },
-  },
-  {
-    id: "gpt-6.1-sol",
-    buttonLabel: "6.1 Sol",
-    name: "GPT-6.1 Sol",
-    fastMode: true,
-    webui: true,
-    base: true,
-    clone: {
-      ...GPT_56_CLONE,
-      thinkingLevelMap: { off: null, minimal: null, max: "max" },
-      input: 2,
-      output: 10,
-      cacheRead: 0.1,
-      cacheWrite: 2.5,
-      tiers: [{ inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }],
-    },
-  },
-  {
-    id: "gpt-6-sol",
-    buttonLabel: "6 Sol",
-    name: "GPT-6 Sol",
-    fastMode: true,
-    webui: true,
-    base: true,
-    clone: {
-      ...GPT_56_CLONE,
-      input: 2,
-      output: 10,
-      cacheWrite: 2.5,
-      tiers: [{ inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.4, cacheWrite: 5 }],
-    },
-  },
-  {
-    id: "gpt-6-luna",
-    buttonLabel: "6 Luna",
-    name: "GPT-6 Luna",
-    fastMode: true,
-    webui: true,
-    base: true,
-    clone: {
-      ...GPT_56_CLONE,
-      input: 0.1,
-      output: 0.5,
-      cacheWrite: 0.125,
-      tiers: [{ inputTokensAbove: 272_000, input: 0.2, output: 0.75, cacheRead: 0.02, cacheWrite: 0.25 }],
-    },
-  },
-  { id: "openrouter/auto", name: "OpenRouter Auto", fastMode: false, webui: true, base: true },
-  { id: "claude-opus-4-7", name: "Claude Opus 4.7", fastMode: false, webui: false, base: false },
-  { id: "claude-opus-4-6", name: "Claude Opus 4.6", fastMode: false, webui: false, base: false },
-];
-
-let overlays = new Map<string, ModelOverlay>();
-let unavailableOverlays = new Map<string, string>();
-let overlayVersion = 0;
-let overlaySnapshot = JSON.stringify([[], [], []]);
-
-export function modelOverlayVersion(): number {
-  return overlayVersion + gatewayModelsVersion();
-}
-
 export function isOverlayModel(id: string): boolean {
-  return overlays.has(id);
+  return overlayModel(id) !== undefined;
 }
 
 export function modelOfferedInWebui(id: string): boolean {
-  return overlays.get(id)?.webui ?? true;
+  const model = overlayModel(id);
+  return model && isEmbeddingModel(model) ? false : (model?.webui ?? true);
 }
 
 export function modelUnavailableReason(id: string): string | undefined {
-  if (isGatewayModelId(id) && !resolveGatewayModel(id))
+  if (isGatewayModelId(id) && !resolveGatewayModel(id) && !resolveGatewayEmbeddingModel(id))
     return "Gateway model is unavailable; select another model or retry after discovery recovers";
-  return unavailableOverlays.get(id);
+  return overlayUnavailableReason(id);
+}
+
+export function catalogModelIdTaken(id: string): boolean {
+  return REGISTRY_BY_ID.has(id) || Boolean(builtinModel(id)) || OPENROUTER_CATALOG_MODELS.has(id);
 }
 
 export function modelIdReserved(id: string): boolean {
   return (
     isGatewayModelId(id) ||
     id.startsWith(CODEX_SUBSCRIPTION_PREFIX) ||
-    REGISTRY_BY_ID.has(id) ||
-    Boolean(builtinModel(id)) ||
-    overlays.has(id) ||
-    unavailableOverlays.has(id) ||
-    OPENROUTER_CATALOG_MODELS.has(id)
+    catalogModelIdTaken(id) ||
+    overlayModel(id) !== undefined ||
+    overlayUnavailableReason(id) !== undefined
   );
 }
 
-export function validateModelOverlay(value: unknown): ModelOverlay {
-  const spec = parseModelOverlay(value);
-  if (
-    REGISTRY_BY_ID.has(spec.id) ||
-    builtinModel(spec.id) ||
-    isCustomModelId(spec.id) ||
-    OPENROUTER_CATALOG_MODELS.has(spec.id)
-  )
-    throw new Error("model id is already registered");
-  const template = resolveBuiltinModel(spec.template);
-  if (!template || template.provider !== spec.provider)
-    throw new Error("template must be a builtin model of the declared provider");
-  return spec;
-}
-
-export function setModelOverlays(
-  specs: readonly unknown[],
-  deleted: string[] = [],
-  verificationFailures: ReadonlyMap<string, string> = new Map(),
-): void {
-  const next = new Map<string, ModelOverlay>();
-  const unavailable = new Map(deleted.map((id) => [id, "Model has been deleted; select another model"]));
-  for (const value of specs) {
-    const id =
-      value && typeof value === "object" && "id" in value && typeof value.id === "string" ? value.id : undefined;
-    if (!id) continue;
-    try {
-      const spec = parseModelOverlay(value);
-      const builtin = resolveBuiltinModel(id);
-      if (builtin) {
-        if (builtin.provider !== spec.provider)
-          unavailable.set(id, "Builtin provider differs from the stored model; choose another model");
-        continue;
-      }
-      const template = resolveBuiltinModel(spec.template);
-      if (!template || template.provider !== spec.provider) {
-        unavailable.set(
-          id,
-          "Builtin template is unavailable or has a different provider; ask an administrator to repair this model",
-        );
-      } else if (isCustomModelId(id) || OPENROUTER_CATALOG_MODELS.has(id)) {
-        unavailable.set(id, "Model id conflicts with another provider; ask an administrator to repair this model");
-      } else if (verificationFailures.has(id)) unavailable.set(id, verificationFailures.get(id)!);
-      else next.set(id, spec);
-    } catch {
-      unavailable.set(id, "Stored model definition is invalid; ask an administrator to repair this model");
-    }
-  }
-  const snapshot = JSON.stringify([[...next], [...unavailable], deleted]);
-  if (snapshot === overlaySnapshot) return;
-  overlays = next;
-  unavailableOverlays = unavailable;
-  overlaySnapshot = snapshot;
-  overlayVersion += 1;
+function chatOverlays(): ModelOverlay[] {
+  return overlayModels().filter((model): model is ModelOverlay => !isEmbeddingModel(model));
 }
 
 export function selectableBaseModels(includeAliased = false): ReadonlyArray<{ id: string; name: string }> {
   return [
     ...gatewayModelCatalog(includeAliased),
     ...SELECTABLE_BASE_MODELS.filter(({ id }) => resolveModel(id)),
-    ...[...overlays.values()].filter((m) => m.base).map(({ id, name }) => ({ id, name })),
+    ...chatOverlays()
+      .filter((m) => m.base)
+      .map(({ id, name }) => ({ id, name })),
   ];
 }
 
 export function overlayModelCatalog(): Array<{ id: string; name: string; provider: string }> {
-  return [...overlays.values()]
+  return chatOverlays()
     .filter((m) => m.base || m.webui)
     .map(({ id, name, provider }) => ({ id, name, provider }));
 }
@@ -451,14 +143,21 @@ export function defaultWebuiModelIds(): readonly string[] {
   return [
     ...DEFAULT_WEBUI_MODEL_IDS,
     ...gatewayModelCatalog(true).map((m) => m.id),
-    ...[...overlays.values()].filter((m) => m.webui).map((m) => m.id),
+    ...chatOverlays()
+      .filter((m) => m.webui)
+      .map((m) => m.id),
   ];
 }
 
 export function fastModeModelIds(): readonly string[] {
   return [
     ...FAST_MODE_MODEL_IDS.filter(modelSupportsFastMode),
-    ...[...overlays.values()].filter((m) => modelSupportsFastMode(m.id)).map((m) => m.id),
+    ...chatOverlays()
+      .filter((m) => modelSupportsFastMode(m.id))
+      .map((m) => m.id),
+    ...gatewayModelCatalog(true)
+      .map((m) => m.id)
+      .filter(modelSupportsFastMode),
   ];
 }
 
@@ -466,7 +165,7 @@ const REGISTRY_BY_ID = new Map(MODEL_REGISTRY.map((m) => [m.id, m]));
 const OPENROUTER_CATALOG_MODELS = new Map<string, PiModel>();
 
 export function modelDisplayName(id: string): string {
-  return overlays.get(id)?.name ?? REGISTRY_BY_ID.get(id)?.name ?? OPENROUTER_CATALOG_MODELS.get(id)?.name ?? id;
+  return overlayModel(id)?.name ?? REGISTRY_BY_ID.get(id)?.name ?? OPENROUTER_CATALOG_MODELS.get(id)?.name ?? id;
 }
 
 export const DEFAULT_WEBUI_MODEL_IDS: readonly string[] = MODEL_REGISTRY.filter((m) => m.webui).map((m) => m.id);
@@ -500,7 +199,7 @@ function cloneModel(model: PiModel, id: string, name: string, overrides: Partial
   };
 }
 
-export interface OpenRouterCatalogModel {
+interface OpenRouterCatalogModel {
   id: string;
   name: string;
   contextWindow: number;
@@ -575,16 +274,36 @@ export function resolveBuiltinModel(id: string): PiModel | undefined {
   return builtinModel(id);
 }
 
-function resolveBaseModel(id: string): PiModel | undefined {
+function resolveBaseModel(
+  id: string,
+  customModel: (id: string) => CustomRuntimeModel | undefined = resolveCustomModel,
+): PiModel | undefined {
   if (isGatewayModelId(id)) return resolveGatewayModel(id);
-  if (unavailableOverlays.has(id)) return undefined;
+  if (overlayUnavailableReason(id) !== undefined) return undefined;
   const builtin = resolveBuiltinModel(id);
   if (builtin) return builtin;
-  const overlay = overlays.get(id);
-  if (overlay) {
+  const overlay = overlayModel(id);
+  if (overlay && !isEmbeddingModel(overlay)) {
     return modelFromOverlay(overlay, false);
   }
-  return (resolveCustomModel(id) as unknown as PiModel | undefined) ?? OPENROUTER_CATALOG_MODELS.get(id);
+  const custom = customModel(id);
+  return custom ? customPiModel(custom) : OPENROUTER_CATALOG_MODELS.get(id);
+}
+
+export function resolveDeploymentModel(id: string): PiModel | undefined {
+  return resolveBaseModel(id, () => undefined);
+}
+
+function customPiModel(custom: CustomRuntimeModel): PiModel {
+  const model = custom as unknown as PiModel;
+  if (model.api !== "anthropic-messages") return model;
+  const known = resolveBuiltinModel(custom.upstreamId);
+  if (known?.api !== "anthropic-messages" || !modelSupportsAdaptiveThinking(known)) return model;
+  return {
+    ...model,
+    compat: { forceAdaptiveThinking: true },
+    ...(known.thinkingLevelMap ? { thinkingLevelMap: known.thinkingLevelMap } : {}),
+  };
 }
 
 export function modelFromOverlay(spec: ModelOverlay, useOrgEndpoints = true): PiModel | undefined {
@@ -607,8 +326,9 @@ export function resolveModel(id: string, useOrgEndpoints = true): PiModel | unde
 }
 
 export function auxiliaryModelForProvider(provider: string): string | undefined {
-  return [...MODEL_REGISTRY, ...overlays.values()].find((m) => m.auxiliary && resolveModel(m.id)?.provider === provider)
-    ?.id;
+  return [...MODEL_REGISTRY, ...overlayModels()].find(
+    (m) => !isEmbeddingModel(m) && m.auxiliary && resolveModel(m.id)?.provider === provider,
+  )?.id;
 }
 
 export function auxiliaryModelFor(baseModelId: string): string {
@@ -629,33 +349,31 @@ export function contextTokenBudgetForModel(id: string): number | undefined {
   return Math.min(CONTEXT_BUDGET_CAP_TOKENS, Math.floor((window - output) * CONTEXT_BUDGET_FRACTION));
 }
 
-export function modelSupportedByHarness(id: string | undefined, harness: string): boolean {
-  if (id && modelRequestOverrides(id)) return harness === "pi" || harness === "mock";
-  if (id && isGatewayModelId(id)) return (harness === "pi" || harness === "mock") && Boolean(resolveGatewayModel(id));
-  if (!id || unavailableOverlays.has(id)) return false;
-  if (overlays.has(id)) return harness === "pi" || harness === "mock";
-  if (isCustomModelId(id) && !REGISTRY_BY_ID.has(id))
-    return harness === "pi" || harness === "opencode" || harness === "mock";
-  if (harness === "pi" || harness === "opencode" || harness === "mock") return Boolean(resolveModel(id));
-  const provider = resolveModel(id)?.provider;
-  if (harness === "claude") return provider === "anthropic" || /^claude-/i.test(id);
-  if (harness === "codex") return provider === "openai" || /^(?:gpt-|o\d|codex|openai\/)/i.test(id);
-  return false;
+export function modelHasPrices(model: Pick<Model<Api>, "cost">): boolean {
+  return model.cost.input > 0 || model.cost.output > 0;
 }
 
-export function defaultModelForHarness(
-  harness: string,
-  configured?: string,
-  providers?: ModelProviderAvailability,
-): string {
-  if (configured && (modelUnavailableReason(configured) || modelSupportedByHarness(configured, harness)))
-    return configured;
-  const preferred = harness === "codex" ? DEFAULT_CODEX_MODEL_ID : DEFAULT_AGENT_MODEL_ID;
-  if (!providers || modelServiceable(preferred, providers)) return preferred;
-  const servable = selectableBaseModels(true).find(
-    (model) => modelSupportedByHarness(model.id, harness) && modelServiceable(model.id, providers),
+export function modelSupported(id: string | undefined): boolean {
+  if (id && modelRequestOverrides(id)) return true;
+  if (id && isGatewayModelId(id)) return Boolean(resolveGatewayModel(id));
+  if (!id || overlayUnavailableReason(id) !== undefined) return false;
+  const overlay = overlayModel(id);
+  if (overlay) return !isEmbeddingModel(overlay);
+  if (isCustomModelId(id) && !REGISTRY_BY_ID.has(id)) return true;
+  return Boolean(resolveModel(id));
+}
+
+export function defaultModel(configured?: string, providers?: ModelProviderAvailability): string {
+  if (configured && (modelUnavailableReason(configured) || modelSupported(configured))) return configured;
+  if (!providers) return DEFAULT_AGENT_MODEL_ID;
+  const billable = (id: string) => modelSupported(id) && modelServiceable(id, providers);
+  return (
+    PROVIDER_DEFAULT_MODEL_IDS.find(billable) ??
+    selectableBaseModels(true)
+      .map((model) => model.id)
+      .find(billable) ??
+    DEFAULT_AGENT_MODEL_ID
   );
-  return servable?.id ?? preferred;
 }
 
 export interface ModelProviderAvailability {
@@ -666,17 +384,19 @@ export interface ModelProviderAvailability {
   codexOAuth?: boolean;
 }
 
-function providerFlags(value: ModelProviderAvailability): ModelProviderAvailability {
-  return { anthropic: value.anthropic, openai: value.openai, openrouter: value.openrouter };
-}
-
 export function modelServiceable(id: string, providers: ModelProviderAvailability): boolean {
   if (isGatewayModelId(id)) return Boolean(resolveGatewayModel(id) && providers.modelIds?.has(id));
   const provider = resolveModel(id)?.provider;
   if (!provider) return false;
   if (isCustomModelId(id) && !REGISTRY_BY_ID.has(id)) return true;
   if (providers.modelIds?.has(id)) return true;
-  if (provider === "openai") return providers.openai;
+  if (provider === "openai")
+    return (
+      providers.openai ||
+      (providers.codexOAuth === true &&
+        resolveModel(codexSubscriptionModelId(id))?.provider === CODEX_SUBSCRIPTION_PROVIDER)
+    );
+  if (provider === CODEX_SUBSCRIPTION_PROVIDER) return providers.codexOAuth === true;
   if (provider === "anthropic") return providers.anthropic;
   if (provider === "openrouter") return providers.openrouter;
   return true;
@@ -686,29 +406,21 @@ export function serviceableModelIds(ids: readonly string[], providers: ModelProv
   return ids.filter((id) => modelServiceable(id, providers));
 }
 
-export const ALL_PROVIDERS_AVAILABLE: ModelProviderAvailability = { anthropic: true, openai: true, openrouter: true };
-
-export function modelProviderAvailabilityFor(
-  harness: string,
-  configKeys: ModelProviderAvailability,
-  managedKeys: ModelProviderAvailability = configKeys,
-): ModelProviderAvailability {
-  if (harness === "pi") return managedKeys;
-  if (harness === "opencode") return { ...providerFlags(configKeys), openrouter: false };
-  if (harness === "codex")
-    return { ...providerFlags(configKeys), openai: configKeys.openai || Boolean(configKeys.codexOAuth) };
-  return ALL_PROVIDERS_AVAILABLE;
-}
+export const ALL_PROVIDERS_AVAILABLE: ModelProviderAvailability = {
+  anthropic: true,
+  openai: true,
+  openrouter: true,
+  codexOAuth: true,
+};
 
 export function onlyProvider(provider: ModelProvider): ModelProviderAvailability {
   return { anthropic: false, openai: false, openrouter: false, [provider]: true };
 }
 
-export function defaultModelForProvider(harness: string, provider: ModelProvider): string | undefined {
+export function defaultModelForProvider(provider: ModelProvider): string | undefined {
   const only = onlyProvider(provider);
-  if (!modelProviderAvailabilityFor(harness, only)[provider]) return undefined;
-  const model = defaultModelForHarness(harness, undefined, only);
-  return modelSupportedByHarness(model, harness) && modelServiceable(model, only) ? model : undefined;
+  const model = defaultModel(undefined, only);
+  return modelSupported(model) && modelServiceable(model, only) ? model : undefined;
 }
 
 export function getRequiredModel(id: string, useOrgEndpoints = true): PiModel {
@@ -719,8 +431,14 @@ export function getRequiredModel(id: string, useOrgEndpoints = true): PiModel {
 
 export function modelSupportsFastMode(modelId: string | undefined): boolean {
   if (!modelId) return false;
-  if (unavailableOverlays.has(modelId)) return false;
-  return overlays.get(modelId)?.fastMode ?? REGISTRY_BY_ID.get(modelId)?.fastMode ?? false;
+  if (overlayUnavailableReason(modelId) !== undefined) return false;
+  const overlay = overlayModel(modelId);
+  return (
+    (overlay && !isEmbeddingModel(overlay) ? overlay.fastMode : undefined) ??
+    REGISTRY_BY_ID.get(modelId)?.fastMode ??
+    resolveGatewayModel(modelId)?.fastMode ??
+    false
+  );
 }
 
 export const FAST_MODE_MODEL_IDS: readonly string[] = MODEL_REGISTRY.filter((m) => m.fastMode).map((m) => m.id);
@@ -737,7 +455,7 @@ export function safeModelMetadata(id: string) {
   if (!model) return undefined;
   const entry = REGISTRY_BY_ID.get(id);
   const name = modelDisplayName(id) === id ? model.name : modelDisplayName(id);
-  const label = entry?.label ?? (entry ? name.replace(/^Claude /, "") : name);
+  const label = entry ? name.replace(/^Claude /, "") : name;
   const buttonLabel = entry?.buttonLabel ?? label;
   return {
     id,
@@ -752,8 +470,34 @@ export function safeModelMetadata(id: string) {
     maxTokens: model.maxTokens,
     cost: structuredClone(model.cost),
     fastMode: modelSupportsFastMode(id),
-    effortLevelsByHarness: Object.fromEntries(
-      HARNESS_IDS.map((harness) => [harness, thinkingLevelsForHarness(harness, id)]),
-    ),
+    effortLevels: thinkingLevelsFor(id),
   };
+}
+
+export function modelCatalogFor(ids: Iterable<string>) {
+  return Object.fromEntries(
+    [...new Set(ids)].flatMap((id) => {
+      const metadata = safeModelMetadata(id);
+      return metadata ? [[id, metadata]] : [];
+    }),
+  );
+}
+
+export function embeddingModelFromDefinition(model: EmbeddingModelDefinition): EmbeddingModel {
+  return { ...model, baseUrl: providerBaseUrl(model.provider) ?? "https://api.openai.com/v1" };
+}
+
+export function resolveEmbeddingModel(id: string): EmbeddingModel | undefined {
+  if (overlayUnavailableReason(id) !== undefined) return undefined;
+  const gateway = resolveGatewayEmbeddingModel(id);
+  if (gateway) return gateway;
+  const model = overlayModel(id);
+  return model && isEmbeddingModel(model) ? embeddingModelFromDefinition(model) : undefined;
+}
+
+export function embeddingModelCatalog(): Array<Omit<EmbeddingModel, "baseUrl">> {
+  return [...overlayModels().map((model) => model.id), ...gatewayEmbeddingModelIds()].flatMap((id) => {
+    const model = resolveEmbeddingModel(id);
+    return model ? [{ kind: model.kind, id: model.id, name: model.name, provider: model.provider }] : [];
+  });
 }

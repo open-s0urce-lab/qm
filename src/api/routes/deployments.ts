@@ -1,4 +1,6 @@
-import { EXTERNAL_APP_SHARING_OFF, externalAppSharingAllowed } from "../../feature-flags.ts";
+import { externalAppSharingAllowed } from "../../feature-flags.ts";
+import { createPersonNames } from "../../identity/person-names.ts";
+import { deploymentAppTenant, deploymentGitTenant } from "./deployment-paths.ts";
 import { SocksProxyAgent } from "socks-proxy-agent";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -12,24 +14,30 @@ import {
 import { spawn } from "node:child_process";
 import { basename, dirname } from "node:path";
 import { deploymentView, type App, type DeployInput, type RedeployInput } from "../app.ts";
-import { errMessage, reportFailureAs } from "../../util/errors.ts";
-import { escapeHtml } from "../../../plugins/chassis/src/http.ts";
+import { errMessage, reportFailureAs, swallowAs } from "../../util/errors.ts";
+import { escapeHtml, relayStream } from "../../../plugins/chassis/src/http.ts";
 import { canonicalPayload } from "../../../plugins/chassis/src/source-auth-sign.ts";
-import { sendJson, verifyOrReject } from "../http.ts";
+import { frameAncestorsDirective, sendJson, UNTRUSTED_CONTENT_SANDBOX_CSP, verifyOrReject } from "../http.ts";
 import { mintPortalIdentity, verifyPortalIdentity, PORTAL_IDENTITY_HEADER } from "../../auth/portal-identity.ts";
-import { audit, authorizeAdmin, isObj, orgScope } from "./shared.ts";
-import { parseScopeId, scopeId, type Permission } from "../../types.ts";
-import type { ApiCtx, BaseCtx, Route } from "./route.ts";
+import { audit, authorizeAdmin, exportTokenAccepted, isObj, orgScope } from "./shared.ts";
+import { scopeId, type Permission } from "../../types.ts";
+import { tenantOf, type ApiCtx, type BaseCtx, type Route } from "./route.ts";
 import { CONFIG_DEFAULTS } from "../../config.ts";
-import { resolveShareTarget as resolveShareTargetGrammar } from "../artifact-share.ts";
 import { verifyDeployGitAccess, viewerIdentityKey } from "../../deploy/access-token.ts";
 import { appAnnotationAsset } from "../../deploy/app-annotate.ts";
 import { APP_SHELL_PATH_PREFIX, appShellHtml } from "../../deploy/app-shell.ts";
 import type { AppViewAuthMode } from "../../deploy/page-views.ts";
 import { principalDestination } from "../../reach/reach.ts";
 import { FRAME_SESSION_COOKIE, portalSession, portalSessionFrom } from "../../deploy/viewer-session.ts";
+import { appHostLabel, appNameFromLabel, labelOfAppHost } from "../../tenants/app-handle.ts";
+import { isDnsLabel } from "../../../plugins/chassis/src/dns-label.ts";
+import { tenantAppHandle } from "../../tenants/settings.ts";
+import { appUrlOf } from "../../deploy/deploy-store.ts";
+import { canonicalPerson } from "../../directory/person.ts";
 import { EMBED_ANCESTORS_HINT, parseEmbedAncestors } from "../../deploy/embed-ancestors.ts";
 import { proxyHeaders } from "../../util/http-proxy.ts";
+import { relayWebSocket } from "../../../plugins/chassis/src/websocket-relay.ts";
+import { deploymentGitParts, isDeploymentGitRoute } from "../../../plugins/chassis/src/deployment-git.ts";
 
 function deploymentProxyAgent(port?: number): { agent?: SocksProxyAgent } {
   if (port === undefined) return {};
@@ -48,6 +56,7 @@ function isRedeployInput(b: unknown): b is RedeployInput {
     (b.homeFiles === undefined || Array.isArray(b.homeFiles)) &&
     (b.env === undefined || isStringRecord(b.env)) &&
     b.stampEnv === undefined &&
+    b.actor === undefined &&
     (b.alwaysOn === undefined || typeof b.alwaysOn === "boolean")
   );
 }
@@ -96,11 +105,12 @@ async function proxyDeployment(ctx: BaseCtx): Promise<void> {
     method === "GET" &&
     String(req.headers["sec-fetch-dest"] ?? "") === "document"
   ) {
-    const d = await app.getDeployment(id).catch(() => null);
+    const d = await app.getDeployment(id).catch(swallowAs("deployments: load deployment", null));
     const slug = d?.name ?? d?.id;
-    if (d && slug && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug)) {
+    const handle = tenantAppHandle();
+    if (d && slug && handle && isDnsLabel(appHostLabel(handle, slug))) {
       res.writeHead(302, {
-        location: `https://${slug}.${deps.deployAppsDomain}${subPath}${url.search}`,
+        location: `https://${appHostLabel(handle, slug)}.${deps.deployAppsDomain}${subPath}${url.search}`,
         "cache-control": "no-store",
       });
       res.end();
@@ -144,11 +154,15 @@ async function proxyAdminDeployment(ctx: BaseCtx): Promise<void> {
     ))
   )
     return;
-  const deployment = (await app.listDeployments()).find((d) => d.id === parts.id);
-  const actor = await authorizeAdmin({ req, res, deps, capability: null }, deployment?.ownerScopeId ?? orgScope(deps));
+  const found = await app.getDeployment(parts.id);
+  const deployment = found?.id === parts.id ? found : undefined;
+  const actor = await authorizeAdmin(
+    { req, res, deps, capability: null, tenant: ctx.tenant },
+    deployment?.ownerScopeId ?? orgScope(deps),
+  );
   if (!actor) return;
   if (!deployment) return sendJson(res, 404, { error: "not_found" });
-  audit(deps, {
+  audit(ctx, {
     principalId: actor.id,
     action: "deployment.visit",
     resource: deployment.id,
@@ -200,8 +214,10 @@ interface DeploymentHttp2Connection {
 }
 const deploymentHttp2Sessions = new Map<string, DeploymentHttp2Connection>();
 
+const TRACE_HEADERS = ["sentry-trace", "baggage", "traceparent", "tracestate"];
+
 function forwardableHeaders(req: BaseCtx["req"]): Record<string, string | string[]> {
-  const out = proxyHeaders(req.headers, ["host", ...GATEWAY_AUTH_HEADERS]);
+  const out = proxyHeaders(req.headers, ["host", ...GATEWAY_AUTH_HEADERS, ...TRACE_HEADERS]);
   const kept = String(out.cookie ?? "")
     .split(";")
     .map((part) => part.trim())
@@ -209,12 +225,6 @@ function forwardableHeaders(req: BaseCtx["req"]): Record<string, string | string
   if (kept.length) out.cookie = kept.join("; ");
   else delete out.cookie;
   return out;
-}
-
-const APP_SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads";
-
-function frameAncestorsDirective(ancestors: readonly string[]): string {
-  return `frame-ancestors 'self' ${ancestors.join(" ")}`;
 }
 
 function cspMentionsFrameAncestors(value: string | string[] | undefined): boolean {
@@ -247,8 +257,8 @@ function gatewaySafeResponseHeaders(
   if (sandbox) {
     const existing = out["content-security-policy"];
     out["content-security-policy"] = existing
-      ? [...(Array.isArray(existing) ? existing : [existing]), APP_SANDBOX_CSP]
-      : APP_SANDBOX_CSP;
+      ? [...(Array.isArray(existing) ? existing : [existing]), UNTRUSTED_CONTENT_SANDBOX_CSP]
+      : UNTRUSTED_CONTENT_SANDBOX_CSP;
   }
   if (frameAncestors?.length && !out["x-frame-options"] && !cspMentionsFrameAncestors(out["content-security-policy"])) {
     const directive = frameAncestorsDirective(frameAncestors);
@@ -431,21 +441,16 @@ function proxyReachHttp2(
       const safeHeaders = gatewaySafeResponseHeaders(responseHeaders, sandbox, frameAncestors);
       if (frameAncestors !== undefined) res.removeHeader("content-security-policy");
       res.writeHead(status, safeHeaders);
-      up.pipe(res, { end: false });
+      relayStream(up, res, { end: false });
     });
     up.on("error", fail);
     if (replaySafe) up.end();
     else if (bufferedBody !== null) up.end(bufferedBody);
-    else req.pipe(up);
+    else relayStream(req, up);
   };
   start(false);
 }
 
-// --- cold-start warming page -------------------------------------------------
-// AWS microVMs auto-resume on first connect, which can take many seconds. During
-// that window a browser navigation would otherwise hang for the full dial timeout
-// and then land on raw gateway JSON. For document requests we instead answer
-// quickly with a small self-refreshing "warming up" page.
 const WARM_RECENT_MS = 60_000;
 const COLD_FIRST_BYTE_TIMEOUT_MS = 4_000;
 const upstreamLastOk = new Map<string, number>();
@@ -513,7 +518,6 @@ function sendWarmingPage(res: BaseCtx["res"]): void {
   });
   res.end(WARMING_PAGE_HTML);
 }
-// -----------------------------------------------------------------------------
 
 async function proxyReach(
   ctx: BaseCtx,
@@ -554,6 +558,19 @@ async function proxyReach(
       viewerIdentityKey(ctx.secret, reach.id),
     );
   }
+  if (ctx.upgrade) {
+    const target = {
+      tls: reach.endpoint.tls === true,
+      hostname: host,
+      port,
+      path: subPath + url.search,
+      headers,
+      timeoutMs: deps.deployDialTimeoutMs ?? CONFIG_DEFAULTS.deployDialTimeoutMs,
+      ...deploymentProxyAgent(reach.endpoint.socksProxyPort),
+    };
+    relayWebSocket(res, ctx.upgrade, target, "deployment-websocket");
+    return;
+  }
   if (/(?:^|,)\s*chunked\s*$/i.test(String(req.headers["transfer-encoding"] ?? ""))) {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -589,12 +606,11 @@ async function proxyReach(
     (upRes) => {
       up.setTimeout(0);
       markUpstreamUp(upstreamKey);
-      upRes.on("error", () => res.destroy());
       armThrottleShield(upstreamKey, upRes.statusCode ?? 0, upRes);
       const headers = gatewaySafeResponseHeaders(upRes.headers, opts?.sandbox ?? false, opts?.frameAncestors);
       if (opts?.frameAncestors !== undefined) res.removeHeader("content-security-policy");
       res.writeHead(upRes.statusCode ?? 502, headers);
-      upRes.pipe(res);
+      relayStream(upRes, res);
     },
   );
   const dialMs = warmingDialTimeoutMs(
@@ -613,9 +629,8 @@ async function proxyReach(
     else if (!res.headersSent) sendJson(res, 502, { error: "bad_gateway", message: "deployment unreachable" });
     else res.end();
   });
-  req.on("error", () => up.destroy());
   if (bufferedBody !== null) up.end(bufferedBody);
-  else req.pipe(up);
+  else relayStream(req, up);
   return;
 }
 
@@ -803,19 +818,20 @@ export async function proxyDeploymentSubdomain(ctx: BaseCtx): Promise<boolean> {
     sendJson(res, 503, { error: "unavailable", message: "app gateway is not configured" });
     return true;
   }
-  const rawHost = (req.headers.host ?? "").split(":")[0]!.toLowerCase();
-  const suffix = `.${appsDomain.toLowerCase()}`;
-  if (!rawHost || !rawHost.endsWith(suffix)) {
+  const label = labelOfAppHost(req.headers.host, appsDomain);
+  if (label === undefined) {
     if (!fromAppHost) return false;
     sendJson(res, 404, { error: "not_found" });
     return true;
   }
-  const slug = rawHost.slice(0, -suffix.length);
-  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug)) {
+  const rawHost = `${label}.${appsDomain.toLowerCase()}`;
+  const handle = tenantAppHandle();
+  const slug = appNameFromLabel(label, handle);
+  if (!slug || !isDnsLabel(label)) {
     sendJson(res, 404, { error: "not_found" });
     return true;
   }
-  if (!["GET", "HEAD", "OPTIONS"].includes(ctx.method)) {
+  if (ctx.upgrade || !["GET", "HEAD", "OPTIONS"].includes(ctx.method)) {
     const origin = req.headers.origin;
     const site = req.headers["sec-fetch-site"];
     if ((origin !== undefined && origin !== `https://${rawHost}`) || (site !== undefined && site !== "same-origin")) {
@@ -840,7 +856,7 @@ export async function proxyDeploymentSubdomain(ctx: BaseCtx): Promise<boolean> {
     cleanUrlRedirect();
     return true;
   }
-  const deployment = await app.getDeployment(slug).catch(() => null);
+  const deployment = await app.getDeployment(slug).catch(swallowAs("deployments: load deployment", null));
   const externalAllowed = deployment
     ? await externalAppSharingAllowed(deps.featureFlags, deployment.ownerScopeId)
     : false;
@@ -848,13 +864,17 @@ export async function proxyDeploymentSubdomain(ctx: BaseCtx): Promise<boolean> {
   const sessionSecret = deps.deployAppsSessionSecret;
   const loginUrl = deps.deployAppsLoginUrl;
   const wantsHtml = ctx.method === "GET" && String(req.headers.accept ?? "").includes("text/html");
-  let session = sessionSecret ? portalSession(req.headers.cookie, sessionSecret) : null;
+  let session = sessionSecret ? portalSession(req.headers.cookie, sessionSecret, Date.now()) : null;
   const dest = req.headers["sec-fetch-dest"];
   const site = req.headers["sec-fetch-site"];
   const framed = dest === "iframe" || site === "same-origin";
   const embedAncestors = framed ? (deployment?.embedAncestors ?? []) : [];
   if (!session && sessionSecret && embedAncestors.length) {
-    session = portalSessionFrom(req.headers.cookie, FRAME_SESSION_COOKIE, sessionSecret);
+    session = portalSessionFrom(req.headers.cookie, FRAME_SESSION_COOKIE, sessionSecret, Date.now());
+  }
+  if (session?.t !== undefined && session.t !== ctx.tenant?.id) {
+    sendJson(res, 404, { error: "not_found" });
+    return true;
   }
   const sub = session?.sub;
   if (embedAncestors.length) res.setHeader("content-security-policy", frameAncestorsDirective(embedAncestors));
@@ -865,7 +885,9 @@ export async function proxyDeploymentSubdomain(ctx: BaseCtx): Promise<boolean> {
   if (!sub && !isPublic) {
     const qs = url.searchParams.toString();
     const returnTo = `https://${rawHost}${safePathname}?${qs ? `${qs}&` : ""}dpl_signin=1`;
-    const signIn = `${loginUrl}${deps.deployAppsLoginPath ?? "/auth/login"}?returnTo=${encodeURIComponent(returnTo)}`;
+    const signIn = handle
+      ? `${loginUrl}/auth/host?to=${encodeURIComponent(returnTo)}`
+      : `${loginUrl}${deps.deployAppsLoginPath ?? "/auth/login"}?returnTo=${encodeURIComponent(returnTo)}`;
     if (!wantsHtml) {
       sendJson(res, 401, { error: "unauthorized", message: "sign-in required", loginUrl: signIn });
     } else if (signInAttempted) {
@@ -885,7 +907,7 @@ export async function proxyDeploymentSubdomain(ctx: BaseCtx): Promise<boolean> {
   url.searchParams.delete("__qm_no_shell");
   const isTopDocument = String(req.headers["sec-fetch-dest"] ?? "") === "document";
   const isShellRequest = pathname.startsWith(APP_SHELL_PATH_PREFIX);
-  const canManage = sub && !session?.appOnly ? await app.canManageDeployment(slug, sub) : false;
+  const canManage = sub && !session?.appOnly ? await app.canManageDeployment(slug, { actorId: sub }) : false;
   let authenticatedPermission: Permission | null = null;
   if (sub && deployment) {
     if (session?.appOnly) {
@@ -932,9 +954,16 @@ export async function proxyDeploymentSubdomain(ctx: BaseCtx): Promise<boolean> {
       return true;
     }
     if (isShellRequest) {
-      if (pathname === "/__claw__/version" && deployment)
-        sendJson(res, 200, { version: deployment.appliedVersion ?? deployment.currentVersion });
-      else if (annotationsEnabled && (pathname === "/__claw__/annotate.js" || pathname === "/__claw__/annotate.css")) {
+      if (pathname === "/__claw__/version" && deployment) {
+        const draft = (await app.deploymentLiveEdit(deployment.id))?.draft;
+        sendJson(res, 200, {
+          version: deployment.appliedVersion ?? deployment.currentVersion,
+          ...(draft ? { live: draft.reloads } : {}),
+        });
+      } else if (
+        annotationsEnabled &&
+        (pathname === "/__claw__/annotate.js" || pathname === "/__claw__/annotate.css")
+      ) {
         const kind = pathname.endsWith(".js") ? "js" : "css";
         res.writeHead(200, {
           "content-type": kind === "js" ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8",
@@ -968,7 +997,7 @@ export async function proxyDeploymentSubdomain(ctx: BaseCtx): Promise<boolean> {
           canManage || isPublic || session?.appOnly ? { bypassAcl: true } : undefined,
         );
   if (reach.status === "denied") {
-    const owner = (await app.getDeployment(slug).catch(() => null))?.ownerScopeId;
+    const owner = (await app.getDeployment(slug).catch(swallowAs("deployments: load deployment", null)))?.ownerScopeId;
     const ev = {
       at: Date.now(),
       principalId: viewer,
@@ -978,20 +1007,19 @@ export async function proxyDeploymentSubdomain(ctx: BaseCtx): Promise<boolean> {
       status: "denied",
     };
     const hour = Math.floor(ev.at / 3_600_000);
-    if (deps.auditLog?.recordOnce) await deps.auditLog.recordOnce(`reach_denied|${viewer}|${slug}|${hour}`, ev);
-    else deps.auditLog?.record(ev);
+    if (deps.auditLog?.recordOnce)
+      await deps.auditLog.recordOnce(tenantOf(ctx), `reach_denied|${viewer}|${slug}|${hour}`, ev);
+    else deps.auditLog?.record(tenantOf(ctx), ev);
   }
   if (reach.status === "denied" && ctx.method === "POST" && pathname === REQUEST_ACCESS_PATH) {
-    const d = await app.getDeployment(slug).catch(() => null);
+    const d = await app.getDeployment(slug).catch(swallowAs("deployments: load deployment", null));
     if (!d) {
       sendJson(res, 404, { error: "not_found" });
       return true;
     }
-    // The recipient is the app's owner: the personal home scope if it has one, else whoever created it.
     const [ownerKind, ownerRef] = String(d.ownerScopeId).split(":", 2);
     const ownerId = ownerKind === "personal" && ownerRef ? ownerRef : d.createdBy;
     const label = d.displayName ?? d.name ?? slug;
-    // One request per visitor per app per day — the idempotent outbox absorbs button mashing.
     const day = Math.floor(Date.now() / 86_400_000);
     try {
       await app.enqueueDelivery({
@@ -1071,32 +1099,7 @@ function signInFailedHtml(signIn: string): string {
 }
 
 const deploymentId = async (app: App, idOrName: string): Promise<string | undefined> =>
-  (await app.listDeployments()).find((d) => d.id === idOrName || d.name === idOrName)?.id;
-
-function deploymentGitParts(pathname: string): { id: string; tail: string } | null {
-  const prefix = "/v1/deployments/";
-  if (!pathname.startsWith(prefix)) return null;
-  const rest = pathname.slice(prefix.length);
-  const marker = "/git/";
-  const markerAt = rest.indexOf(marker);
-  if (markerAt < 0) return null;
-  const tail = rest.slice(markerAt + marker.length);
-  if (!tail) return null;
-  try {
-    return { id: decodeURIComponent(rest.slice(0, markerAt)), tail };
-  } catch {
-    return null;
-  }
-}
-
-function isDeploymentGitRoute(method: string, pathname: string): boolean {
-  const parts = deploymentGitParts(pathname);
-  if (!parts) return false;
-  return (
-    (method === "GET" && parts.tail === "info/refs") ||
-    (method === "POST" && (parts.tail === "git-upload-pack" || parts.tail === "git-receive-pack"))
-  );
-}
+  (await app.getDeployment(idOrName))?.id;
 
 function gitServiceOf(tail: string, url: URL): "git-upload-pack" | "git-receive-pack" | null {
   if (tail === "git-upload-pack" || tail === "git-receive-pack") return tail;
@@ -1253,7 +1256,7 @@ async function serveDeploymentGit(ctx: BaseCtx): Promise<void> {
         body,
       });
     const result = isPush
-      ? await ctx.app.runDeploymentGitPush(parts.id, async () => {
+      ? await ctx.app.runDeploymentGitPush(parts.id, access?.principalId, async () => {
           if (
             access?.principalId &&
             !(await ctx.app.authorizesDeploymentGitAccess(parts.id, access.principalId, "write"))
@@ -1299,7 +1302,7 @@ async function deploymentGitUrl(ctx: ApiCtx): Promise<void> {
   if (!capability)
     return sendJson(res, 403, { error: "forbidden", message: "a git URL requires an agent capability token" });
   if (!ctx.secret) return sendJson(res, 503, { error: "unavailable", message: "core signing secret not configured" });
-  const result = await app.deploymentGitUrlFor(params.id!, capability.actorId, {
+  const result = await app.deploymentGitUrlFor(params.id!, capability, {
     secret: ctx.secret,
     baseUrl: gitUrlBase(ctx),
   });
@@ -1319,17 +1322,34 @@ async function createDeployment(ctx: ApiCtx): Promise<void> {
   }
 }
 
+function webUrlOf(id: string): string {
+  return `/deployments/${encodeURIComponent(id)}/`;
+}
+
 async function listDeployments(ctx: ApiCtx): Promise<void> {
   const { res, app, url, secret, capability, actor } = ctx;
   const principalId = capability?.actorId ?? actor?.p ?? url.searchParams.get("principalId");
-  if (!principalId) return sendJson(res, 200, { deployments: (await app.listDeployments()).map(deploymentView) });
-  const visible = await app.listDeploymentsForViewer(principalId);
+  if (!principalId) return sendJson(res, 400, { error: "bad_request", message: "principalId required" });
+  const viewer = capability ?? { actorId: principalId };
+  const visible = await app.listDeploymentsForViewer(viewer);
   const baseUrl = gitUrlBase(ctx);
+  const ownerOf = (d: { ownerScopeId?: string }) =>
+    d.ownerScopeId?.startsWith("personal:") ? d.ownerScopeId.slice("personal:".length) : undefined;
+  const names = await createPersonNames({ users: ctx.deps.users, directory: ctx.deps.directory }).labels(
+    visible.flatMap((d) => [ownerOf(d), d.createdBy].filter((id): id is string => !!id)),
+  );
   const deployments = await Promise.all(
     visible.map(async (d) => {
-      if (!secret) return d;
-      const git = await app.deploymentGitUrlFor(d.id, principalId, { secret, baseUrl });
-      return git ? { ...d, gitUrl: git.url } : d;
+      const owner = ownerOf(d);
+      const named = {
+        ...d,
+        webUrl: webUrlOf(d.id),
+        ...(owner ? { ownerName: names.get(owner)! } : {}),
+        ...(d.createdBy ? { createdByName: names.get(d.createdBy)! } : {}),
+      };
+      if (!secret) return named;
+      const git = await app.deploymentGitUrlFor(d.id, viewer, { secret, baseUrl });
+      return git ? { ...named, gitUrl: git.url } : named;
     }),
   );
   return sendJson(res, 200, { deployments });
@@ -1405,19 +1425,30 @@ async function fetchDeployment(ctx: ApiCtx): Promise<void> {
 }
 
 export async function getDeployment(ctx: ApiCtx): Promise<void> {
-  const { res, app, url, secret, capability, params } = ctx;
-  const principalId = capability ? capability.actorId : url.searchParams.get("principalId");
-  const id = params.id!;
-  let deployment;
-  if (principalId) {
-    deployment = (await app.listDeploymentsForViewer(principalId)).find((d) => d.id === id || d.name === id);
-  } else {
-    const stored = (await app.listDeployments()).find((d) => d.id === id || d.name === id);
-    deployment = stored ? deploymentView(stored) : undefined;
-  }
-  if (!deployment) return sendJson(res, 404, { error: "not_found" });
-  if (!principalId || !secret) return sendJson(res, 200, { deployment });
-  const git = await app.deploymentGitUrlFor(deployment.id, principalId, { secret, baseUrl: gitUrlBase(ctx) });
+  const { res, app, url, secret, capability, actor, params } = ctx;
+  const principalId = capability?.actorId ?? actor?.p ?? url.searchParams.get("principalId");
+  if (!principalId) return sendJson(res, 400, { error: "bad_request", message: "principalId required" });
+  const stored = await app.getDeployment(params.id!);
+  const viewer = capability ?? { actorId: principalId };
+  const permission = stored ? await app.deploymentGitPermissionFor(stored.id, viewer) : null;
+  if (!stored || !permission) return sendJson(res, 404, { error: "not_found" });
+  const draft = permission === "write" ? (await app.deploymentLiveEdit(stored.id))?.draft : null;
+  const deployment = {
+    ...deploymentView(stored),
+    permission,
+    webUrl: webUrlOf(stored.id),
+    ...(draft
+      ? {
+          savedEdits: {
+            savedAt: draft.savedAt,
+            ...(draft.publishAt ? { publishAt: draft.publishAt } : {}),
+            ...(draft.failure ? { publishFailure: draft.failure } : {}),
+          },
+        }
+      : {}),
+  };
+  if (!secret) return sendJson(res, 200, { deployment });
+  const git = await app.deploymentGitUrlFor(deployment.id, viewer, { secret, baseUrl: gitUrlBase(ctx) });
   return sendJson(res, 200, { deployment: git ? { ...deployment, gitUrl: git.url } : deployment });
 }
 
@@ -1430,7 +1461,7 @@ async function rollbackDeployment(ctx: ApiCtx): Promise<void> {
   if (typeof b.version !== "number")
     return sendJson(res, 400, { error: "bad_request", message: "version (number) required" });
   try {
-    await app.rollbackDeployment(id, b.version);
+    await app.rollbackDeployment(id, b.version, ctx.capability?.actorId ?? ctx.actor?.p);
     return sendJson(res, 200, { ok: true });
   } catch (e) {
     return sendJson(res, 400, { error: "rollback_failed", message: errMessage(e) });
@@ -1450,7 +1481,9 @@ async function redeployDeployment(ctx: ApiCtx): Promise<void> {
     });
   }
   try {
-    return sendJson(res, 200, { deployment: deploymentView(await app.redeploy(id, body)) });
+    const actor = ctx.capability?.actorId ?? ctx.actor?.p;
+    const input = actor ? { ...body, actor } : body;
+    return sendJson(res, 200, { deployment: deploymentView(await app.redeploy(id, input)) });
   } catch (e) {
     return sendJson(res, 400, { error: "deploy_failed", message: errMessage(e) });
   }
@@ -1458,7 +1491,9 @@ async function redeployDeployment(ctx: ApiCtx): Promise<void> {
 
 async function callerMayManageDeployment(ctx: ApiCtx, id: string): Promise<boolean> {
   const principalId = ctx.capability?.actorId ?? ctx.actor?.p;
-  return !principalId || ctx.app.canManageDeployment(id, principalId, ctx.capability?.scopeId);
+  return principalId
+    ? ctx.app.canManageDeployment(id, ctx.capability ?? { actorId: principalId }, ctx.capability?.scopeId)
+    : false;
 }
 
 export async function archiveDeployment(ctx: ApiCtx): Promise<void> {
@@ -1476,18 +1511,17 @@ export async function archiveDeployment(ctx: ApiCtx): Promise<void> {
 }
 
 export async function restoreDeployment(ctx: ApiCtx): Promise<void> {
-  const { res, app, params, capability, body } = ctx;
+  const { res, app, params, capability } = ctx;
   const id = await deploymentId(app, params.id!);
   if (!id) return sendJson(res, 404, { error: "not_found" });
   if (!(await callerMayManageDeployment(ctx, id)))
     return sendJson(res, 403, { error: "forbidden", message: "only someone who manages this app can restore it" });
   try {
-    const principalId =
-      capability?.actorId ??
-      ctx.actor?.p ??
-      (isObj(body) && typeof body.principalId === "string" ? body.principalId : undefined);
     return sendJson(res, 200, {
-      deployment: { ...deploymentView(await app.restoreDeployment(id, principalId)), permission: "write" },
+      deployment: {
+        ...deploymentView(await app.restoreDeployment(id, capability?.actorId ?? ctx.actor?.p)),
+        permission: "write",
+      },
     });
   } catch (e) {
     return sendJson(res, 400, { error: "restore_failed", message: errMessage(e) });
@@ -1558,149 +1592,44 @@ async function setDeploymentAlwaysOn(ctx: ApiCtx): Promise<void> {
   }
 }
 
-type ShareTarget =
-  | { kind: "ok"; scope: string; label: string }
-  | { kind: "none" }
-  | { kind: "ambiguous"; candidates: Array<{ principalId: string; displayName: string }> }
-  | { kind: "invalid"; message: string };
+const VISIBLE_DEPLOYMENTS_PRINCIPAL = "deployment-export";
 
-export function resolveShareTarget(
-  app: App,
-  input: { scope?: string; recipient?: string; email?: string },
-): Promise<ShareTarget> {
-  return resolveShareTargetGrammar(app, input, {
-    allowEmail: true,
-    invalidScope: (scope) => `invalid scope "${scope}" — use "org" or a scope id like personal:<id> or org:<id>`,
-    targetRequired: 'a target is required: pass `scope` ("org" or a scope id) or `recipient` (a teammate\'s name)',
+async function visibleDeploymentsExport(ctx: BaseCtx): Promise<void> {
+  const { res, app, deps, url } = ctx;
+  if (!exportTokenAccepted(ctx, deps.spendExportToken)) return;
+  const requested = url.searchParams.get("principalId")?.trim();
+  if (!requested) return sendJson(res, 400, { error: "bad_request", message: "principalId required" });
+  const principalId = canonicalPerson(requested);
+  const [visible, all] = await Promise.all([
+    app.listDeploymentsForViewer({ actorId: principalId }),
+    app.listDeployments(),
+  ]);
+  const byId = new Map(all.map((d) => [d.id, d]));
+  const deployments = visible
+    .filter((d) => d.status !== "archived")
+    .map((d) => ({
+      id: d.id,
+      ...(d.name ? { name: d.name } : {}),
+      ...(d.displayName ? { displayName: d.displayName } : {}),
+      url: appUrlOf(byId.get(d.id) ?? d, { sharedWebUrl: deps.portalUrl, appsDomain: deps.deployAppsDomain }) ?? null,
+      createdBy: d.createdBy,
+      permission: d.permission,
+      ...(d.updatedAt !== undefined ? { updatedAt: d.updatedAt } : {}),
+      ...(d.lastAccessAt !== undefined ? { lastAccessAt: d.lastAccessAt } : {}),
+    }));
+  audit(ctx, {
+    principalId: VISIBLE_DEPLOYMENTS_PRINCIPAL,
+    action: "deployment.export",
+    resource: principalId,
+    scopeLabel: orgScope(deps),
+    detail: `deployments=${deployments.length}`,
   });
-}
-
-export async function getDeploymentShares(ctx: ApiCtx): Promise<void> {
-  const { res, app, params, capability } = ctx;
-  if (!capability) return sendJson(res, 403, { error: "forbidden" });
-  const deployment = await app.getDeployment(params.id!);
-  if (!deployment) return sendJson(res, 404, { error: "not_found" });
-  if (deployment.ownerScopeId !== `personal:${capability.actorId}`)
-    return sendJson(res, 403, { error: "forbidden", message: "Only the owner can edit app permissions." });
-  const externalSharing = await externalAppSharingAllowed(ctx.deps.featureFlags, deployment.ownerScopeId);
-  return sendJson(res, 200, {
-    public: deployment.public === true && externalSharing,
-    externalSharing,
-    grantees: await app.deploymentGrantees(deployment.id),
-  });
-}
-
-export async function shareDeployment(ctx: ApiCtx): Promise<void> {
-  const { res, app, params, body, capability } = ctx;
-  if (!capability)
-    return sendJson(res, 403, { error: "forbidden", message: "sharing requires an agent capability token" });
-  const b = (isObj(body) ? body : {}) as {
-    scope?: unknown;
-    recipient?: unknown;
-    email?: unknown;
-    access?: unknown;
-    public?: unknown;
-  };
-  if (b.public !== undefined) {
-    if (typeof b.public !== "boolean")
-      return sendJson(res, 400, { error: "bad_request", message: "public must be a boolean" });
-    if (b.scope !== undefined || b.recipient !== undefined || b.email !== undefined || b.access !== undefined)
-      return sendJson(res, 400, {
-        error: "bad_request",
-        message: "public access and person/scope access must be changed separately",
-      });
-    try {
-      const deployment = await app.setDeploymentPublic(params.id!, b.public, { createdBy: capability.actorId });
-      return sendJson(res, 200, {
-        ok: true,
-        public: deployment.public === true,
-        reach: deployment.public === true ? "anyone with the link" : "restricted",
-        grantees: await app.deploymentGrantees(deployment.id),
-      });
-    } catch (e) {
-      const msg = errMessage(e);
-      let status = 400;
-      let error = "share_failed";
-      if (/no such app/.test(msg)) {
-        status = 404;
-        error = "not_found";
-      } else if (/only the owner/.test(msg)) {
-        status = 403;
-        error = "forbidden";
-      } else if (msg === EXTERNAL_APP_SHARING_OFF) {
-        status = 403;
-        error = "external_sharing_disabled";
-      }
-      return sendJson(res, status, { error, message: msg });
-    }
-  }
-  if (b.email !== undefined && typeof b.email !== "string")
-    return sendJson(res, 400, { error: "bad_request", message: "email must be a string" });
-  if (b.email !== undefined && (b.scope !== undefined || b.recipient !== undefined))
-    return sendJson(res, 400, { error: "bad_request", message: "pass only one of email, scope, or recipient" });
-  const access = typeof b.access === "string" ? b.access.toLowerCase() : "view";
-  if (access !== "view" && access !== "manage" && access !== "none") {
-    return sendJson(res, 400, { error: "bad_request", message: 'access must be "view", "manage", or "none"' });
-  }
-  let permission: Permission | null = "read";
-  if (access === "none") permission = null;
-  else if (access === "manage") permission = "write";
-  const target = await resolveShareTarget(app, {
-    ...(typeof b.scope === "string" ? { scope: b.scope } : {}),
-    ...(typeof b.recipient === "string" ? { recipient: b.recipient } : {}),
-    ...(typeof b.email === "string" ? { email: b.email } : {}),
-  });
-  if (target.kind === "invalid") return sendJson(res, 400, { error: "bad_request", message: target.message });
-  if (target.kind === "none")
-    return sendJson(res, 404, {
-      error: "recipient_not_found",
-      message: `no teammate matches "${String(b.recipient)}"`,
-    });
-  if (target.kind === "ambiguous")
-    return sendJson(res, 409, {
-      error: "ambiguous_recipient",
-      message: "more than one teammate matches",
-      candidates: target.candidates,
-    });
-  try {
-    const invite =
-      typeof b.email === "string" && permission === "read"
-        ? await app.inviteToDeployment(params.id!, b.email, capability.actorId)
-        : undefined;
-    const grantees =
-      invite?.grantees ??
-      (await app.shareDeployment(params.id!, target.scope, permission, { createdBy: capability.actorId }));
-    const orgGrant = grantees.find((g) => parseScopeId(g.scope).kind === "org");
-    let reach = "owner-only";
-    if (orgGrant) reach = `everyone in ${parseScopeId(orgGrant.scope).ref}`;
-    else if (grantees.length) reach = `${grantees.length} grantee${grantees.length === 1 ? "" : "s"}`;
-    const deployment = await app.getDeployment(params.id!);
-    return sendJson(res, 200, {
-      ok: true,
-      target: { scope: target.scope, label: target.label },
-      access,
-      reach,
-      ...(invite ? { invitation: invite.invitation } : {}),
-      public:
-        deployment?.public === true &&
-        (await externalAppSharingAllowed(ctx.deps.featureFlags, deployment.ownerScopeId)),
-      grantees,
-    });
-  } catch (e) {
-    const msg = errMessage(e);
-    let status = 400;
-    if (/no such app/.test(msg)) status = 404;
-    else if (/only the owner/.test(msg) || msg === EXTERNAL_APP_SHARING_OFF) status = 403;
-    let error = "share_failed";
-    if (status === 404) error = "not_found";
-    else if (msg === EXTERNAL_APP_SHARING_OFF) error = "external_sharing_disabled";
-    else if (status === 403) error = "forbidden";
-    return sendJson(res, status, { error, message: msg });
-  }
+  sendJson(res, 200, { principalId, deployments });
 }
 
 export const deploymentRawRoutes: ReadonlyArray<Route<BaseCtx>> = [
-  { match: isDeploymentGitRoute, auth: "public", handle: serveDeploymentGit },
+  { method: "GET", path: "/v1/deployments/export", auth: "public", handle: visibleDeploymentsExport },
+  { match: isDeploymentGitRoute, auth: "public", tenant: deploymentGitTenant, handle: serveDeploymentGit },
   {
     match: (m, p) =>
       p.startsWith("/v1/admin/deployments/") &&
@@ -1709,24 +1638,71 @@ export const deploymentRawRoutes: ReadonlyArray<Route<BaseCtx>> = [
     auth: "source",
     handle: proxyAdminDeployment,
   },
-  { match: (_m, p) => p.startsWith("/d/"), auth: "source", handle: proxyDeployment },
+  { match: (_m, p) => p.startsWith("/d/"), auth: "source", tenant: deploymentAppTenant, handle: proxyDeployment },
 ];
 
 export const deploymentRoutes: ReadonlyArray<Route<ApiCtx>> = [
-  { method: "POST", path: "/v1/deployments", auth: "source", handle: createDeployment },
-  { method: "GET", path: "/v1/deployments", auth: "either", handle: listDeployments },
-  { method: "GET", path: "/v1/deployments/:id", auth: "either", handle: getDeployment },
+  { method: "POST", path: "/v1/deployments", actor: "body.createdBy", auth: "source", handle: createDeployment },
+  {
+    method: "GET",
+    path: "/v1/deployments",
+    browser: true,
+    actor: "query.principalId",
+    auth: "either",
+    handle: listDeployments,
+  },
+  {
+    method: "GET",
+    path: "/v1/deployments/:id",
+    browser: true,
+    actor: "query.principalId",
+    auth: "either",
+    handle: getDeployment,
+  },
   { method: "GET", path: "/v1/deployments/:id/fetch", auth: "either", handle: fetchDeployment },
   { method: "GET", path: "/v1/deployments/:id/logs", auth: "either", handle: deploymentLogs },
   { method: "GET", path: "/v1/deployments/:id/git-url", auth: "either", handle: deploymentGitUrl },
-  { method: "GET", path: "/v1/deployments/:id/share", auth: "either", handle: getDeploymentShares },
-  { method: "POST", path: "/v1/deployments/:id/share", auth: "either", handle: shareDeployment },
   { method: "POST", path: "/v1/deployments/:id/rollback", auth: "source", handle: rollbackDeployment },
   { method: "POST", path: "/v1/deployments/:id/redeploy", auth: "source", handle: redeployDeployment },
-  { method: "POST", path: "/v1/deployments/:id/archive", auth: "either", handle: archiveDeployment },
-  { method: "POST", path: "/v1/deployments/:id/restore", auth: "either", handle: restoreDeployment },
-  { method: "POST", path: "/v1/deployments/:id/name", auth: "either", handle: renameDeployment },
-  { method: "POST", path: "/v1/deployments/:id/display-name", auth: "either", handle: setDeploymentDisplayName },
+  {
+    method: "POST",
+    path: "/v1/deployments/:id/archive",
+    browser: true,
+    actor: "person",
+    auth: "either",
+    handle: archiveDeployment,
+  },
+  {
+    method: "POST",
+    path: "/v1/deployments/:id/restore",
+    browser: true,
+    actor: "person",
+    auth: "either",
+    handle: restoreDeployment,
+  },
+  {
+    method: "POST",
+    path: "/v1/deployments/:id/name",
+    browser: true,
+    actor: "person",
+    auth: "either",
+    handle: renameDeployment,
+  },
+  {
+    method: "POST",
+    path: "/v1/deployments/:id/display-name",
+    browser: true,
+    actor: "person",
+    auth: "either",
+    handle: setDeploymentDisplayName,
+  },
   { method: "POST", path: "/v1/deployments/:id/always-on", auth: "either", handle: setDeploymentAlwaysOn },
-  { method: "POST", path: "/v1/deployments/:id/embed-ancestors", auth: "either", handle: setDeploymentEmbedAncestors },
+  {
+    method: "POST",
+    path: "/v1/deployments/:id/embed-ancestors",
+    browser: true,
+    actor: "person",
+    auth: "either",
+    handle: setDeploymentEmbedAncestors,
+  },
 ];

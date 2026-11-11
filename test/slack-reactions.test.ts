@@ -26,6 +26,16 @@ test("normalizeReaction accepts a bare name, strips colons, and lowercases", () 
   assert.equal(normalizeReaction("thumbsup::skin-tone-3"), "thumbsup::skin-tone-3");
 });
 
+test("normalizeReaction strips a long run of trailing colons promptly", () => {
+  assert.equal(normalizeReaction(":smile::"), "smile");
+  assert.equal(normalizeReaction("thumbsup::skin-tone-3::"), "thumbsup::skin-tone-3");
+  const started = performance.now();
+  const name = normalizeReaction(`smile${":".repeat(100_000)}x`);
+  const elapsedMs = performance.now() - started;
+  assert.equal(name, null);
+  assert.ok(elapsedMs < 1_000, `normalizeReaction took ${Math.round(elapsedMs)} ms`);
+});
+
 test("normalizeReaction maps a literal unicode emoji to its Slack short-name", () => {
   assert.equal(normalizeReaction("👀"), "eyes");
   assert.equal(normalizeReaction("✅"), "white_check_mark");
@@ -488,4 +498,16 @@ test("a react directive followed by a huge whitespace run strips in linear time"
   extractReactions("thanks [[react:" + " ".repeat(100000) + "]x");
   extractReactions("[[react: eyes]] tail" + " ".repeat(100000) + "no newline");
   assert.ok(Number(process.hrtime.bigint() - start) / 1e6 < 200);
+});
+
+test("extractReactions stays linear-time on a flood of unterminated directives", () => {
+  const opener = "[[react:";
+  const flood = opener.repeat(16_000);
+  const started = performance.now();
+  const r = extractReactions(flood);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 1_000, `flood took ${Math.round(elapsed)}ms`);
+  assert.deepEqual(r.reactions, []);
+  assert.equal(r.text, flood.slice(0, -opener.length), "only the trailing unterminated directive is stripped");
+  assert.deepEqual(extractReactions("[[react: eyes [[react: tada]]").reactions, [{ names: ["tada"] }]);
 });

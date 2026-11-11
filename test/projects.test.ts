@@ -8,11 +8,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createInsecureTestServer } from "../src/api/server.ts";
+import { configureCommandRules } from "./support/command-rules.ts";
+import { canAdministerLoop } from "../src/api/loop-administration.ts";
+import type { Loop } from "../src/loops/types.ts";
 import { projectRoutes } from "../src/api/routes/projects.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
 import { createDeployService } from "../src/deploy/deploy-service.ts";
 import { createDeployStore } from "../src/deploy/deploy-store.ts";
-import { createProjectStore, projectGroupRef, projectScopeId } from "../src/projects/project-store.ts";
+import {
+  createProjectStore,
+  projectGroupRef,
+  projectScopeId,
+  validProjectIcon,
+} from "../src/projects/project-store.ts";
 import {
   createCanManageScope,
   createCanReadScope,
@@ -20,13 +28,18 @@ import {
   createIsCurrentSharedScopeMember,
   createMembershipControlsScope,
 } from "../src/resolution/scope-membership.ts";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 import { runNowSettled } from "./support/settle.ts";
+import { singleProcessDeps } from "./support/single-process.ts";
+import { testMap, testDeployBackings, testDatabaseUrl } from "./support/test-database.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
+import { isAgentReply } from "../src/sessions/items.ts";
+import { testTenant as tenant } from "./support/test-tenant.ts";
 
 test("ProjectStore atomically maintains a managed-group roster", async () => {
   let at = 10;
-  const projects = createProjectStore(undefined, { id: () => "p1", now: () => at++ });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "p1", now: () => at++ });
   const project = await projects.create({ name: "  Launch Cohort  ", ownerId: "owner" });
   const initialVersion = await projects.version(projectGroupRef(project.id));
   assert.equal(project.name, "Launch Cohort");
@@ -55,28 +68,65 @@ test("session lists check each project once per request and observe membership c
         "group",
         projectScopeId(project.id),
       );
-      await built.sessions.addParticipant(session.id, "member", undefined, { includeHistory: true });
+      await built.sessions.addParticipant(session.id, "member");
       await built.sessions.updateTitle(session.id, `History ${i}`);
     }
-    const get = built.projects.get.bind(built.projects);
-    const membership = built.projects.membership.bind(built.projects);
-    let gets = 0;
-    let memberships = 0;
-    built.projects.get = async (id) => {
-      gets++;
-      return get(id);
-    };
-    built.projects.membership = async (ref, principal) => {
-      memberships++;
-      return membership(ref, principal);
+    const list = built.projects.listForMember.bind(built.projects);
+    let reads = 0;
+    built.projects.listForMember = async (...args) => {
+      reads++;
+      return list(...args);
     };
     assert.equal((await built.app.listSessions("member")).length, 50);
-    assert.equal(gets, 1);
-    assert.equal(memberships, 1);
+    assert.equal(reads, 1);
     await built.projects.removeMember(project.id, "owner", "member");
     assert.deepEqual(await built.app.listSessions("member"), []);
-    assert.equal(gets, 2);
-    assert.equal(memberships, 2);
+    assert.equal(reads, 2);
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
+test("batched loop administration preserves scope rules and observes membership revocation", async () => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "loop-membership-")) }));
+  try {
+    await built.directory.replace([
+      { principalId: "member", slackId: "U_MEMBER", displayName: "Member", type: "internal" },
+    ]);
+    await built.directory.replaceChannels(
+      [
+        { channelId: "C_PRIVATE", name: "private", isPrivate: true },
+        { channelId: "C_PUBLIC", name: "public", isPrivate: false },
+      ],
+      [{ channelId: "C_PRIVATE", principalId: "U_MEMBER" }],
+    );
+    const project = await built.projects.create({ name: "Shared", ownerId: "owner" });
+    await built.projects.addMember(project.id, "owner", "member");
+    const cases = [
+      { owner: "member", ownerScopeId: "personal:member" },
+      { owner: "U_MEMBER", ownerScopeId: "personal:U_MEMBER" },
+      { owner: "other", ownerScopeId: "personal:other" },
+      { owner: "owner", ownerScopeId: projectScopeId(project.id) },
+      { owner: "other", ownerScopeId: "channel:C_PRIVATE" },
+      { owner: "other", ownerScopeId: "channel:C_PUBLIC" },
+      { owner: "member", ownerScopeId: "group:unknown" },
+    ] as Loop[];
+    const member = { actorId: "member" };
+    const expected = await Promise.all(cases.map((loop) => canAdministerLoop(built.app, loop, member)));
+    assert.deepEqual(expected, [true, true, false, true, true, false, false]);
+    const getMany = built.directory.getMany.bind(built.directory);
+    let reads = 0;
+    built.directory.getMany = async (ids) => {
+      reads++;
+      return getMany(ids);
+    };
+    assert.deepEqual(await built.app.loopAdministration(member, [...cases, ...cases]), [...expected, ...expected]);
+    assert.equal(reads, 1);
+    await built.projects.removeMember(project.id, "owner", "member");
+    assert.equal((await built.app.loopAdministration(member, cases))[3], false);
+    const ambient = { owner: "system:ambient:acme", ownerScopeId: "channel:C_PUBLIC" } as Loop;
+    const ambientCaller = { actorId: "system:ambient:acme", botActor: true };
+    assert.deepEqual(await built.app.loopAdministration(ambientCaller, [ambient]), [false]);
   } finally {
     await built.runtime.stop();
   }
@@ -84,7 +134,7 @@ test("session lists check each project once per request and observe membership c
 
 test("ProjectStore rename is owner-only and cleans the name", async () => {
   let at = 100;
-  const projects = createProjectStore(undefined, { id: () => "pr", now: () => at++ });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "pr", now: () => at++ });
   const project = await projects.create({ name: "Before", ownerId: "owner" });
   const versionBefore = await projects.version(projectGroupRef(project.id));
   assert.equal((await projects.rename(project.id, "mallory", "Hijacked")).status, "forbidden");
@@ -104,9 +154,50 @@ test("ProjectStore rename is owner-only and cleans the name", async () => {
   assert.ok(same.status === "ok" && !same.changed);
 });
 
+test("validProjectIcon accepts exactly one emoji or a named custom emoji", () => {
+  const emoji = (value: string) => ({ kind: "emoji", value });
+  for (const ok of [...["🚢", "👩🏽‍💻", "🏳️‍🌈", "🇺🇸", "❤️"].map(emoji), { kind: "custom", name: "party_parrot" }])
+    assert.ok(validProjectIcon(ok), `accepts ${JSON.stringify(ok)}`);
+  assert.ok(validProjectIcon(null));
+  for (const bad of [
+    ...["", "abc", "🚢 ship", "🚢🚢", "©️🚢", "<img>"].map(emoji),
+    { kind: "custom", name: "" },
+    { kind: "custom", name: "x", extra: 1 },
+    "🚢",
+    ":shipit:",
+    42,
+  ])
+    assert.ok(!validProjectIcon(bad), `rejects ${JSON.stringify(bad)}`);
+});
+
+test("ProjectStore icon is member-managed, validated, and not a roster change", async () => {
+  let at = 900;
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "ic", now: () => at++ });
+  const project = await projects.create({ name: "Iconic", ownerId: "owner" });
+  await projects.addMember(project.id, "owner", "member");
+  const groupRef = projectGroupRef(project.id);
+  const versionBefore = await projects.version(groupRef);
+  assert.equal((await projects.setIcon(project.id, "mallory", { kind: "emoji", value: "🚢" })).status, "forbidden");
+  assert.equal((await projects.setIcon("missing", "owner", { kind: "emoji", value: "🚢" })).status, "not_found");
+  assert.equal(
+    (await projects.setIcon(project.id, "owner", { kind: "emoji", value: "not an emoji" })).status,
+    "invalid_icon",
+  );
+  const shipit = { kind: "custom", name: "shipit" } as const;
+  const set = await projects.setIcon(project.id, "member", shipit);
+  assert.ok(set.status === "ok" && set.changed);
+  assert.deepEqual(set.project.icon, shipit);
+  assert.deepEqual((await projects.get(project.id))?.icon, shipit);
+  const same = await projects.setIcon(project.id, "owner", { ...shipit });
+  assert.ok(same.status === "ok" && !same.changed);
+  const cleared = await projects.setIcon(project.id, "owner", null);
+  assert.ok(cleared.status === "ok" && cleared.changed && !("icon" in cleared.project));
+  assert.equal(await projects.version(groupRef), versionBefore, "icon is not a roster change");
+});
+
 test("ProjectStore slack-channel link is member-managed and not a roster change", async () => {
   let at = 500;
-  const projects = createProjectStore(undefined, { id: () => "sl", now: () => at++ });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "sl", now: () => at++ });
   const project = await projects.create({ name: "Linked", ownerId: "owner" });
   await projects.addMember(project.id, "owner", "member");
   const groupRef = projectGroupRef(project.id);
@@ -149,11 +240,10 @@ test("ProjectStore slack-channel link is member-managed and not a roster change"
 
 test("ProjectStore derives membership from the linked channel roster", async () => {
   let at = 900;
-  const projects = createProjectStore(undefined, { id: () => "dr", now: () => at++ });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "dr", now: () => at++ });
   const project = await projects.create({ name: "Derived", ownerId: "owner" });
   const groupRef = projectGroupRef(project.id);
 
-  // no link yet: sync is refused
   assert.equal((await projects.syncChannelMembers(project.id, ["chan-pal"])).status, "forbidden");
 
   await projects.setSlackChannel(project.id, "owner", { channelId: "C1", channelName: "eng" });
@@ -162,31 +252,27 @@ test("ProjectStore derives membership from the linked channel roster", async () 
   assert.ok(synced.status === "ok" && synced.changed);
   assert.notEqual(await projects.version(groupRef), versionLinked, "derived roster change bumps the scope version");
 
-  // union semantics: manual + derived, deduped
   assert.deepEqual(await projects.members(groupRef), ["owner", "chan-pal"]);
   assert.equal(await projects.membership(groupRef, "chan-pal"), true);
   assert.ok((await projects.listForMember("chan-pal")).some((candidate) => candidate.id === project.id));
 
-  // idempotent re-sync: no version churn
   const versionAfter = await projects.version(groupRef);
   const again = await projects.syncChannelMembers(project.id, ["owner", "chan-pal"]);
   assert.ok(again.status === "ok" && !again.changed);
   assert.equal(await projects.version(groupRef), versionAfter);
 
-  // channel rename flows through without a roster-version bump
   const renamed = await projects.syncChannelMembers(project.id, ["owner", "chan-pal"], "eng-renamed");
   assert.ok(renamed.status === "ok" && renamed.changed);
   assert.equal((await projects.slackChannel(groupRef))?.channelName, "eng-renamed");
   assert.equal(await projects.version(groupRef), versionAfter);
 
-  // unlink drops the derived members with the link
   await projects.setSlackChannel(project.id, "owner", null);
   assert.deepEqual(await projects.members(groupRef), ["owner"]);
   assert.equal(await projects.membership(groupRef, "chan-pal"), false);
 });
 
 test("managed groups override Slack membership and historical sessions grant no access", async () => {
-  const projects = createProjectStore(undefined, { id: () => "managed" });
+  const projects = createProjectStore(testMap(), { ...singleProcessDeps(), id: () => "managed" });
   const project = await projects.create({ name: "Managed", ownerId: "owner" });
   const managedScope = projectScopeId(project.id);
   const deps = {
@@ -268,6 +354,36 @@ test("capability scope checks follow current shared rosters", async () => {
   assert.equal(await built.app.authorizesCapabilityScope({ actorId: "member", scopeId: "channel:C-public" }), true);
 });
 
+test("capability scope checks honor a linked identity's room membership", async () => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "capability-linked-")) }));
+  await built.app.upsertDirectory([
+    { principalId: "slack-person@example.com", displayName: "Person", type: "internal" },
+  ]);
+  await built.directory.replaceChannels(
+    [{ channelId: "C-private", name: "private", isPrivate: true }],
+    [{ channelId: "C-private", principalId: "slack-person@example.com" }],
+    1,
+  );
+  await built.directory.replaceGroups([{ groupId: "G1", principalId: "slack-person@example.com" }], 1);
+  const check = (actorId: string, scopeId: string) => built.app.authorizesCapabilityScope({ actorId, scopeId });
+
+  assert.equal(await check("web-person", "channel:C-private"), false);
+  await built.principalLinks.link({
+    principalId: "slack-person@example.com",
+    canonicalId: "web-person",
+    evidence: "test: verified Slack account",
+    linkedBy: "web-person",
+  });
+  assert.equal(await check("web-person", "channel:C-private"), true);
+  assert.equal(await check("web-person", "group:G1"), true);
+  assert.equal(await check("someone-else", "channel:C-private"), false);
+
+  await built.directory.replaceChannels([{ channelId: "C-private", name: "private", isPrivate: true }], [], 2);
+  assert.equal(await check("web-person", "channel:C-private"), false);
+  await built.principalLinks.unlink("slack-person@example.com");
+  assert.equal(await check("web-person", "group:G1"), false);
+});
+
 test("channel capabilities bridge legacy public rosters but still honor deactivation", async () => {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "capability-transition-")) }));
   await built.app.upsertDirectory([{ principalId: "member", displayName: "Member", type: "internal" }]);
@@ -285,6 +401,7 @@ async function listen(server: Server): Promise<string> {
 test("Project routes use ordinary group sessions with the durable roster as authority", async (t) => {
   assert.ok(projectRoutes.every((route) => route.auth === "either"));
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "projects-lean-")) }));
+  await configureCommandRules(built.config);
   const server = createInsecureTestServer(built.app, {});
   const base = await listen(server);
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
@@ -316,7 +433,7 @@ test("Project routes use ordinary group sessions with the durable roster as auth
   assert.equal(projectContext?.sessionCount, 0);
   assert.equal(projectContext?.project?.id, project.id);
   assert.deepEqual(projectContext?.project?.members, [{ principalId: "owner", displayName: "Owner" }]);
-  assert.ok(await built.app.listScopeResources("owner", scope));
+  assert.ok(await built.app.listScopeResources(tenant, "owner", scope));
 
   const turn = (actor: string, threadRef: string, text = "hello project") =>
     built.app.turn({
@@ -335,7 +452,7 @@ test("Project routes use ordinary group sessions with the durable roster as auth
 
   assert.equal((await turn("owner", "web:owner:first", "secret-before-join")).status, "ok");
   assert.equal((await built.runs.list())[0]?.request.scopeVersion, await built.projects.version(groupRef));
-  const [first] = (await built.sessions.scanAll()).filter((session) => session.scopeId === scope);
+  const [first] = await built.sessions.listByScope(scope);
   assert.ok(first);
   assert.equal(first.channelName, "Launch Cohort");
   assert.ok(!(await built.sessions.listByParticipant("outsider")).some((session) => session.id === first.id));
@@ -396,12 +513,9 @@ test("Project routes use ordinary group sessions with the durable roster as auth
     (await built.sessions.listByParticipant("member")).find((session) => session.id === first.id)?.title,
     (await built.sessions.get(first.id))?.title,
   );
-  assert.match(
-    JSON.stringify((await built.app.getSessionForViewer(first.id, "member"))?.entries),
-    /secret-before-join/,
-  );
+  assert.match(JSON.stringify((await built.app.getSessionForViewer(first.id, "member"))?.items), /secret-before-join/);
   assert.equal(await built.app.managesScope("member", scope), true);
-  assert.ok(await built.app.listScopeResources("member", scope));
+  assert.ok(await built.app.listScopeResources(tenant, "member", scope));
   assert.deepEqual(await built.app.listSessionApprovals(pendingBeforeJoin.sessionId!, "member"), []);
   const hiddenBlocked = await turn("member", "web:owner:approval", "new work while blocked");
   assert.equal(
@@ -417,9 +531,10 @@ test("Project routes use ordinary group sessions with the durable roster as auth
     approval: { requestId: pendingApproval.requestId, approved: true },
   });
   assert.equal(forgedApproval.status, "refused");
-  const deployAcl = createAclStore();
+  const deployAcl = createAclStore(createPostgresGrantStore(testDatabaseUrl()));
   const deploy = createDeployService({
-    deployStore: createDeployStore(),
+    ...singleProcessDeps(),
+    deployStore: createDeployStore(testDeployBackings()),
     provider: {
       profile: { managedScaleToZero: false },
       apply: async () => ({ host: "127.0.0.1", port: 19999 }),
@@ -436,7 +551,7 @@ test("Project routes use ordinary group sessions with the durable roster as auth
     entrypoint: "node server.js",
     files: [{ path: "server.js", data: "console.log('ready')" }],
   });
-  await deployAcl.grant({
+  await deployAcl.grant(tenant, {
     ownerScopeId: "personal:owner",
     ref: `deployment:${deployment.id}`,
     granteeScopeId: scope,
@@ -495,8 +610,8 @@ test("Project routes use ordinary group sessions with the durable roster as auth
 
   const forked = await built.app.forkSession(first.id, "owner");
   assert.ok(forked);
-  assert.match(JSON.stringify(forked.entries), /secret-before-join/);
-  assert.match(JSON.stringify(forked.entries), /after joining/);
+  assert.match(JSON.stringify(forked.items), /secret-before-join/);
+  assert.match(JSON.stringify(forked.items), /after joining/);
   assert.equal((await built.sessions.get(forked.session.id))?.title ?? null, null);
 
   const appendForFork = built.sessions.appendMany.bind(built.sessions);
@@ -509,13 +624,13 @@ test("Project routes use ordinary group sessions with the durable roster as auth
     forkCopyStarted = resolve;
   });
   let copyingSessionId: string | undefined;
-  built.sessions.appendMany = async (lease, entries) => {
-    if (!copyingSessionId && lease.sessionId !== first.id && lease.sessionId !== forked.session.id) {
-      copyingSessionId = lease.sessionId;
+  built.sessions.appendMany = async (writer, items) => {
+    if (!copyingSessionId && writer.sessionId !== first.id && writer.sessionId !== forked.session.id) {
+      copyingSessionId = writer.sessionId;
       forkCopyStarted();
       await forkCopyReleased;
     }
-    return appendForFork(lease, entries);
+    return appendForFork(writer, items);
   };
   const racingForkPromise = built.app.forkSession(first.id, "owner");
   await forkCopyStart;
@@ -533,10 +648,10 @@ test("Project routes use ordinary group sessions with the durable roster as auth
   assert.equal(racingFork.session.id, copyingSessionId);
   const ownerForkView = await built.app.getSessionForViewer(racingFork.session.id, "owner");
   const memberForkView = await built.app.getSessionForViewer(racingFork.session.id, "member");
-  assert.match(JSON.stringify(ownerForkView?.entries), /after joining/);
-  assert.match(JSON.stringify(memberForkView?.entries), /after joining/);
+  assert.match(JSON.stringify(ownerForkView?.items), /after joining/);
+  assert.match(JSON.stringify(memberForkView?.items), /after joining/);
   assert.match(
-    JSON.stringify((await built.app.getSessionForViewer(racingFork.session.id, "outsider"))?.entries),
+    JSON.stringify((await built.app.getSessionForViewer(racingFork.session.id, "outsider"))?.items),
     /after joining/,
   );
   assert.equal((await built.app.removeProjectMember(project.id, "owner", "outsider")).status, "ok");
@@ -544,31 +659,8 @@ test("Project routes use ordinary group sessions with the durable roster as auth
   const continuedForkRequest = (await built.sessions.listLlmRequests(racingFork.session.id)).at(-1)!;
   assert.match(JSON.stringify(continuedForkRequest.promptEnvelope), /after joining/);
 
-  const participantOrder: string[] = [];
-  const acquireLease = built.sessions.acquireLease.bind(built.sessions);
-  const addParticipantForOrder = built.sessions.addParticipant.bind(built.sessions);
-  built.sessions.acquireLease = async (sessionId, holder) => {
-    const attempt = await acquireLease(sessionId, holder);
-    participantOrder.push(`lease:${sessionId}`);
-    return attempt;
-  };
-  built.sessions.addParticipant = async (sessionId, principalId, title) => {
-    participantOrder.push(`participant:${sessionId}:${principalId}`);
-    return addParticipantForOrder(sessionId, principalId, title);
-  };
-  try {
-    assert.equal((await turn("owner", "web:owner:second")).status, "ok");
-  } finally {
-    built.sessions.acquireLease = acquireLease;
-    built.sessions.addParticipant = addParticipantForOrder;
-  }
-  const leaseIndex = participantOrder.findIndex((event) => event.startsWith("lease:"));
-  const participantIndex = participantOrder.findIndex((event) => event.startsWith("participant:"));
-  assert.ok(
-    leaseIndex >= 0 && participantIndex > leaseIndex,
-    "Project participant reconciliation happens only after the lease",
-  );
-  const projectSessions = (await built.sessions.scanAll()).filter((session) => session.scopeId === scope);
+  assert.equal((await turn("owner", "web:owner:second")).status, "ok");
+  const projectSessions = await built.sessions.listByScope(scope);
   assert.equal(projectSessions.length, 6);
   for (const session of projectSessions) {
     assert.ok((await built.sessions.listByParticipant("member")).some((candidate) => candidate.id === session.id));
@@ -584,7 +676,7 @@ test("Project routes use ordinary group sessions with the durable roster as auth
         audience: [{ externalId: "outsider" }],
       },
       text: "background project work",
-      triggered: true,
+      origin: { kind: "automation" },
     });
   assert.equal((await background()).status, "ok");
   const removableApprovalThread = "web:member:approval-to-cancel";
@@ -602,7 +694,6 @@ test("Project routes use ordinary group sessions with the durable roster as auth
   await built.identity.reactivate("member");
   assert.equal((await turn("owner", "web:owner:first", "after-reactivation")).status, "ok");
   const reactivatedRequest = (await built.sessions.listLlmRequests(first.id)).at(-1)!;
-  assert.doesNotMatch(JSON.stringify(reactivatedRequest.promptEnvelope), /inactive-gap-secret/);
   assert.match(JSON.stringify(reactivatedRequest.promptEnvelope), /after-reactivation/);
   await built.identity.deactivate("owner");
   assert.deepEqual(await built.app.listProjects("member"), []);
@@ -613,12 +704,12 @@ test("Project routes use ordinary group sessions with the durable roster as auth
 
   const addParticipant = built.sessions.addParticipant.bind(built.sessions);
   let failReconcile = true;
-  built.sessions.addParticipant = async (sessionId, principalId, title, opts) => {
+  built.sessions.addParticipant = async (sessionId, principalId, title) => {
     if (principalId === "outsider" && failReconcile) {
       failReconcile = false;
       throw new Error("injected participant failure");
     }
-    return addParticipant(sessionId, principalId, title, opts);
+    return addParticipant(sessionId, principalId, title);
   };
   await assert.rejects(built.app.addProjectMember(project.id, "owner", "outsider"), /injected participant failure/);
   assert.ok((await built.projects.get(project.id))?.memberIds.includes("outsider"));
@@ -628,8 +719,9 @@ test("Project routes use ordinary group sessions with the durable roster as auth
   assert.equal(healed.status === "ok" && healed.changed, false);
   const outsiderSessions = await built.sessions.listByParticipant("outsider");
   assert.ok(projectSessions.every((session) => outsiderSessions.some((candidate) => candidate.id === session.id)));
-  const globalTitles = new Map((await built.sessions.scanAll()).map((session) => [session.id, session.title ?? null]));
-  assert.ok(outsiderSessions.every((session) => (session.title ?? null) === globalTitles.get(session.id)));
+  for (const session of outsiderSessions) {
+    assert.equal(session.title ?? null, (await built.sessions.get(session.id))?.title ?? null);
+  }
   assert.equal((await built.app.removeProjectMember(project.id, "owner", "outsider")).status, "ok");
 
   const removed = await fetch(`${base}/v1/projects/${project.id}/members/member`, {
@@ -641,24 +733,19 @@ test("Project routes use ordinary group sessions with the durable roster as auth
   assert.equal(await built.app.belongsToScope("member", scope), false);
   assert.equal(await built.app.managesScope("member", scope), false);
   assert.equal((await deploy.reachDeployment(deployment.id, "member")).status, "denied");
-  assert.equal(await built.app.listScopeResources("member", scope), null);
+  assert.equal(await built.app.listScopeResources(tenant, "member", scope), null);
   assert.ok(!(await built.app.listSessions("member")).some((session) => session.scopeId === scope));
   assert.equal(await built.app.getSessionForViewer(first.id, "member"), null);
   assert.equal((await turn("member", "web:owner:first")).status, "refused");
   assert.equal(await built.app.pendingApprovalForThread(removableApprovalThread), null);
-  const closed = (await built.sessions.listParticipants()).filter(
-    (window) => window.principalId === "member" && projectSessions.some((session) => session.id === window.sessionId),
-  );
-  assert.equal(closed.length, projectSessions.length);
-  assert.ok(closed.every((window) => window.validTo !== null));
-  const closedAt = Math.max(...closed.map((window) => window.validTo!));
+  const memberRows = async () =>
+    (await built.sessions.listParticipants()).filter(
+      (p) => p.principalId === "member" && projectSessions.some((session) => session.id === p.sessionId),
+    );
+  assert.equal((await memberRows()).length, 0);
 
   assert.equal((await built.app.addProjectMember(project.id, "owner", "member")).status, "ok");
-  const reopened = (await built.sessions.listParticipants()).filter(
-    (window) => window.principalId === "member" && projectSessions.some((session) => session.id === window.sessionId),
-  );
-  assert.ok(closedAt > 0);
-  assert.ok(reopened.every((window) => window.validTo === null && window.validFrom === 0));
+  assert.equal((await memberRows()).length, projectSessions.length);
   assert.equal((await turn("member", removableApprovalThread, "continue after rejoining")).status, "ok");
 
   const queued = await built.app.turn({
@@ -728,7 +815,7 @@ test("a member added mid-turn sees the thread but never the prior roster's outpu
     await turnPaused;
     const session = await built.sessions.getByThread(threadRef);
     assert.ok(session);
-    assert.match(JSON.stringify(await built.sessions.getEntries(session.id)), /old-roster-prompt/);
+    assert.match(JSON.stringify(await built.sessions.getItems(session.id)), /old-roster-prompt/);
 
     const added = await built.app.addProjectMember(project.id, "owner", "late-member");
     assert.equal(added.status, "ok");
@@ -739,13 +826,10 @@ test("a member added mid-turn sees the thread but never the prior roster's outpu
     assert.match(result.reason ?? "", /membership changed/);
     const lateView = await built.app.getSessionForViewer(session.id, "late-member");
     assert.ok(lateView);
-    assert.match(JSON.stringify(lateView.entries), /old-roster-prompt/);
+    assert.match(JSON.stringify(lateView.items), /old-roster-prompt/);
+    assert.equal(lateView.items.some(isAgentReply), false);
     assert.equal(
-      lateView.entries.some((entry) => entry.type === "assistant"),
-      false,
-    );
-    assert.equal(
-      (await built.sessions.getEntries(session.id)).some((entry) => entry.type === "assistant"),
+      (await built.sessions.getItems(session.id)).some((entry) => entry.kind === "AgentMessage"),
       false,
     );
   } finally {
@@ -755,14 +839,14 @@ test("a member added mid-turn sees the thread but never the prior roster's outpu
 });
 
 test("Project turns rebuild the full thread for a member who joined later", async () => {
-  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "project-tape-tenure-")) }));
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "project-tenure-")) }));
   await built.app.upsertDirectory([
     { principalId: "owner", displayName: "Owner", type: "internal" },
     { principalId: "late-member", displayName: "Late Member", type: "internal" },
   ]);
-  const project = await built.app.createProject("owner", "Tape tenure");
+  const project = await built.app.createProject("owner", "Tenure");
   assert.ok(project);
-  const threadRef = "web:owner:tape-tenure";
+  const threadRef = "web:owner:tenure";
   const conversation = { kind: "group" as const, channelRef: projectGroupRef(project.id), threadRef, audience: [] };
   assert.equal(
     (await built.app.turn({ surface: "web", actor: { externalId: "owner" }, conversation, text: "PRE_JOIN_SECRET" }))
@@ -784,10 +868,8 @@ test("Project turns rebuild the full thread for a member who joined later", asyn
   const session = await built.sessions.getByThread(threadRef);
   assert.ok(session);
   const request = (await built.sessions.listLlmRequests(session.id)).at(-1)!.promptEnvelope as {
-    tapeMode?: string;
     messages?: unknown[];
   };
-  assert.equal(request.tapeMode, "shadow", "roster-scoped history must use the entry reconstruction path");
   assert.match(JSON.stringify(request.messages), /PRE_JOIN_SECRET/);
 });
 
@@ -814,7 +896,7 @@ test("Auto quarantine honors the current Project roster epoch", async () => {
         audience: [],
       },
       text: `!security-risk ${marker}`,
-      unprompted: true,
+      origin: { kind: "ambient" },
       ...(overheard
         ? {
             overheard: [
@@ -837,27 +919,25 @@ test("Auto quarantine honors the current Project roster epoch", async () => {
       audience: [],
     },
     text: "!security-risk initial-marker",
-    unprompted: true,
+    origin: { kind: "ambient" },
     approval: { requestId: quarantined.pendingApprovals![0]!.requestId, approved: false },
   });
   assert.equal(denied.status, "refused");
   const session = await built.sessions.getByThread(threadRef);
   assert.ok(session);
   assert.deepEqual(new Set(await built.sessions.participantsOf(session.id)), new Set(["owner", "member"]));
-  const entriesBeforeRace = await built.sessions.getEntries(session.id);
-  const tapeBeforeRace = await built.sessions.getTape(session.id);
+  const entriesBeforeRace = await built.sessions.getItems(session.id);
   const llmRequestsBeforeRace = await built.sessions.listLlmRequests(session.id);
 
-  const originalAcquireLease = built.sessions.acquireLease.bind(built.sessions);
+  const originalGetOrCreate = built.sessions.getOrCreateByThread.bind(built.sessions);
   let changed = false;
-  built.sessions.acquireLease = async (sessionId, holder) => {
-    const attempt = await originalAcquireLease(sessionId, holder);
-    if (!changed && sessionId === session.id) {
-      assert.ok(attempt.lease);
+  built.sessions.getOrCreateByThread = async (...args) => {
+    const opened = await originalGetOrCreate(...args);
+    if (!changed && opened.id === session.id) {
       changed = true;
       assert.equal((await built.app.addProjectMember(project.id, "owner", "late-member")).status, "ok");
     }
-    return attempt;
+    return opened;
   };
 
   try {
@@ -865,16 +945,15 @@ test("Auto quarantine honors the current Project roster epoch", async () => {
     assert.equal(raced.status, "refused");
     assert.match(raced.reason ?? "", /membership changed/);
     assert.equal(changed, true);
-    assert.deepEqual(await built.sessions.getEntries(session.id), entriesBeforeRace);
-    assert.deepEqual(await built.sessions.getTape(session.id), tapeBeforeRace);
+    assert.deepEqual(await built.sessions.getItems(session.id), entriesBeforeRace);
     assert.deepEqual(await built.sessions.listLlmRequests(session.id), llmRequestsBeforeRace);
-    assert.doesNotMatch(JSON.stringify(await built.sessions.visibleEntries(session.id, "late-member")), /race-marker/);
+    assert.doesNotMatch(JSON.stringify(await built.sessions.visibleItems(session.id, "late-member")), /race-marker/);
     assert.deepEqual(
       new Set(await built.sessions.participantsOf(session.id)),
       new Set(["owner", "member", "late-member"]),
     );
   } finally {
-    built.sessions.acquireLease = originalAcquireLease;
+    built.sessions.getOrCreateByThread = originalGetOrCreate;
   }
 });
 
@@ -904,7 +983,7 @@ test("a member added to a Project inherits the chats that predate them", async (
   assert.ok(row, "a chat that predates the member must appear in their conversation list");
   assert.equal(row.title, "Pre-join chat", "the joiner sees the chat's real title, not a blanked one");
   const view = await built.app.getSessionForViewer(session.id, "member");
-  assert.match(JSON.stringify(view?.entries), /BEFORE_JOIN_TOPIC/, "pre-join transcript must be readable");
+  assert.match(JSON.stringify(view?.items), /BEFORE_JOIN_TOPIC/, "pre-join transcript must be readable");
 
   assert.equal(
     (
@@ -957,7 +1036,6 @@ test("linking a just-created channel refreshes the surface directory and retries
   );
   const project = await built.app.createProject("owner", "Fresh");
   assert.ok(project);
-  // Fulfil the on-demand sync the way the Slack surface would: push the new channel.
   const unlisten = built.app.onContextRequestCreated((r) => {
     if (!r.query.syncDirectory) return;
     void built.app
@@ -1027,7 +1105,6 @@ test("Project slack-channel routes gate on visibility and workspace use, and syn
     body: JSON.stringify({ principalId: "owner", memberId: "member" }),
   });
 
-  // a session predating the link, so channel-derived members should inherit it
   await built.app.turn({
     surface: "web",
     actor: { externalId: "owner" },
@@ -1035,20 +1112,16 @@ test("Project slack-channel routes gate on visibility and workspace use, and syn
     text: "before the link",
   });
 
-  // a non-member of the project can't link even a channel they can see
   assert.equal((await put(project.id, "outsider", "eng")).status, 403);
-  // a private channel the actor can't see reads as invalid
   assert.equal((await put(project.id, "owner", "war-room")).status, 400);
   assert.equal((await put(project.id, "owner", "no-such-channel")).status, 400);
   assert.equal((await put("missing", "owner", "eng")).status, 404);
 
-  // a channel that already has its own workspace can't become a home channel
   await built.sessions.getOrCreateByThread("ch:C-BUSY:1", "channel", "channel:C-BUSY", "busy", "slack");
   const busy = await put(project.id, "owner", "busy");
   assert.equal(busy.status, 409);
   assert.equal(((await busy.json()) as { error: string }).error, "channel_in_use");
 
-  // linking by #name resolves through the directory and pulls in the channel roster
   const linked = await put(project.id, "owner", "#eng");
   assert.equal(linked.status, 200);
   const linkedProject = (
@@ -1066,10 +1139,8 @@ test("Project slack-channel routes gate on visibility and workspace use, and syn
   assert.equal(linkedProject.members.find((m) => m.principalId === "chan-pal")?.viaChannel, true);
   assert.equal(linkedProject.members.find((m) => m.principalId === "member")?.viaChannel, undefined);
   assert.equal(await built.projects.membership(groupRef, "chan-pal"), true);
-  // ...including the conversations that predate the link
   assert.ok((await built.app.listSessions("chan-pal")).some((s) => s.scopeId === scope));
 
-  // the roster keeps following the channel through directory syncs
   await built.app.upsertChannels(channels, [
     { channelId: "C-SECRET", principalId: "member" },
     { channelId: "C-ENG", principalId: "owner" },
@@ -1086,10 +1157,8 @@ test("Project slack-channel routes gate on visibility and workspace use, and syn
     "rejoining the channel rejoins the project",
   );
 
-  // manual members never ride the channel roster
   assert.equal(await built.projects.membership(groupRef, "member"), true);
 
-  // unlink: project members only; derived members leave with the link
   const outsiderUnlink = await fetch(`${base}/v1/projects/${project.id}/slack-channel`, {
     method: "DELETE",
     headers: { "content-type": "application/json" },
@@ -1182,18 +1251,12 @@ test("Slack-linked project turns use the inherited channel roster", async () => 
   assert.equal((await turn("chan-pal", "web:chan-pal:linked")).status, "ok");
   await assertRoster("web:chan-pal:linked", ["owner", "chan-pal"]);
 
-  const linkedMembers = [
-    { id: "owner", type: "internal" as const },
-    { id: "chan-pal", type: "internal" as const },
-  ];
   const ownerCron = await built.app.createCron({
     ownerScopeId: project.scopeId,
     owner: "owner",
     createdBy: "owner",
     action: "linked roster work",
     schedule: { everyMs: 60_000 },
-    runAs: "scopeShared",
-    members: linkedMembers,
   });
   const inheritedCron = await built.app.createCron({
     ownerScopeId: project.scopeId,
@@ -1201,8 +1264,6 @@ test("Slack-linked project turns use the inherited channel roster", async () => 
     createdBy: "chan-pal",
     action: "inherited member work",
     schedule: { everyMs: 60_000 },
-    runAs: "scopeShared",
-    members: linkedMembers,
   });
   const cronRoster = async (cronId: string) => {
     const fire = (await built.crons.listFires(cronId)).runs.at(-1);
@@ -1229,7 +1290,7 @@ test("Slack-linked project turns use the inherited channel roster", async () => 
   assert.equal(revokedOwnerCron.fire.status, "ok");
   assert.deepEqual(revokedOwnerCron.participants, new Set(["owner"]));
   await runNowSettled(built.scheduler, inheritedCron.id);
-  assert.equal((await built.crons.get(inheritedCron.id))?.enabled, false);
+  assert.equal(await built.crons.get(inheritedCron.id), null, "leaving the project deletes the member's cron");
 
   await built.app.upsertChannels(channels, [
     { channelId: "C-ENG", principalId: "owner" },
@@ -1242,11 +1303,6 @@ test("Slack-linked project turns use the inherited channel roster", async () => 
     createdBy: "chan-gone",
     action: "inactive member work",
     schedule: { everyMs: 60_000 },
-    runAs: "scopeShared",
-    members: [
-      { id: "owner", type: "internal" },
-      { id: "chan-gone", type: "internal" },
-    ],
   });
   await built.identity.deactivate("chan-gone");
   assert.equal(await built.projects.membership(groupRef, "chan-gone"), false);

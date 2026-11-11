@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import { JSDOM } from "jsdom";
-import { createServer } from "vite";
+import { testViteServer } from "./vite-server.ts";
 import { activeSessionForDocumentTitle, documentTitle, PRODUCT_TITLE } from "../src/document-title.ts";
 
-const index = readFileSync(new URL("../index.html", import.meta.url), "utf8");
-
 test("page titles retain the static product title", () => {
-  assert.ok(index.includes(`<title>${PRODUCT_TITLE}</title>`));
   assert.equal(documentTitle("chats", "Quarterly planning", true), `Quarterly planning · ${PRODUCT_TITLE}`);
   assert.equal(documentTitle(), PRODUCT_TITLE);
 });
@@ -76,14 +72,26 @@ test("document title follows session switches, split-pane focus, and sign-out", 
   Object.defineProperty(dom.window, "matchMedia", {
     value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   });
-  const vite = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom" });
+  const vite = await testViteServer();
   try {
     const { appState, signOut, syncDocumentTitle } = await vite.ssrLoadModule("/src/shell.ts");
     const { mainConversation } = await vite.ssrLoadModule("/src/conversations.ts");
     const { openSession, refreshSessions, sessionsState } = await vite.ssrLoadModule("/src/sessions.ts");
     const { mountRestoredCanvas, beginSessionDrag } = await vite.ssrLoadModule("/src/split.ts");
-    const oldSession = { id: "old", threadRef: "web:old", scopeId: "personal:tester", title: "Old title" };
-    const newSession = { id: "new", threadRef: "web:new", scopeId: "personal:tester", title: "New title" };
+    const oldSession = {
+      id: "old",
+      threadRef: "web:old",
+      scopeId: "personal:tester",
+      surface: "web",
+      title: "Old title",
+    };
+    const newSession = {
+      id: "new",
+      threadRef: "web:new",
+      scopeId: "personal:tester",
+      surface: "web",
+      title: "New title",
+    };
     sessionsState.list = [oldSession, newSession];
     appState.me = { user: "tester", org: "test" };
     appState.currentView = "chats";
@@ -103,12 +111,11 @@ test("document title follows session switches, split-pane focus, and sign-out", 
       const session = String(input).includes("/sessions/new") ? newSession : oldSession;
       return Response.json({
         scopeId: "personal:tester",
-        approvedHarnesses: [],
-        modelsByHarness: {},
+        models: [],
         modelCatalog: {},
-        effective: { harnessId: "pi", modelId: "" },
+        effective: { modelId: "" },
         session,
-        entries: [],
+        items: [],
         sessions: sessionsState.list,
         contexts: [],
       });

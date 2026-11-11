@@ -2,6 +2,7 @@ import { loadMessageTranscript, messageLinkSeq } from "./message-link.ts";
 import { initializeBrowserErrors, stopBrowserErrors } from "./browser-errors";
 import { initializeAnalytics, capturePageview, stopAnalytics } from "./product-analytics";
 import { captureSlackReturn } from "./slack-account";
+import { clearTranscriptCache } from "./transcript-cache";
 import { captureConnectionReturn } from "./connection-return";
 import { renderModelConnectGate } from "./model-connect";
 import { html, nothing, render, type TemplateResult } from "lit";
@@ -12,7 +13,6 @@ import {
   Clock,
   Files,
   Folder,
-  House,
   Inbox as InboxGlyph,
   KeyRound,
   LayoutGrid,
@@ -40,17 +40,20 @@ import {
   TAIL_TURNS,
   webFetch,
   withBase,
-  type CoreSession,
-  type PendingApproval,
-  type TranscriptPage,
+  loadChatPrefs,
+  fetchSessionRow,
 } from "./core-bridge";
 import { seedRuntimeConfig } from "./runtime-config-store";
-import { errMessage, swallow } from "../../chassis/src/errors";
-import { brandMark, brandName, icon } from "./ui";
-import { PHONE_MAX_WIDTH, trackVisualViewport } from "./viewport";
+import { errMessage, swallow, swallowAs } from "../../chassis/src/errors";
+import { brandMark, brandName } from "./ui";
+import { desktopHistoryNav } from "./desktop-history";
+import { beginNavigation, cancelNavigation, endNavigation, navigationInFlight } from "./url-history";
+import { icon } from "./icons";
+import { isPhone, markDesktopEmbed, onPhoneChange, trackVisualViewport } from "./viewport";
 import { markConnectorConnected } from "./chat";
 import { clearSkillsCache, resyncModelSelection } from "./composer";
 import { allConversations, ensureDeliveryStream, mainConversation, onExitCanvas } from "./conversations";
+import { reloadIntoServedRelease } from "./stale-release";
 import { clearAllDrafts, newChatDraftKey, saveDraft, storedDraft } from "./drafts";
 import { deepLinkPath, isPlainLeftClick, parseDeepLink, sessionLinkTarget, UI_BASE } from "./deep-link";
 import {
@@ -59,10 +62,12 @@ import {
   drawCanvas,
   endPaneDrag,
   exitSplitIfActive,
+  focusedPaneConversation,
   fetchRemoteSplit,
   focusedPaneSession,
   loadPersistedSplit,
   mountRestoredCanvas,
+  notifyPanesChanged,
   restoredCanvasNeedsSessionList,
   splitState,
   singlePaneSessionId,
@@ -72,6 +77,7 @@ import { replaceChildrenPreservingFocus } from "./pane-focus";
 import {
   openSession,
   closeOpenSessionMenu,
+  refreshOpenTrees,
   refreshSessions,
   renderChatsPage,
   renderList,
@@ -80,16 +86,18 @@ import {
   sessionsState,
   sessionSelectionBar,
   revealSessionSurface,
-  startNewChatInLastScope,
   startNewChat,
+  openNewChat,
 } from "./sessions";
 import { openCronById, renderCronsPage, resetActiveCron, routeCronsHistory } from "./crons";
 import { renderLoopsPage, resetActiveLoop } from "./loops";
 import { openWebhookById, renderWebhooksPage, resetActiveWebhook, routeWebhooksHistory } from "./webhooks";
+import { loadPersonas, openPersonaById, renderPersonasPage, routePersonasHistory } from "./personas";
 import { renderFiles } from "./files";
 import { setScopedSession } from "./session-scope";
 import { openChatSearch } from "./search";
-import { closeBrowse, openBrowse } from "./browse";
+import { openSessionAtMessage, showLinkedSession } from "./open-message";
+import { closeBrowse, openBrowse, sidebarDestinations } from "./browse";
 import { attachTooltip, hideTooltip, tip } from "./tooltip";
 import { clearConnectorNotice, noteConnectorResult, renderConnectors, resetKeychainState } from "./connectors";
 import { openDeployById, renderDeploys } from "./deploys";
@@ -142,34 +150,58 @@ let pendingCanvasRestore: Promise<void> | null = null;
 
 setSigninRequiredHandler((detail) => {
   authMode = detail.mode ?? authMode;
-  renderAuthGate(gateFor(authMode, detail.reason));
+  renderAuthGate(gateFor(authMode));
 });
 
 onExitCanvas(() => exitSplitIfActive());
 
-export const ADMIN_BASE = (() => {
-  const base = ((import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? "/").replace(/\/$/, "");
-  return base ? base.replace(/\/[^/]+$/, "/admin") : "/admin";
-})();
-export const ADMIN_HOME_URL = `${ADMIN_BASE}/`;
+export const ADMIN_HOME_URL = `${UI_BASE}/settings/history`;
 
-export function syncUrlFromState(sessionOverride?: string | null): void {
+export function syncUrlFromState(sessionOverride?: string | null, historyMode: "push" | "replace" = "replace"): void {
+  if (navigationInFlight()) return;
   const chatState = mainConversation().state;
   const fromState =
     sessionOverride !== undefined ? sessionOverride : (chatState.sessionId ?? chatState.rememberedSessionId);
   const sessionId = splitState.active ? singlePaneSessionId() : fromState;
   let next = deepLinkPath(UI_BASE, appState.currentView, sessionId, contextsState.selected);
   const linked = parseDeepLink(UI_BASE, location.pathname, location.search);
+  if (appState.currentView === "settings" && linked.view === "settings") return;
   const seq = messageLinkSeq(location.search);
   if (appState.currentView === "chats" && linked.session === sessionId && seq !== null) next += `?seq=${seq}`;
-  if (`${location.pathname}${location.search}` !== next) history.replaceState(null, "", next);
+  if (`${location.pathname}${location.search}` === next) return;
+  if (historyMode === "push") history.pushState(null, "", next);
+  else history.replaceState(null, "", next);
+}
+
+function openViewAt(view: View, item: string | null, historyMode: "push" | "replace"): void {
+  if (view === "deploys" && item) openDeployById(item);
+  if (view === "crons" && item) openCronById(item);
+  if (view === "webhooks" && item) openWebhookById(item);
+  if (view === "skills" && item) openSkillById(item);
+  if (view === "personas" && item) openPersonaById(item);
+  switchView(view, historyMode);
+  if (view === "inbox") routeInboxHistory(item);
+}
+
+async function restoreChatsEntry(sessionId: string | null): Promise<void> {
+  if (!sessionId) {
+    if (appState.currentView !== "chats") switchView("chats", "replace");
+    if (splitState.active ? singlePaneSessionId() : mainConversation().state.sessionId) openNewChat(null, null);
+    return;
+  }
+  const conversation = focusedPaneConversation() ?? mainConversation();
+  if (appState.currentView === "chats" && conversation.state.sessionId === sessionId) return;
+  const session =
+    sessionsState.list.find((s) => s.id === sessionId) ??
+    (await fetchSessionRow({ id: sessionId }).catch(swallowAs("web-ui: restore history entry", null)));
+  if (session) await showLinkedSession(session);
+  else showConversationError(false);
 }
 
 const appEl = document.getElementById("app");
 if (!appEl) throw new Error("missing #app");
 
-const narrowViewport = window.matchMedia(`(max-width: ${PHONE_MAX_WIDTH}px)`);
-let sidebarOpen = !narrowViewport.matches;
+let sidebarOpen = !isPhone();
 trackVisualViewport();
 
 const SIDEBAR_MIN_W = 200;
@@ -228,7 +260,6 @@ const ICON = {
   loops: Repeat,
   memory: Brain,
   skills: Box,
-  home: House,
   browse: LayoutGrid,
 };
 
@@ -370,21 +401,6 @@ function portalGate() {
   `);
 }
 
-function deniedGate() {
-  return gateShell(html`
-    <h1>You don't have access</h1>
-    <p class="signin-body">
-      Your account is signed in and verified — it just isn't allowed on this instance. Ask an administrator to add you.
-    </p>
-    <button class="btn" type="button" @click=${signOut}>Sign out</button>
-    ${
-      authMode === "dev"
-        ? html`<div class="hint">This instance lists its principals in <b>WEB_UI_PRINCIPALS</b>.</div>`
-        : nothing
-    }
-  `);
-}
-
 function retryBoot(): void {
   void bootSafely();
 }
@@ -448,21 +464,17 @@ function devGate(gate: { value?: string; error?: string; pending?: boolean }) {
 }
 
 export type AuthGate =
-  | { kind: "portal" }
-  | { kind: "denied" }
-  | { kind: "unreachable" }
-  | { kind: "dev"; value?: string; error?: string; pending?: boolean };
+  { kind: "portal" } | { kind: "unreachable" } | { kind: "dev"; value?: string; error?: string; pending?: boolean };
 
 export function renderAuthGate(gate: AuthGate): void {
   stopAnalytics();
+  clearTranscriptCache();
   stopBrowserErrors();
   shellMounted = false;
   const body = (() => {
     switch (gate.kind) {
       case "portal":
         return portalGate();
-      case "denied":
-        return deniedGate();
       case "unreachable":
         return unreachableGate();
       default:
@@ -472,8 +484,7 @@ export function renderAuthGate(gate: AuthGate): void {
   render(body, appEl as HTMLElement);
 }
 
-function gateFor(mode: AuthMode, reason: "unauthenticated" | "not_allowed" | undefined): AuthGate {
-  if (reason === "not_allowed") return { kind: "denied" };
+function gateFor(mode: AuthMode): AuthGate {
   return mode === "dev" ? { kind: "dev" } : { kind: "portal" };
 }
 
@@ -495,6 +506,7 @@ export function mountShell(): void {
         >
           <div class="brand">
             <div class="brand-lockup">${brandMark()}<span class="brand-name">${brandName()}</span></div>
+            ${desktopHistoryNav()}
             <button
               class="icon-btn sidebar-toggle sidebar-collapse-toggle"
               type="button"
@@ -631,12 +643,12 @@ export function renderSidebarTop(): void {
   render(
     html`
       <nav class="nav quick-nav" @click=${onNavClick}>
-        ${navRow("chats", ICON.home, "Home")}
         ${can("inbox") ? html`${inboxNavRow()} ${navRow("calendar", ICON.calendar, "Calendar")}` : nothing}
         ${actionRow(Search, "Search", () => {
           hideTooltip();
           openChatSearch();
         })}
+        ${sidebarDestinations().map((d) => navRow(d.view, d.glyph, d.label))}
         ${actionRow(ICON.browse, "Browse", () => {
           hideTooltip();
           openBrowse();
@@ -645,7 +657,7 @@ export function renderSidebarTop(): void {
       <div class="nav new-chat-nav">
         ${actionRow(ICON.newChat, newChatLabel, () => {
           hideTooltip();
-          startNewChatInLastScope();
+          startNewChat();
         })}
       </div>
       ${sessionSelectionBar() ?? nothing}
@@ -686,7 +698,16 @@ function onNavClick(e: Event): void {
   closeSidebarOnNarrowView();
 }
 
-export function switchView(v: View): void {
+export function switchView(v: View, historyMode: "push" | "replace" = "push"): void {
+  const navigation = historyMode === "push" ? beginNavigation() : null;
+  try {
+    showView(v);
+  } finally {
+    if (navigation && endNavigation(navigation)) syncUrlFromState(undefined, "push");
+  }
+}
+
+function showView(v: View): void {
   if (!canView(v)) v = "chats";
   closeSidebarOnNarrowView();
   if (appState.currentView === v) {
@@ -754,6 +775,9 @@ export function switchView(v: View): void {
       break;
     case "skills":
       void renderSkills();
+      break;
+    case "personas":
+      void renderPersonasPage();
       break;
     case "settings":
       renderSettings();
@@ -823,6 +847,9 @@ function refreshActiveView(v: View): void {
     case "skills":
       void renderSkills();
       break;
+    case "personas":
+      void renderPersonasPage();
+      break;
     case "settings":
       renderSettings();
       break;
@@ -869,7 +896,7 @@ function toggleSidebar(): void {
 }
 
 export function closeSidebarOnNarrowView(): void {
-  if (!narrowViewport.matches || !sidebarOpen) return;
+  if (!isPhone() || !sidebarOpen) return;
   setSidebarOpen(false, false);
   requestAnimationFrame(() => appState.mainEl?.focus({ preventScroll: true }));
 }
@@ -880,7 +907,7 @@ let swipe: { x: number; y: number; fromEdge: boolean; onDrawer: boolean } | null
 appEl.addEventListener(
   "touchstart",
   (e) => {
-    if (!narrowViewport.matches || e.touches.length !== 1) return;
+    if (!isPhone() || e.touches.length !== 1) return;
     const t = e.touches[0]!;
     const target = e.target as Element | null;
     const onDrawer = Boolean(target?.closest(".sidebar, .sidebar-scrim"));
@@ -908,13 +935,13 @@ appEl.addEventListener(
 );
 appEl.addEventListener("touchcancel", () => (swipe = null), { passive: true });
 
-narrowViewport.addEventListener("change", (event) => {
-  if (event.matches && sidebarOpen) setSidebarOpen(false, false);
+onPhoneChange((phone) => {
+  if (phone && sidebarOpen) setSidebarOpen(false, false);
   else syncSidebarAccessibility(false);
 });
 
 function setSidebarOpen(open: boolean, moveFocus = true): void {
-  if (open && narrowViewport.matches) document.dispatchEvent(new CustomEvent("qm:close-overlays"));
+  if (open && isPhone()) document.dispatchEvent(new CustomEvent("qm:close-overlays"));
   sidebarOpen = open;
   (appEl as HTMLElement).querySelector(".layout")?.classList.toggle("sidebar-closed", !sidebarOpen);
   (appEl as HTMLElement).querySelector(".sidebar")?.setAttribute("data-tip-placement", open ? "top" : "right");
@@ -928,14 +955,14 @@ function syncSidebarAccessibility(moveFocus: boolean): void {
   const sidebar = root.querySelector<HTMLElement>(".sidebar");
   const main = root.querySelector<HTMLElement>(".main");
   const scrim = root.querySelector<HTMLButtonElement>(".sidebar-scrim");
-  const modal = narrowViewport.matches && sidebarOpen;
+  const modal = isPhone() && sidebarOpen;
   if (!sidebar || !main || !scrim) return;
   main.inert = modal;
   sidebar.setAttribute("role", modal ? "dialog" : "navigation");
   if (modal) sidebar.setAttribute("aria-modal", "true");
   else sidebar.removeAttribute("aria-modal");
   scrim.hidden = !modal;
-  if (!moveFocus || !narrowViewport.matches) return;
+  if (!moveFocus || !isPhone()) return;
 
   const next = sidebarOpen
     ? sidebar.querySelector<HTMLElement>(".sidebar-collapse-toggle")
@@ -944,7 +971,7 @@ function syncSidebarAccessibility(moveFocus: boolean): void {
 }
 
 function onSidebarKeydown(event: KeyboardEvent): void {
-  if (!narrowViewport.matches || !sidebarOpen) return;
+  if (!isPhone() || !sidebarOpen) return;
   if (event.key === "Escape" && event.defaultPrevented) return;
   if (event.key === "Escape" && closeOpenSessionMenu()) {
     event.preventDefault();
@@ -973,20 +1000,32 @@ export function replacePanePreservingFocus(host: HTMLElement): void {
 }
 
 window.addEventListener("popstate", () => {
-  const routed = ["crons", "webhooks", "inbox", "skills"];
-  if (!routed.includes(appState.currentView)) return;
-  const { view, item } = parseDeepLink(UI_BASE, location.pathname, location.search);
-  if (view !== appState.currentView) return;
-  if (view === "crons") routeCronsHistory(item);
-  else if (view === "webhooks") routeWebhooksHistory(item);
-  else if (view === "skills") routeSkillsHistory(item);
-  else routeInboxHistory(item);
+  if (!appState.me) return;
+  cancelNavigation();
+  const routed = ["crons", "webhooks", "inbox", "skills", "personas"];
+  const { view: linkedView, session, item } = parseDeepLink(UI_BASE, location.pathname, location.search);
+  const view = isView(linkedView) ? linkedView : "chats";
+  if (view === appState.currentView && routed.includes(view)) {
+    if (view === "crons") routeCronsHistory(item);
+    else if (view === "webhooks") routeWebhooksHistory(item);
+    else if (view === "skills") routeSkillsHistory(item);
+    else if (view === "personas") routePersonasHistory(item);
+    else routeInboxHistory(item);
+    return;
+  }
+  if (view !== "chats") openViewAt(view, item, "replace");
+  else void restoreChatsEntry(session);
 });
 
+document.addEventListener("visibilitychange", reloadIntoServedRelease);
+
 window.addEventListener("focus", () => {
-  if (!appState.me) return;
+  if (!appState.me || reloadIntoServedRelease()) return;
   if (appState.currentView === "contexts") void renderContexts();
-  else if (appState.currentView === "chats") void refreshSessions({ silent: true, refreshContexts: true });
+  else if (appState.currentView === "chats") {
+    void refreshSessions({ silent: true, refreshContexts: true });
+    refreshOpenTrees();
+  }
 });
 
 function warmDeferredChunks(): void {
@@ -996,11 +1035,13 @@ function warmDeferredChunks(): void {
   else setTimeout(warm, 1500);
 }
 
-function openAppEditChat(slug: string): void {
+async function openAppEditChat(slug: string): Promise<void> {
   const user = appState.me?.user ?? "anon";
   const threadRef = `web:${user}:app-edit:${slug}`;
   if (storedDraft(threadRef) === `Update my deployed app "${slug}": `) saveDraft(threadRef, "");
-  const existing = sessionsState.list.find((s) => s.threadRef === threadRef);
+  const existing =
+    sessionsState.list.find((s) => s.threadRef === threadRef) ??
+    (await fetchSessionRow({ threadRef }).catch(swallowAs("web-ui: find app edit chat", null)));
   if (existing) {
     void openSession(existing);
     return;
@@ -1018,24 +1059,6 @@ export async function bootSafely(): Promise<void> {
   }
 }
 
-async function showLinkedSession(
-  linked: CoreSession,
-  transcript: Promise<TranscriptPage | null>,
-  seq: number | null,
-  approvals?: Promise<{ approvals: PendingApproval[] } | null>,
-): Promise<void> {
-  if (!sessionsState.list.some((s) => s.id === linked.id)) sessionsState.list = [linked, ...sessionsState.list];
-  revealSessionSurface(linked);
-  await openSession(linked, transcript, approvals);
-  if (seq !== null)
-    requestAnimationFrame(() => {
-      for (const conversation of allConversations())
-        if (conversation.state.sessionId === linked.id) conversation.revealEntry(seq);
-    });
-}
-
-// Session links nobody else handled (chat messages, markdown) switch the view instead of opening a new
-// tab or desktop window. Modified clicks fall through, so cmd/ctrl-click still opens a new tab.
 document.addEventListener("click", (e) => {
   if (!shellMounted || e.defaultPrevented || !isPlainLeftClick(e)) return;
   const anchor = e.composedPath().find((node): node is HTMLAnchorElement => node instanceof HTMLAnchorElement);
@@ -1043,23 +1066,9 @@ document.addEventListener("click", (e) => {
   const target = sessionLinkTarget(anchor.href, location.origin, UI_BASE);
   if (!target) return;
   e.preventDefault();
-  const open = allConversations().find(
-    (conversation) => conversation.state.sessionId === target.session && conversation.state.host?.isConnected,
-  );
-  if (open) {
-    if (target.seq !== null) open.revealEntry(target.seq);
-    return;
-  }
-  const transcript = loadMessageTranscript(
-    (window) => fetchTranscript(target.session, window),
-    target.seq,
-    TAIL_TURNS,
-  ).catch(() => null);
-  void (async () => {
-    const linked = sessionsState.list.find((s) => s.id === target.session) ?? (await transcript)?.session;
-    if (linked) await showLinkedSession(linked, transcript, target.seq);
-    else location.assign(anchor.href);
-  })();
+  void openSessionAtMessage(target.session, target.seq).then((found) => {
+    if (!found) location.assign(anchor.href);
+  });
 });
 
 export async function boot(): Promise<void> {
@@ -1072,7 +1081,9 @@ export async function boot(): Promise<void> {
     session: wantedSession,
     item: wantedItem,
   } = parseDeepLink(UI_BASE, location.pathname, location.search);
-  document.body.classList.toggle("app-edit-embed", wanted === "app-edit" && params.get("embed") === "1");
+  const appEditEmbed = wanted === "app-edit" && params.get("embed") === "1";
+  document.body.classList.toggle("app-edit-embed", appEditEmbed);
+  markDesktopEmbed(appEditEmbed);
   const prefillRoute = wanted === null || wanted === "new";
   const prefill = prefillRoute && !wantedSession ? (params.get("q")?.slice(0, 20_000) ?? null) : null;
   const chatsLink = wanted === null || wanted === "chats";
@@ -1084,11 +1095,12 @@ export async function boot(): Promise<void> {
       transcriptUnavailable = !(error instanceof ApiError && (error.status === 404 || error.status === 403));
       return null;
     });
-  const entriesPrefetch = linkedId ? loadLinkedTranscript(linkedId) : null;
+  const transcriptPrefetch = linkedId ? loadLinkedTranscript(linkedId) : null;
   const approvalsPrefetch = linkedId ? fetchSessionApprovals(linkedId) : null;
   const runtimeConfigFetch = fetchRuntimeConfig();
   const remoteSplitFetch = fetchRemoteSplit();
   const openNewChatFetch = loadOpenNewChat();
+  void loadChatPrefs();
 
   let r: Response;
   try {
@@ -1100,7 +1112,7 @@ export async function boot(): Promise<void> {
   if (r.status === 401) {
     const body = (await r.json().catch(() => ({}))) as SigninRequired;
     authMode = body.mode ?? "portal";
-    renderAuthGate(gateFor(authMode, body.reason));
+    renderAuthGate(gateFor(authMode));
     return;
   }
   if (!r.ok) {
@@ -1111,6 +1123,10 @@ export async function boot(): Promise<void> {
   appState.me = (await r.json()) as Me;
   void initializeBrowserErrors(appState.me);
   void initializeAnalytics(appState.me, isView(wanted) && canView(wanted) ? wanted : "chats");
+  void loadPersonas().then(() => {
+    notifyPanesChanged();
+    for (const conversation of allConversations()) conversation.redraw();
+  });
   authMode = appState.me.mode ?? "portal";
   clearPortalAttempt();
   if (appState.me.individualModelAuth && !appState.me.modelAuthConnected) {
@@ -1153,7 +1169,7 @@ export async function boot(): Promise<void> {
   if (restoreLast && bareEntry && !restoredCanvasNeedsSessionList()) mountRestoredCanvas(true);
 
   if (wantedSession && !viewIntent && wanted !== "app-edit") {
-    const transcript = entriesPrefetch ?? loadLinkedTranscript(wantedSession);
+    const transcript = transcriptPrefetch ?? loadLinkedTranscript(wantedSession);
     const linked = (await transcript)?.session;
     if (linked) {
       exitSplitIfActive();
@@ -1165,7 +1181,7 @@ export async function boot(): Promise<void> {
     if (match) {
       exitSplitIfActive();
       revealSessionSurface(match);
-      await openSession(match);
+      await openSession(match, undefined, undefined, "replace");
     } else {
       showConversationError(transcriptUnavailable);
     }
@@ -1183,12 +1199,7 @@ export async function boot(): Promise<void> {
         params.get("scope") ?? (wantedItem ? resolveProjectScope(await ensureContexts(), wantedItem) : null);
       if (scope) contextsState.selected = scope;
     }
-    if (wanted === "deploys" && wantedItem) openDeployById(wantedItem);
-    if (wanted === "crons" && wantedItem) openCronById(wantedItem);
-    if (wanted === "webhooks" && wantedItem) openWebhookById(wantedItem);
-    if (wanted === "skills" && wantedItem) openSkillById(wantedItem);
-    switchView(wanted as View);
-    if (wanted === "inbox") routeInboxHistory(wantedItem);
+    openViewAt(wanted as View, wantedItem, "push");
     return;
   }
 
@@ -1205,7 +1216,7 @@ export async function boot(): Promise<void> {
   if (wanted === "app-edit") {
     const slug = (params.get("slug") ?? "").toLowerCase();
     if (/^[a-z0-9-]{1,63}$/.test(slug)) {
-      openAppEditChat(slug);
+      await openAppEditChat(slug);
       if (params.get("embed") === "1")
         watchAppAnnotations(slug, (text, files, id, remove) =>
           mainConversation().composer.addAnnotations(text, files, id, remove),
@@ -1219,8 +1230,18 @@ export async function boot(): Promise<void> {
   if (connectedProvider && sessionsState.list.length) {
     const recent = [...sessionsState.list].sort((a, b) => activityOf(b) - activityOf(a))[0]!;
     exitSplitIfActive();
-    await openSession(recent);
+    await openSession(recent, undefined, undefined, "replace");
   } else if (!(restoreLast && mountRestoredCanvas()) && !mainConversation().state.threadRef) {
     mainConversation().newChat();
   }
 }
+
+window.addEventListener("qm:new-session", () => {
+  if (!appState.me) return;
+  hideTooltip();
+  startNewChat();
+});
+
+window.addEventListener("qm:prepare-update", (event) => {
+  (event as CustomEvent<{ ready: boolean }>).detail.ready = true;
+});

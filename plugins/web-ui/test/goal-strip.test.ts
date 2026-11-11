@@ -1,16 +1,11 @@
+import type { Item } from "../src/items.ts";
+import { item } from "./item-fixture.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  goalElapsedLabel,
-  goalWorkedLabel,
-  goalFloorLabel,
-  goalObjectiveLabel,
-  latestGoal,
-} from "../src/goal-strip.ts";
+import { goalElapsedLabel, goalWorkedLabel, goalFloorLabel, goalObjectiveLabel } from "../src/goal-strip.ts";
+import { itemsToMessages } from "../src/core-bridge.ts";
 
-function msg(activity: Array<{ type: string; payload: unknown }>): unknown {
-  return { role: "assistant", work: { status: "working", activity } };
-}
+const MODEL = { id: "m", api: "anthropic", provider: "anthropic" } as unknown as Parameters<typeof itemsToMessages>[1];
 
 const record = (status: string, extra: Record<string, unknown> = {}): unknown => ({
   objective: "work for 20 minutes",
@@ -18,42 +13,6 @@ const record = (status: string, extra: Record<string, unknown> = {}): unknown =>
   createdAt: 1000,
   updatedAt: 1000,
   ...extra,
-});
-
-test("latestGoal finds the newest goal snapshot across messages", () => {
-  const messages = [
-    msg([
-      {
-        type: "tool_result",
-        payload: { tool: "goal", action: "create", goal: record("active", { floor: { minMs: 1_200_000 } }) },
-      },
-    ]),
-    msg([{ type: "tool_result", payload: { tool: "execute", ok: true } }]),
-  ];
-  const goal = latestGoal(messages);
-  assert.equal(goal?.status, "active");
-  assert.equal(goal?.objective, "work for 20 minutes");
-  assert.equal(goal?.floor, "20m");
-  assert.equal(goal?.createdAt, 1000);
-});
-
-test("latestGoal reflects closure and get_goal null", () => {
-  const closed = [
-    msg([{ type: "tool_result", payload: { tool: "goal", goal: record("active") } }]),
-    msg([{ type: "tool_result", payload: { tool: "goal", goal: record("complete") } }]),
-  ];
-  assert.equal(latestGoal(closed)?.status, "complete");
-  const paused = [
-    msg([{ type: "tool_result", payload: { tool: "goal", goal: record("active") } }]),
-    msg([{ type: "tool_result", payload: { tool: "goal", goal: record("paused") } }]),
-  ];
-  assert.equal(latestGoal(paused)?.status, "paused");
-  const cleared = [
-    msg([{ type: "tool_result", payload: { tool: "goal", goal: record("active") } }]),
-    msg([{ type: "tool_result", payload: { tool: "goal", goal: null } }]),
-  ];
-  assert.equal(latestGoal(cleared), null);
-  assert.equal(latestGoal([msg([{ type: "tool_result", payload: { tool: "execute" } }])]), null);
 });
 
 test("labels: elapsed, floor, objective trim", () => {
@@ -69,4 +28,25 @@ test("labels: elapsed, floor, objective trim", () => {
 test("worked time leads the label, the floor follows", () => {
   assert.equal(goalWorkedLabel(720_000, "20m"), "12m worked · 20m floor");
   assert.equal(goalWorkedLabel(45_000), "45s worked");
+});
+
+test("a goal cancelled from the goal bar leaves one note in the transcript", () => {
+  const goal = record("active");
+  const items: Item[] = [
+    item("UserMessage", { createdAt: 900, text: "work for 20 minutes" }),
+    item("ToolCall", { createdAt: 1000, tool: "goal", callId: "c1", body: { action: "create" } }),
+    item("ToolResult", { createdAt: 1001, tool: "goal", callId: "c1", body: { action: "create", goal } }),
+    item("Stop", { createdAt: 1003, body: { reason: "by user" } }),
+    item("Wake", {
+      createdAt: 1004,
+      wakeCause: "system",
+      body: { kind: "goal_cancelled", objective: "work for 20 minutes", cancelledBy: "U1" },
+    }),
+  ];
+  const messages = itemsToMessages(items, MODEL);
+  const notes = messages.filter((m) => (m as { role?: string }).role === "system-note");
+  assert.deepEqual(
+    notes.map((n) => ({ ...(n as object) })),
+    [{ role: "system-note", note: "goal_cancelled", content: "work for 20 minutes", timestamp: 1004 }],
+  );
 });

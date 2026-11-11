@@ -1,9 +1,12 @@
-import { isPrincipalType, PRINCIPAL_TYPES, type PrincipalType } from "../../types.ts";
+import { isPrincipalType, PRINCIPAL_TYPES } from "../../types.ts";
 import type { DirectoryMember } from "../../directory/directory-store.ts";
 import { canonicalPerson } from "../../directory/person.ts";
+import { cleanDisplayName } from "../../identity/user-store.ts";
+import { personLabel } from "../../identity/person-names.ts";
 import { sendJson } from "../http.ts";
 import { audit, isObj, orgScope } from "./shared.ts";
-import { type ApiCtx, type Route } from "./route.ts";
+import { withActor, type ApiCtx, type Route } from "./route.ts";
+import { trimTrailingSlashes } from "../../util/text.ts";
 
 const numOrUndef = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
@@ -13,7 +16,7 @@ async function deactivatePrincipal(ctx: ApiCtx): Promise<void> {
   const id = ctx.params.id!;
   if (!id) return sendJson(res, 404, { error: "not_found" });
   await deps.identity.deactivate(id);
-  audit(deps, { principalId: id, action: "principal.deactivate", resource: "principal", scopeLabel: orgScope(deps) });
+  audit(ctx, { principalId: id, action: "principal.deactivate", resource: "principal", scopeLabel: orgScope(deps) });
   return sendJson(res, 200, { ok: true, principalId: id, active: false });
 }
 
@@ -23,7 +26,7 @@ async function reactivatePrincipal(ctx: ApiCtx): Promise<void> {
   const id = ctx.params.id!;
   if (!id) return sendJson(res, 404, { error: "not_found" });
   await deps.identity.reactivate(id);
-  audit(deps, { principalId: id, action: "principal.reactivate", resource: "principal", scopeLabel: orgScope(deps) });
+  audit(ctx, { principalId: id, action: "principal.reactivate", resource: "principal", scopeLabel: orgScope(deps) });
   return sendJson(res, 200, { ok: true, principalId: id, active: true });
 }
 
@@ -31,8 +34,28 @@ async function canonicalPrincipal(ctx: ApiCtx): Promise<void> {
   const { res, deps } = ctx;
   const id = ctx.params.id!;
   if (!id) return sendJson(res, 404, { error: "not_found" });
-  await deps.identity?.refresh(true);
-  return sendJson(res, 200, { principalId: id, canonicalId: canonicalPerson(id) });
+  await deps.identity?.refresh();
+  const canonicalId = canonicalPerson(id);
+  const user = await deps.users?.get(canonicalId);
+  const label = personLabel(canonicalId, { user });
+  return sendJson(res, 200, {
+    principalId: id,
+    canonicalId,
+    ...(label !== canonicalId ? { displayName: label } : {}),
+    ...(user?.displayName ? { storedName: user.displayName } : {}),
+  });
+}
+
+async function recordProfile(ctx: ApiCtx): Promise<void> {
+  const { res, deps } = ctx;
+  if (!deps.users) return sendJson(res, 404, { error: "not_found" });
+  const b = isObj(ctx.body) ? ctx.body : {};
+  const principalId = typeof b.principalId === "string" ? b.principalId.trim() : "";
+  const displayName = cleanDisplayName(b.displayName);
+  if (!principalId || !displayName)
+    return sendJson(res, 400, { error: "bad_request", message: "principalId and displayName required" });
+  const changed = await deps.users.setDisplayName(canonicalPerson(principalId), displayName);
+  return sendJson(res, 200, { ok: true, changed });
 }
 
 async function pushDirectory(ctx: ApiCtx): Promise<void> {
@@ -77,14 +100,13 @@ async function pushDirectory(ctx: ApiCtx): Promise<void> {
       message: `member type must be one of: ${PRINCIPAL_TYPES.join(", ")}`,
     });
   }
-  if (typeof b.workspaceUrl === "string" && /^https:\/\/[^\s/]+$/.test(b.workspaceUrl.replace(/\/+$/, ""))) {
-    await app.setDirectoryWorkspaceUrl(b.workspaceUrl.replace(/\/+$/, ""));
-  }
+  const workspaceUrl = typeof b.workspaceUrl === "string" ? trimTrailingSlashes(b.workspaceUrl) : "";
+  if (/^https:\/\/[^\s/]+$/.test(workspaceUrl)) await app.setDirectoryWorkspaceUrl(workspaceUrl);
   let memberCount: number | undefined;
   if (Array.isArray(b.members)) {
     const members = b.members
       .filter(
-        (m): m is { principalId: string; displayName: string; type: PrincipalType; slackId?: string } =>
+        (m): m is DirectoryMember =>
           isObj(m) && typeof m.principalId === "string" && typeof m.displayName === "string" && isPrincipalType(m.type),
       )
       .map((m) => ({
@@ -92,6 +114,8 @@ async function pushDirectory(ctx: ApiCtx): Promise<void> {
         displayName: m.displayName,
         type: m.type,
         ...(typeof m.slackId === "string" && m.slackId ? { slackId: m.slackId } : {}),
+        ...(typeof m.avatarUrl === "string" && m.avatarUrl.startsWith("https://") ? { avatarUrl: m.avatarUrl } : {}),
+        ...(m.isBot === true ? { isBot: true } : {}),
       }));
     await app.upsertDirectory(members, numOrUndef(b.membersSyncedAt));
     memberCount = members.length;
@@ -159,7 +183,7 @@ async function directoryMeta(ctx: ApiCtx): Promise<void> {
 const SLACK_ID_RE = /^[UW][A-Z0-9]{8,}$/;
 async function resolveDirectory(ctx: ApiCtx): Promise<void> {
   const { res, app, url } = ctx;
-  const q = (url.searchParams.get("q") ?? "").trim();
+  const q = (url.searchParams.get("q") ?? "").trim().slice(0, 80);
   if (!q) return sendJson(res, 400, { error: "bad_request", message: "q (a name to resolve) required" });
   const r = await app.resolveRecipient(q);
   let found: DirectoryMember[] = [];
@@ -172,6 +196,28 @@ async function resolveDirectory(ctx: ApiCtx): Promise<void> {
   return sendJson(res, 200, { matches });
 }
 
+async function channelsFor(ctx: ApiCtx): Promise<void> {
+  const principalId = (ctx.url.searchParams.get("principalId") ?? "").trim();
+  if (!principalId) return sendJson(ctx.res, 400, { error: "bad_request", message: "principalId required" });
+  const typed = (ctx.url.searchParams.get("q") ?? "").trim().toLowerCase();
+  const term = typed.startsWith("#") ? typed.slice(1) : typed;
+  const rank = (name: string) => {
+    const lower = name.toLowerCase();
+    if (lower === term) return 0;
+    return lower.startsWith(term) ? 1 : 2;
+  };
+  const channels = (await ctx.app.directoryChannelsFor(principalId))
+    .filter((channel) => channel.name.toLowerCase().includes(term))
+    .sort((a, b) => rank(a.name) - rank(b.name) || Number(a.name > b.name) - Number(a.name < b.name))
+    .map((channel) => ({
+      scopeId: `channel:${channel.channelId}`,
+      channelId: channel.channelId,
+      name: channel.name,
+      isPrivate: channel.isPrivate === true,
+    }));
+  return sendJson(ctx.res, 200, { channels });
+}
+
 async function channelMembership(ctx: ApiCtx): Promise<void> {
   return sendJson(ctx.res, 200, {
     member: await ctx.app.channelMember(ctx.params.channelId!, ctx.params.principalId!),
@@ -179,16 +225,35 @@ async function channelMembership(ctx: ApiCtx): Promise<void> {
 }
 
 export const directoryRoutes: ReadonlyArray<Route<ApiCtx>> = [
-  { method: "POST", path: "/v1/principals/:id/deactivate", auth: "source", handle: deactivatePrincipal },
-  { method: "POST", path: "/v1/principals/:id/reactivate", auth: "source", handle: reactivatePrincipal },
   { method: "GET", path: "/v1/principals/:id/canonical", auth: "source", handle: canonicalPrincipal },
-  { method: "POST", path: "/v1/directory", auth: "source", handle: pushDirectory },
+  { method: "POST", path: "/v1/principals/profile", actor: "body.principalId", auth: "source", handle: recordProfile },
   { method: "GET", path: "/v1/directory/meta", auth: "source", handle: directoryMeta },
   {
     method: "GET",
+    path: "/v1/directory/channels",
+    browser: true,
+    actor: "query.principalId",
+    auth: "source",
+    handle: channelsFor,
+  },
+  {
+    method: "GET",
     path: "/v1/directory/channels/:channelId/members/:principalId",
+    actor: "system",
     auth: "source",
     handle: channelMembership,
   },
-  { method: "GET", path: "/v1/directory/resolve", auth: "either", handle: resolveDirectory },
+  {
+    method: "GET",
+    path: "/v1/directory/resolve",
+    browser: true,
+    actor: "person",
+    auth: "either",
+    handle: resolveDirectory,
+  },
+  ...withActor("system", [
+    { method: "POST", path: "/v1/principals/:id/deactivate", auth: "source", handle: deactivatePrincipal },
+    { method: "POST", path: "/v1/principals/:id/reactivate", auth: "source", handle: reactivatePrincipal },
+    { method: "POST", path: "/v1/directory", auth: "source", handle: pushDirectory },
+  ]),
 ];

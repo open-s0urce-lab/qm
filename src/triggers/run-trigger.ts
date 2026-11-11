@@ -1,24 +1,20 @@
-import type {
-  DeliveryProvenance,
-  Destination,
-  Principal,
-  RecipientConsent,
-  ScopeId,
-  TurnRequest,
-  TurnResult,
-} from "../types.ts";
-import { parseScopeId } from "../types.ts";
+import type { DeliveryProvenance, Destination, Principal, ScopeId, TurnRequest, TurnResult } from "../types.ts";
+import type { CronScript } from "./types.ts";
+import { actsAsScope, parseScopeId } from "../types.ts";
 import type { IdentityService } from "../identity/identity-service.ts";
 import type { DeliveryStore } from "../delivery/delivery-store.ts";
 import type { IdempotencyStore } from "../idempotency/idempotency-store.ts";
-import { turnModelOptions } from "../core/turn-options.ts";
+import { turnModelOptions } from "../agent/runtime-choice.ts";
 import { userFacingFailureClause } from "../core/failure-copy.ts";
-import { principalDestination, reachEnqueue } from "../reach/reach.ts";
-import { consentRequiredRecipient, recipientConsentSatisfied } from "./trigger-store.ts";
+import { TransientTurnFailure } from "../core/turn-error.ts";
+import { reachEnqueue } from "../reach/reach.ts";
 import { isVisible, type VisibilityDirectory } from "../directory/visibility.ts";
-import type { DirectoryStore } from "../directory/directory-store.ts";
+import type { DirectoryMember, DirectoryStore, RecipientResolution } from "../directory/directory-store.ts";
 import { samePerson } from "../directory/person.ts";
-import { createIsCurrentSharedScopeMember, type CurrentScopeMembers } from "../resolution/scope-membership.ts";
+import { grantsHomedWithOwner } from "../cron/authority.ts";
+import type { CurrentScopeMembers } from "../resolution/scope-membership.ts";
+import { isProjectGroupRef } from "../projects/project-store.ts";
+import { reportFailureAs, swallowAs } from "../util/errors.ts";
 
 const MEMBERSHIP_SKIP_NOTE = "the acting person is no longer a member of this trigger's home scope — run skipped";
 const UNKNOWN_HOME_SKIP_NOTE =
@@ -30,79 +26,61 @@ export interface TriggerDeps {
   identity: IdentityService;
   run: (req: TurnRequest) => Promise<TurnResult>;
   currentScopeMembers?: CurrentScopeMembers;
-  isOpenScopeMember?: (actorId: string, scope: ScopeId) => Promise<boolean>;
   directory?: VisibilityDirectory & {
     get(principalId: string): Promise<{ displayName: string; principalId?: string; slackId?: string } | null>;
     channelPrivacy?(channelId: string): Promise<boolean | undefined>;
     groupMembership?(groupId: string, principalId: string): Promise<boolean | undefined>;
     conversationMembers?: DirectoryStore["conversationMembers"];
   };
-  sessions?: { listByParticipant(principalId: string): Promise<readonly { scopeId: ScopeId }[]> };
+  sessions?: { participantScopes(principalId: string): Promise<readonly { scopeId: ScopeId }[]> };
+  resolveRecipient?: (query: string) => Promise<RecipientResolution>;
 }
 
-export interface TriggerSpec extends Pick<TurnRequest, "model" | "harness" | "fastMode" | "attachments"> {
-  runtime?: import("../harness/harness.ts").RuntimeChoice | null;
+export interface TriggerSpec extends Pick<
+  TurnRequest,
+  "model" | "fastMode" | "attachments" | "infrequentCron" | "memoryNotebookOnly" | "botActor"
+> {
+  runtime?: import("../agent/agent.ts").RuntimeChoice | null;
   title?: string;
   owner: string;
   ownerScopeId: ScopeId;
-  input: string;
+  input: string | ((homeRoster: DirectoryMember[] | undefined) => string);
   securityScreenData?: string;
   fireKey: string;
   surface: string;
   destination?: Destination;
   message?: string;
   threadRef?: string;
-  runAs?: "owner" | "scopeFloor" | "scopeShared";
-  ownerResourcesRequireOpen?: boolean;
+  personaId?: string;
   unattendedGrants?: string[];
-  members?: Principal[];
-  recipientConsent?: RecipientConsent;
-  recipientConsentRequired?: boolean;
+  cronScript?: CronScript;
   shadow?: boolean;
   thinkingLevel?: string;
   readOnly?: boolean;
   turnWallClockMs?: number;
   errorNotice?: (noteOrStatus: string) => string;
+  redrivesHandOff?: boolean;
   onClaimed?: () => Promise<void>;
-  deferWhenBusy?: boolean;
 }
 
 export interface TriggerOutcome {
   authzFailed: boolean;
+  ownerLeft?: boolean;
   ran: boolean;
-  deferred?: boolean;
   status?: TurnResult["status"];
+  errorCode?: string;
   note?: string;
   userNote?: string;
   reply?: string;
   sessionId?: string;
 }
 
-class FireDeferred extends Error {
-  constructor() {
-    super("fire deferred: session busy");
-  }
-}
-
 function isTriggerFailure(outcome: TriggerOutcome): boolean {
   return outcome.ran && outcome.status !== undefined && outcome.status !== "ok" && outcome.status !== "silent";
 }
 
-const NO_UPDATE_SENTINEL = "[no-update]";
-const SILENT_POLL_MARKERS = new Set([NO_UPDATE_SENTINEL, "no_reply", "[silent]"]);
-
 const POLL_SURFACES = new Set(["cron", "webhook", "monitor"]);
 export const isPollSurface = (surface: string): boolean => POLL_SURFACES.has(surface);
-
-export function isSilentPollReply(reply: string): boolean {
-  const finalLine = reply
-    .trimEnd()
-    .split(/\r?\n/)
-    .findLast((line) => line.trim() !== "")
-    ?.trim()
-    .toLowerCase();
-  return finalLine === undefined || SILENT_POLL_MARKERS.has(finalLine);
-}
 
 function deliveryProvenance(spec: TriggerSpec, threadRef: string, res?: TurnResult): DeliveryProvenance {
   return {
@@ -125,8 +103,8 @@ async function relayAttribution(deps: TriggerDeps, spec: TriggerSpec): Promise<s
 }
 
 async function participatesInScope(deps: TriggerDeps, actorId: string, scope: ScopeId): Promise<boolean> {
-  const sessions = await deps.sessions?.listByParticipant(actorId).catch(() => []);
-  return sessions?.some((s) => s.scopeId === scope) === true;
+  const scopes = await deps.sessions?.participantScopes(actorId).catch(swallowAs("trigger: participant scopes", []));
+  return scopes?.some((s) => s.scopeId === scope) === true;
 }
 
 async function actorMayReadScope(
@@ -175,61 +153,57 @@ export async function destinationVisible(
     return isVisible(deps.directory, actorId, { kind: "channel", channelId: id });
   }
   if (destination.type === "group") return isVisible(deps.directory, actorId, { kind: "group", groupId: id });
-  return true;
+  if (destination.type !== "principal" || samePerson(destination.target, actorId) || !deps.resolveRecipient)
+    return true;
+  const recipient = await deps.resolveRecipient(destination.target);
+  return (
+    recipient.kind === "one" &&
+    (samePerson(recipient.member.principalId, destination.target) || recipient.member.slackId === destination.target)
+  );
+}
+
+const SCHEDULED_SURFACES = new Set(["cron", "loop", "keychain-ask"]);
+
+function homeRoster(
+  kind: string | null,
+  ref: string,
+  isPrivate: boolean | undefined,
+  roster: DirectoryMember[] | undefined,
+  currentMembers: Principal[] | undefined,
+): string[][] | undefined {
+  if (kind === "channel" && isPrivate !== true) return undefined;
+  const ids =
+    roster?.map((m) => [m.principalId, ...(m.slackId ? [m.slackId] : [])]) ??
+    (kind === "group" && isProjectGroupRef(ref) ? currentMembers?.map((m) => [m.id]) : undefined);
+  return ids?.length ? ids : undefined;
 }
 
 export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<TriggerOutcome> {
   await deps.identity.refresh();
-  const isScopeFloor = spec.runAs === "scopeFloor";
-  const isScopeShared = spec.runAs === "scopeShared";
+  const runsAsScope = actsAsScope(spec.owner, spec.ownerScopeId);
+  const scheduled = SCHEDULED_SURFACES.has(spec.surface);
   const currentMembers = await deps.currentScopeMembers?.(spec.ownerScopeId);
-  const members = currentMembers ?? spec.members ?? [];
-  let actorId = spec.owner;
-  if (isScopeFloor) {
-    const internalMembers = members.filter(
-      (m) => m.type === "internal" && deps.identity.classify(m.id).type === "internal",
-    );
-    if (internalMembers.length === 0) {
-      return { authzFailed: true, ran: false, note: "scopeFloor cron has no internal members left" };
-    }
-    if (!internalMembers.some((m) => samePerson(m.id, spec.owner))) actorId = internalMembers[0]!.id;
-  } else {
-    const owner = deps.identity.classify(spec.owner);
-    if (owner.type !== "internal") {
-      return { authzFailed: true, ran: false, note: "owner is no longer an internal principal" };
-    }
-    if (isScopeShared) {
-      if (spec.ownerResourcesRequireOpen && !(await deps.isOpenScopeMember?.(spec.owner, spec.ownerScopeId))) {
-        return {
-          authzFailed: true,
-          ran: false,
-          note: "scopeShared owner resource access requires current Open membership",
-        };
-      }
-      let sharedOwnerIsMember = spec.members?.some((member) => samePerson(member.id, spec.owner)) === true;
-      if (currentMembers) sharedOwnerIsMember = currentMembers.some((member) => samePerson(member.id, spec.owner));
-      else if (deps.directory) {
-        sharedOwnerIsMember = await createIsCurrentSharedScopeMember({
-          directory: deps.directory,
-          identity: deps.identity,
-        })(spec.owner, spec.ownerScopeId);
-      }
-      if (!sharedOwnerIsMember) {
-        return { authzFailed: true, ran: false, note: "scopeShared owner is no longer a current scope member" };
-      }
-    }
+  const actorId = spec.owner;
+  if (!runsAsScope && deps.identity.classify(spec.owner).type !== "internal") {
+    return { authzFailed: true, ran: false, note: "owner is no longer an internal principal" };
   }
-
   const audience =
-    (isScopeFloor || isScopeShared) && members.length
-      ? members.map((m) => ({ externalId: m.id, ...(m.teamIds ? { teamIds: m.teamIds } : {}) }))
+    runsAsScope && currentMembers?.length
+      ? currentMembers.map((m) => ({ externalId: m.id, ...(m.teamIds ? { teamIds: m.teamIds } : {}) }))
       : undefined;
   const { kind: ownerKind, ref: ownerRef } = parseScopeId(spec.ownerScopeId);
   const threadRef = spec.threadRef ?? spec.fireKey;
   let conversation: TurnRequest["conversation"] = { kind: "dm", threadRef };
+  let roster: DirectoryMember[] | undefined;
+  let isPrivate: boolean | undefined;
   if (ownerKind === "channel" || ownerKind === "group") {
-    const roster = await deps.directory?.conversationMembers?.(ownerKind, ownerRef).catch(() => undefined);
-    const isPrivate = ownerKind === "channel" ? await deps.directory?.channelPrivacy?.(ownerRef) : undefined;
+    roster = await deps.directory
+      ?.conversationMembers?.(ownerKind, ownerRef)
+      .catch(reportFailureAs("trigger home roster", undefined));
+    isPrivate =
+      ownerKind === "channel"
+        ? await deps.directory?.channelPrivacy?.(ownerRef).catch(reportFailureAs("trigger home privacy", undefined))
+        : undefined;
     conversation = {
       kind: ownerKind,
       channelRef: ownerRef,
@@ -240,8 +214,16 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
     };
   }
 
+  const members = runsAsScope ? undefined : homeRoster(ownerKind, ownerRef, isPrivate, roster, currentMembers);
+  const ownerIsMember = members?.some((ids) => ids.some((id) => samePerson(id, actorId)));
+  if (scheduled && ownerIsMember === false)
+    return { authzFailed: true, ownerLeft: true, ran: false, note: "the owner left this conversation" };
   let homeAccess: { ok: boolean; note?: string };
-  if (currentMembers !== undefined) {
+  if (runsAsScope || ownerIsMember) {
+    homeAccess = { ok: true };
+  } else if (ownerIsMember === false) {
+    homeAccess = { ok: false, note: MEMBERSHIP_SKIP_NOTE };
+  } else if (currentMembers !== undefined) {
     homeAccess = currentMembers.some((member) => samePerson(member.id, actorId))
       ? { ok: true }
       : { ok: false, note: MEMBERSHIP_SKIP_NOTE };
@@ -262,161 +244,145 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
     ? (destinationIsHome && homeAccess.ok) || (await destinationVisible(deps, actorId, spec.destination))
     : true;
   const notVisibleNote = "destination is no longer visible to the cron owner — delivery skipped";
-  const requiredRecipient = consentRequiredRecipient({
-    owner: spec.owner,
-    standing: spec.recipientConsentRequired === true,
-    destination: spec.destination,
-  });
-  const consented = recipientConsentSatisfied(spec, requiredRecipient);
-  const consentNote =
-    spec.recipientConsent?.status === "declined"
-      ? "recipient turned this delivery off — skipped"
-      : "awaiting the recipient's consent — delivery skipped";
-  const liveDelivery = spec.surface === "monitor" && Boolean(spec.destination) && consented && deliverable;
+  const liveDelivery =
+    spec.surface === "monitor" && spec.destination?.type !== "webhook" && Boolean(spec.destination) && deliverable;
 
   let status: TurnResult["status"] | undefined;
+  let errorCode: string | undefined;
   let note: string | undefined;
   let userNote: string | undefined;
   let reply: string | undefined;
   let sessionId: string | undefined;
-  const ownerSkipNotice = async () => {
+  let runDelivers = false;
+  let scriptVerdict: string | undefined;
+  const sendErrorNotice = async (reason: string): Promise<void> => {
+    if (!spec.errorNotice || !spec.destination || !deliverable) return;
     await deps.deliveries.enqueue({
-      destination: principalDestination(spec.owner, spec.owner),
-      text: `Scheduled delivery skipped: ${consentNote}`,
+      destination: spec.destination,
+      text: spec.errorNotice(reason),
       idempotencyKey: `${spec.fireKey}:err`,
       provenance: deliveryProvenance(spec, threadRef),
       ...(spec.shadow ? { shadow: true } : {}),
     });
   };
-  let deferred = false;
-  const ran = await deps.idempotency
-    .once(spec.fireKey, async () => {
-      await spec.onClaimed?.();
-      if (spec.message !== undefined) {
-        status = "ok";
-        if (!spec.destination) return;
-        if (!consented) {
-          status = "refused";
-          note = consentNote;
-          await ownerSkipNotice();
-          return;
-        }
-        if (!deliverable) {
-          status = "refused";
-          note = notVisibleNote;
-          return;
-        }
-        const attributeAs = await relayAttribution(deps, spec);
-        await reachEnqueue({
-          deliveries: deps.deliveries,
-          destination: spec.destination,
-          text: spec.message,
-          idempotencyKey: spec.fireKey,
-          provenance: deliveryProvenance(spec, threadRef),
-          ...(attributeAs ? { attributeAs } : {}),
-          ...(spec.shadow ? { shadow: true } : {}),
-        });
+  const ran = await deps.idempotency.once(spec.fireKey, async () => {
+    await spec.onClaimed?.();
+    if (spec.message !== undefined) {
+      status = "ok";
+      if (!spec.destination) return;
+      if (!deliverable) {
+        status = "refused";
+        note = notVisibleNote;
         return;
       }
-      if (!homeAccess.ok) {
-        note = homeAccess.note ?? MEMBERSHIP_SKIP_NOTE;
-        return;
-      }
-      const res = await deps.run({
-        surface: spec.surface,
-        actor: { externalId: actorId },
-        conversation,
-        text: spec.input,
-        ...(spec.securityScreenData !== undefined ? { securityScreenData: spec.securityScreenData } : {}),
-        triggered: true,
-        ...(!isScopeFloor && !isScopeShared && spec.unattendedGrants
-          ? { unattendedGrants: spec.unattendedGrants }
-          : {}),
-        ...(spec.runtime ? { model: spec.runtime.modelId, harness: spec.runtime.harnessId } : {}),
-        ...turnModelOptions({
-          triggered: true,
-          surface: spec.surface,
-          thinkingLevel: spec.runtime?.effortLevel ?? spec.thinkingLevel,
-          fastMode: spec.fastMode ?? spec.runtime?.fastMode,
-        }),
-        ...(spec.model ? { model: spec.model } : {}),
-        ...(spec.harness ? { harness: spec.harness } : {}),
-        ...(spec.attachments?.length ? { attachments: spec.attachments } : {}),
-        ...(spec.readOnly ? { readOnly: true } : {}),
-        ...(typeof spec.turnWallClockMs === "number" ? { turnWallClockMs: spec.turnWallClockMs } : {}),
-        ...(spec.destination ? { triggerDestination: spec.destination } : {}),
-        ...(liveDelivery ? { surfaceTools: true, addressed: true } : {}),
-        ...(isScopeShared ? { ownerKeychainUnion: true } : {}),
-        ...(isScopeShared && spec.ownerResourcesRequireOpen ? { ownerResourcesRequireOpen: true } : {}),
+      const attributeAs = await relayAttribution(deps, spec);
+      await reachEnqueue({
+        deliveries: deps.deliveries,
+        destination: spec.destination,
+        text: spec.message,
         idempotencyKey: spec.fireKey,
+        provenance: deliveryProvenance(spec, threadRef),
+        ...(attributeAs ? { attributeAs } : {}),
+        ...(spec.shadow ? { shadow: true } : {}),
       });
-      if (spec.deferWhenBusy && res.refusalKind === "session_busy") throw new FireDeferred();
-      status = res.status;
-      reply = res.reply;
-      sessionId = res.sessionId;
-      if (res.status === "silent") return;
-      if (res.status === "pending_approval") {
-        note = "hit a require_approval command — failed closed (no human at fire/event time)";
-        console.warn(`[trigger] ${spec.surface} ${spec.fireKey} ${note}`);
-        return;
-      }
-      if (res.status === "ok" && (res.reply || res.attachments?.length)) {
-        if (!spec.destination) return;
-        if (liveDelivery) return;
-        if (!consented) {
-          status = "refused";
-          note = consentNote;
-          await ownerSkipNotice();
-          return;
-        }
-        if (!deliverable) {
-          status = "refused";
-          note = notVisibleNote;
-          return;
-        }
-        await reachEnqueue({
-          deliveries: deps.deliveries,
-          destination: spec.destination,
-          text: res.reply ?? "",
-          ...(res.attachments?.length ? { attachments: res.attachments } : {}),
-          idempotencyKey: spec.fireKey,
-          provenance: deliveryProvenance(spec, threadRef, res),
-          ...(spec.shadow ? { shadow: true } : {}),
-        });
-        return;
-      }
-      if (res.status === "ok") note = "produced no reply";
-      else {
-        note = res.reason ? `${res.status}: ${res.reason}` : res.status;
-        userNote = userFacingFailureClause(res);
-      }
-    })
-    .catch((e: unknown) => {
-      if (!(e instanceof FireDeferred)) throw e;
-      deferred = true;
-      return false;
+      return;
+    }
+    if (!homeAccess.ok) {
+      note = homeAccess.note ?? MEMBERSHIP_SKIP_NOTE;
+      return;
+    }
+    const res = await deps.run({
+      surface: spec.surface,
+      actor: { externalId: actorId },
+      conversation,
+      text: typeof spec.input === "string" ? spec.input : spec.input(roster),
+      origin: {
+        kind: "automation",
+        ...(spec.securityScreenData !== undefined ? { screenData: spec.securityScreenData } : {}),
+        ...(spec.destination ? { destination: spec.destination } : {}),
+        ...(scheduled && !runsAsScope && conversation.kind !== "dm" ? { useOwnerKeychain: true } : {}),
+      },
+      ...(spec.unattendedGrants && grantsHomedWithOwner(spec) ? { unattendedGrants: spec.unattendedGrants } : {}),
+      ...(spec.cronScript ? { cronScript: spec.cronScript } : {}),
+      ...(spec.personaId ? { personaId: spec.personaId } : {}),
+      ...(spec.botActor ? { botActor: true } : {}),
+      ...(spec.infrequentCron ? { infrequentCron: true } : {}),
+      ...(spec.runtime ? { model: spec.runtime.modelId } : {}),
+      ...turnModelOptions({
+        triggered: true,
+        surface: spec.surface,
+        infrequentCron: spec.infrequentCron,
+        thinkingLevel: spec.runtime?.effortLevel ?? spec.thinkingLevel,
+        fastMode: spec.fastMode ?? spec.runtime?.fastMode,
+      }),
+      ...(spec.model ? { model: spec.model } : {}),
+      ...(spec.attachments?.length ? { attachments: spec.attachments } : {}),
+      ...(spec.readOnly ? { readOnly: true } : {}),
+      ...(spec.memoryNotebookOnly ? { memoryNotebookOnly: true } : {}),
+      ...(typeof spec.turnWallClockMs === "number" ? { turnWallClockMs: spec.turnWallClockMs } : {}),
+      ...(spec.destination?.type === "webhook" && deliverable && !spec.shadow
+        ? { deliveryTarget: spec.destination.target }
+        : {}),
+      ...(liveDelivery ? { surfaceTools: true, addressed: true } : {}),
+      idempotencyKey: spec.fireKey,
     });
+    if (res.status === "queued") {
+      if (!spec.redrivesHandOff) await sendErrorNotice(userFacingFailureClause(res));
+      throw new TransientTurnFailure(`turn ${res.runId ?? ""} was still waiting to finish when this process shut down`);
+    }
+    status = res.status;
+    errorCode = res.errorCode;
+    reply = res.reply;
+    sessionId = res.sessionId;
+    runDelivers = spec.destination?.type === "webhook" && deliverable && !spec.shadow && Boolean(res.runId);
+    scriptVerdict = res.scriptVerdict;
+    if (res.status === "silent") return;
+    if (res.status === "pending_approval") {
+      if (runDelivers) return;
+      note = "hit a require_approval command — failed closed (no human at fire/event time)";
+      console.warn(`[trigger] ${spec.surface} ${spec.fireKey} ${note}`);
+      return;
+    }
+    if (res.status === "ok" && (res.reply || res.attachments?.length)) {
+      if (runDelivers) return;
+      if (!spec.destination) return;
+      if (liveDelivery) return;
+      if (!deliverable) {
+        status = "refused";
+        note = notVisibleNote;
+        return;
+      }
+      await reachEnqueue({
+        deliveries: deps.deliveries,
+        destination: res.persona ? { ...spec.destination, persona: res.persona } : spec.destination,
+        text: res.reply ?? "",
+        ...(res.attachments?.length ? { attachments: res.attachments } : {}),
+        idempotencyKey: spec.fireKey,
+        provenance: deliveryProvenance(spec, threadRef, res),
+        ...(spec.shadow ? { shadow: true } : {}),
+      });
+      return;
+    }
+    if (res.status === "ok") note = "produced no reply";
+    else {
+      note = res.reason ? `${res.status}: ${res.reason}` : res.status;
+      userNote = userFacingFailureClause(res);
+    }
+  });
 
+  const loggedNote = scriptVerdict && note ? `${scriptVerdict}; ${note}` : (scriptVerdict ?? note);
   const outcome: TriggerOutcome = {
     authzFailed: false,
     ran,
-    ...(deferred ? { deferred } : {}),
     ...(status ? { status } : {}),
-    ...(note ? { note } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(loggedNote ? { note: loggedNote } : {}),
     ...(userNote ? { userNote } : {}),
     ...(reply !== undefined ? { reply } : {}),
     ...(sessionId ? { sessionId } : {}),
   };
 
-  if (spec.errorNotice && spec.destination && consented && deliverable && isTriggerFailure(outcome)) {
-    await deps.deliveries.enqueue({
-      destination: spec.destination,
-      text: spec.errorNotice(userNote ?? note ?? status!),
-      idempotencyKey: `${spec.fireKey}:err`,
-      provenance: deliveryProvenance(spec, threadRef),
-      ...(spec.shadow ? { shadow: true } : {}),
-    });
-  }
+  if (isTriggerFailure(outcome) && !runDelivers) await sendErrorNotice(userNote ?? note ?? status!);
 
   return outcome;
 }

@@ -5,14 +5,14 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 
-function freshApp(maxContextTokens?: number) {
-  return buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "document-turn-")), maxContextTokens }));
+function freshApp() {
+  return buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "document-turn-")) }));
 }
 
-test("document uploads survive follow-up turns and stay isolated to their conversation", async () => {
+test("an earlier turn's document is not re-sent on later turns and stays saved in its conversation", async () => {
   const built = freshApp();
   const blob = await built.blobTransfer.put(Buffer.from("QUARTZ-731"));
   const request = {
@@ -30,8 +30,20 @@ test("document uploads survive follow-up turns and stay isolated to their conver
   assert.equal(followup.status, "ok");
   const requests = (await built.sessions.listLlmRequests(followup.sessionId!)).filter((r) => r.model === "mock");
   assert.equal(requests.length, 2);
-  for (const recorded of requests)
-    assert.match(JSON.stringify(recorded.promptEnvelope), /"documents":\[\{"name":"notes.txt"/);
+  assert.match(JSON.stringify(requests[0]!.promptEnvelope), /"documents":\[\{"name":"notes.txt"/);
+  assert.doesNotMatch(JSON.stringify(requests[1]!.promptEnvelope), /"documents":\[\{/);
+  const items = await built.sessions.getItems(first.sessionId!);
+  const upload = items.find((item) => item.kind === "UserMessage")!;
+  const { artifactId } = (upload.body as { attachments: Array<{ artifactId: string }> }).attachments[0]!;
+  assert.match(
+    String(upload.body.environment),
+    new RegExp(`"notes.txt" is included inline with this message only; .* saved as file ${artifactId}`),
+  );
+  const opened = await built.files.open(artifactId);
+  assert.ok(opened);
+  const chunks = [];
+  for await (const chunk of opened.stream) chunks.push(Buffer.from(chunk));
+  assert.equal(Buffer.concat(chunks).toString(), "QUARTZ-731");
   const other = await built.app.turn({
     ...request,
     conversation: { kind: "dm", threadRef: "dm:U1:other" },
@@ -39,98 +51,6 @@ test("document uploads survive follow-up turns and stay isolated to their conver
   });
   const otherRequests = await built.sessions.listLlmRequests(other.sessionId!);
   assert.doesNotMatch(JSON.stringify(otherRequests), /notes.txt/);
-});
-
-test("compaction stops automatic document replay while preserving the original file", async () => {
-  const built = freshApp();
-  const blob = await built.blobTransfer.put(Buffer.from("QUARTZ-731"));
-  const request = {
-    surface: "test" as const,
-    actor: { externalId: "U1" },
-    conversation: { kind: "dm" as const, threadRef: "dm:U1:compacted-docs" },
-  };
-  const first = await built.app.turn({
-    ...request,
-    text: "summarize",
-    attachments: [{ name: "notes.txt", mimetype: "text/plain", sizeBytes: blob.sizeBytes, blobId: blob.blobId }],
-  });
-  const entries = await built.sessions.getEntries(first.sessionId!);
-  const attachment = (
-    entries.find((entry) => entry.type === "user")!.payload as {
-      attachments: Array<{ artifactId: string }>;
-    }
-  ).attachments[0]!;
-  const { lease } = await built.sessions.acquireLease(first.sessionId!, "compaction");
-  assert.ok(lease);
-  await built.sessions.append(lease, {
-    type: "system",
-    payload: { kind: "context_summary", text: "Earlier user supplied a document.", throughSeq: entries.at(-1)!.seq },
-    scopeLabel: entries[0]!.scopeLabel,
-  });
-  await built.sessions.releaseLease(lease);
-  const result = await built.app.turn({ ...request, text: "what was in the document?" });
-  assert.equal(result.status, "ok");
-  const calls = (await built.sessions.listLlmRequests(result.sessionId!)).filter((record) => record.model === "mock");
-  assert.doesNotMatch(JSON.stringify(calls.at(-1)?.promptEnvelope), /"documents":/);
-  const artifact = await built.files.get(attachment.artifactId);
-  assert.equal(artifact?.enabled, true);
-  const opened = await built.files.open(attachment.artifactId);
-  assert.ok(opened);
-  const chunks = [];
-  for await (const chunk of opened.stream) chunks.push(Buffer.from(chunk));
-  assert.equal(Buffer.concat(chunks).toString(), "QUARTZ-731");
-  const original = await built.sessions.getEntry(first.sessionId!, entries[0]!.seq);
-  assert.deepEqual(original, entries[0]);
-});
-
-test("compaction during a turn stops document replay immediately", async () => {
-  const built = freshApp(20_000);
-  const blob = await built.blobTransfer.put(Buffer.from("QUARTZ-731"));
-  const request = {
-    surface: "test" as const,
-    actor: { externalId: "U1" },
-    conversation: { kind: "dm" as const, threadRef: "dm:U1:compacted-docs" },
-  };
-  const first = await built.app.turn({
-    ...request,
-    text: "summarize",
-    attachments: [{ name: "notes.txt", mimetype: "text/plain", sizeBytes: blob.sizeBytes, blobId: blob.blobId }],
-  });
-  const entries = await built.sessions.getEntries(first.sessionId!);
-  const attachment = (
-    entries.find((entry) => entry.type === "user")!.payload as {
-      attachments: Array<{ artifactId: string }>;
-    }
-  ).attachments[0]!;
-  const { lease } = await built.sessions.acquireLease(first.sessionId!, "compaction");
-  assert.ok(lease);
-  for (let i = 0; i < 8; i++) {
-    await built.sessions.append(lease, {
-      type: i % 2 === 0 ? "user" : "assistant",
-      payload: { text: "Synthetic conversation context. ".repeat(2000) },
-      scopeLabel: entries[0]!.scopeLabel,
-    });
-  }
-  await built.sessions.releaseLease(lease);
-  const result = await built.app.turn({ ...request, text: "what was in the document?" });
-  assert.equal(result.status, "ok");
-  const compacted = await built.sessions.getEntries(first.sessionId!);
-  assert.ok(
-    compacted.some(
-      (entry) => entry.type === "system" && (entry.payload as { kind?: string }).kind === "context_summary",
-    ),
-  );
-  const calls = (await built.sessions.listLlmRequests(result.sessionId!)).filter((record) => record.model === "mock");
-  assert.doesNotMatch(JSON.stringify(calls.at(-1)?.promptEnvelope), /"documents":/);
-  const artifact = await built.files.get(attachment.artifactId);
-  assert.equal(artifact?.enabled, true);
-  const opened = await built.files.open(attachment.artifactId);
-  assert.ok(opened);
-  const chunks = [];
-  for await (const chunk of opened.stream) chunks.push(Buffer.from(chunk));
-  assert.equal(Buffer.concat(chunks).toString(), "QUARTZ-731");
-  const original = await built.sessions.getEntry(first.sessionId!, entries[0]!.seq);
-  assert.deepEqual(original, entries[0]);
 });
 
 for (const extension of ["docx", "pdf"]) {

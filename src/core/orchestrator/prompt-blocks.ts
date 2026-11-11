@@ -1,7 +1,170 @@
 import cronstrue from "cronstrue";
+import { CronPattern } from "croner";
+import { retainedSnapshot } from "../../agent/context-snapshot.ts";
 import { DEFAULT_CRON_TIMEZONE } from "../../cron/schedule.ts";
-import type { CandidateDestination, Cron, Monitor, Webhook } from "../../types.ts";
-import type { DirectoryChannel, DirectoryMember } from "../../directory/directory-store.ts";
+import type { CandidateDestination, GatewayContext, GrantedHandle, ScopeId } from "../../types.ts";
+import type { SandboxResource, SandboxResources } from "../../sandbox/sandbox-resources.ts";
+import { IO_SATURATED_FULL60, type LoadSample } from "../../sandbox/load-probe.ts";
+import type { Item } from "../../sessions/items.ts";
+import type { Cron, Monitor, Webhook } from "../../triggers/types.ts";
+import type { DirectoryMember } from "../../directory/directory-store.ts";
+import type { PersistedSoulRevision } from "../../resolution/config-store.ts";
+
+const memberLabel = (m: { principalId: string; displayName: string; slackId?: string }): string =>
+  `${m.displayName} (${[m.principalId, m.slackId].filter(Boolean).join(", ")})`;
+
+export function renderSandboxProviders(
+  names: readonly string[],
+  defaultName?: string,
+  listable = true,
+  proxied: readonly string[] = [],
+): string {
+  if (!names.length) return "";
+  const listed = [
+    ...names.filter((name) => name === defaultName).map((name) => `${name} (default)`),
+    ...names.filter((name) => name !== defaultName).toSorted(),
+  ];
+  const behindProxy = names.filter((name) => proxied.includes(name)).toSorted();
+  const network = behindProxy.length
+    ? `\nComputers on ${behindProxy.join(", ")} reach the network only through the egress proxy in $HTTPS_PROXY. If it is https://, Python's urllib and http.client fail there (BadStatusLine, RemoteDisconnected); use curl, git, Python requests, or Node with NODE_USE_ENV_PROXY=1.`
+    : "";
+  return `## Sandboxes\n${listed.join(", ")}.${listable ? " `sandbox list` for details." : ""}${network}`;
+}
+
+interface RosterSnapshot {
+  roster: Array<{ id: string; name: string }>;
+  sessionId: string;
+}
+
+export function membershipEvent(
+  current: ReadonlyArray<{ principalId: string; displayName: string; slackId?: string }> | undefined,
+  history: readonly Item[],
+  sessionId: string,
+): { text: string; record?: RosterSnapshot } {
+  if (!current) return { text: "" };
+  const roster = current
+    .map((m) => ({ id: m.principalId, name: m.displayName }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const { previous } = retainedSnapshot(history, rosterOf);
+  if (!previous) return { text: "", record: { roster, sessionId } };
+  const absentFrom = (list: RosterSnapshot["roster"], id: string) => !list.some((o) => o.id === id);
+  const joined = current
+    .filter((m) => absentFrom(previous.roster, m.principalId))
+    .toSorted((a, b) => a.principalId.localeCompare(b.principalId))
+    .map(memberLabel);
+  const left = previous.roster.filter((m) => absentFrom(roster, m.id)).map((m) => m.name);
+  const parts = [
+    joined.length ? `Joined: ${joined.join(", ")}.` : "",
+    left.length ? `Left: ${left.join(", ")}.` : "",
+  ].filter(Boolean);
+  return { text: parts.join(" "), record: { roster, sessionId } };
+}
+
+function rosterOf(item: Item): RosterSnapshot | undefined {
+  const snapshot = item.body.rosterSnapshot as Partial<RosterSnapshot> | undefined;
+  return Array.isArray(snapshot?.roster) && typeof snapshot.sessionId === "string"
+    ? (snapshot as RosterSnapshot)
+    : undefined;
+}
+
+interface GuidanceSnapshot {
+  version: number;
+  sessionId: string;
+}
+
+export function guidanceUpdateEvent(
+  guidance: { version: number; personal: boolean; revisions: readonly PersistedSoulRevision[] },
+  history: readonly Item[],
+  sessionId: string,
+): { text: string; record: GuidanceSnapshot } {
+  const record = { version: guidance.version, sessionId };
+  const { previous } = retainedSnapshot(history, guidanceOf);
+  if (!previous || previous.version >= guidance.version) return { text: "", record };
+  const newer = guidance.revisions.filter((r) => r.version > previous.version);
+  const sources = [...new Set(newer.map((r) => r.sessionId))];
+  if (sources.length === 1 && sources[0] === sessionId) return { text: "", record };
+  const elsewhere = sources.filter((s): s is string => !!s && s !== sessionId).map((s) => s.slice(0, 7));
+  let where = "";
+  if (elsewhere.length) where = `In a different session (${elsewhere.join(", ")}) `;
+  else if (sources.includes(undefined)) where = "Outside this session ";
+  const who = guidance.personal
+    ? "the user updated their standing guidance"
+    : "this conversation's standing guidance was updated";
+  const content = (version: number) => guidance.revisions.find((r) => r.version === version)?.content;
+  const lines = (text: string) =>
+    new Set(
+      text
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean),
+    );
+  const baseline = previous.version === 0 ? "" : content(previous.version);
+  let change = "; the current text is in your instructions";
+  if (baseline !== undefined) {
+    const before = lines(baseline);
+    const after = lines(content(guidance.version) ?? "");
+    const added = [...after].filter((line) => !before.has(line));
+    const removed = [...before].filter((line) => !after.has(line));
+    if (!added.length && !removed.length) return { text: "", record };
+    change = [
+      added.length ? `: "${added.join("\n")}"` : "",
+      removed.length ? `${added.length ? ". It no longer says" : ", removing"}: "${removed.join("\n")}"` : "",
+    ].join("");
+  }
+  const sentence = `${where}${who}${change}.`;
+  return {
+    text: `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)} Follow it moving forward but no need to directly mention you're doing so.`,
+    record,
+  };
+}
+
+function guidanceOf(item: Item): GuidanceSnapshot | undefined {
+  const snapshot = item.body.guidanceSnapshot as Partial<GuidanceSnapshot> | undefined;
+  return typeof snapshot?.version === "number" && typeof snapshot.sessionId === "string"
+    ? (snapshot as GuidanceSnapshot)
+    : undefined;
+}
+
+export function renderGatewayContext(surface: string | undefined, ctx?: GatewayContext, dmWith?: string): string {
+  const gateway = (surface ?? "").trim();
+  const location = ctx?.location?.trim();
+  const details = Object.entries(ctx?.details ?? {})
+    .map(([k, v]) => [k.trim(), String(v).trim()] as const)
+    .filter(([k, v]) => k && v)
+    .sort(([a, av], [b, bv]) => a.localeCompare(b) || av.localeCompare(bv));
+  const instructions = ctx?.instructions?.trim();
+  if (!gateway && !location && details.length === 0 && !instructions) return "";
+
+  const lines = ["## Where you are"];
+  const place = gateway ? `${gateway.charAt(0).toUpperCase()}${gateway.slice(1)}` : "";
+  if (place && dmWith) lines.push(`${place} DM with ${dmWith}.`);
+  else if (place && location) lines.push(`${place}, in ${location}.`);
+  else if (place) lines.push(`${place} conversation.`);
+  else if (location) lines.push(`In ${location}.`);
+  if (details.length) {
+    lines.push("Identifiers for this conversation (use these if you need to act on it directly):");
+    for (const [k, v] of details) lines.push(`- ${k}: ${v}`);
+  }
+  if (gateway.toLowerCase() === "web") lines.push("Crons you create here post back here.");
+  if (instructions) lines.push(instructions);
+  return lines.join("\n");
+}
+
+export function sharedFilesSystemSection(handles: readonly GrantedHandle[]): string {
+  const total = new Set(handles.map((h) => h.handlePath)).size;
+  if (!total) return "";
+  return `## Files\n${total} ${total === 1 ? "file is" : "files are"} shared with you; list and read them with the \`files\` tool.`;
+}
+
+export function environmentNote(text: string): string {
+  if (!text.trim()) return "";
+  return `<environment>\n${text.trim()}\n</environment>`;
+}
+
+export function senderNote(name: string | undefined): string {
+  const n = name?.trim();
+  return n ? `This message is from @${n}.` : "";
+}
 
 export function deliveryMenu(candidates: CandidateDestination[], defaultKey: string | undefined): string {
   const lines = candidates
@@ -31,78 +194,90 @@ export function renderProjectHomeChannel(channelName: string): string {
   ].join("\n");
 }
 
-function localIsoTime(timezone: string, nowMs: number): string {
-  const parts = new Intl.DateTimeFormat("en-CA", {
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const EVERY_WEEKDAY_OCCURRENCE = 63;
+
+const clockTime = (hour: number, minute: number): string =>
+  new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", timeZone: "UTC" }).format(
+    Date.UTC(2000, 0, 1, hour, minute),
+  );
+
+const setIndexes = (field: number[]): number[] => field.flatMap((value, index) => (value ? [index] : []));
+
+function shortCron(expression: string): string {
+  const pattern = new CronPattern(expression);
+  const [minute, ...moreMinutes] = setIndexes(pattern.minute);
+  const weekdays = setIndexes(pattern.dayOfWeek);
+  const plain =
+    minute !== undefined &&
+    !moreMinutes.length &&
+    setIndexes(pattern.second).join() === "0" &&
+    pattern.starDOM &&
+    pattern.starYear &&
+    pattern.month.every(Boolean) &&
+    !pattern.lastDayOfMonth &&
+    !pattern.lastWeekday &&
+    weekdays.every((day) => pattern.dayOfWeek[day] === EVERY_WEEKDAY_OCCURRENCE);
+  if (!plain) return cronstrue.toString(expression.replaceAll("#L", "L"));
+  const days = pattern.starDOW ? "daily" : weekdays.map((day) => WEEKDAYS[day]).join("/");
+  return `${setIndexes(pattern.hour)
+    .map((hour) => clockTime(hour, minute))
+    .join(", ")} ${days}`;
+}
+
+function shortInterval(everyMs: number): string {
+  for (const [size, unit] of [
+    [3_600_000, "h"],
+    [60_000, "min"],
+    [1000, "s"],
+  ] as const) {
+    if (everyMs % size === 0) return `every ${everyMs / size} ${unit}`;
+  }
+  return `every ${everyMs} ms`;
+}
+
+function zonedParts(timezone: string, nowMs: number): Record<string, string> {
+  const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: timezone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-    hour: "2-digit",
+    hour: "numeric",
     minute: "2-digit",
-    second: "2-digit",
     hourCycle: "h23",
-    timeZoneName: "longOffset",
+    timeZoneName: "short",
   }).formatToParts(nowMs);
-  const fields = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
-  const offset = fields.timeZoneName === "GMT" ? "+00:00" : fields.timeZoneName!.slice(3);
-  return `${fields.year}-${fields.month}-${fields.day}T${fields.hour}:${fields.minute}:${fields.second}${offset}`;
+  return Object.fromEntries(parts.map(({ type, value }) => [type, value]));
 }
 
-function cronSchedulePromptLabel(c: Cron, timezone: string): string {
+function scheduleLabel(c: Cron): { label: string; timezone?: string } {
   const schedule = c.schedule;
-  if (schedule.cron)
-    return `${cronstrue.toString(schedule.cron.replaceAll("#L", "L"))} (${schedule.timezone ?? DEFAULT_CRON_TIMEZONE})`;
-  if (schedule.everyMs != null) {
-    for (const [size, unit] of [
-      [3_600_000, "hours"],
-      [60_000, "minutes"],
-      [1000, "seconds"],
-    ] as const) {
-      if (schedule.everyMs % size === 0) return `every ${schedule.everyMs / size} ${unit}`;
-    }
-    return `every ${schedule.everyMs} milliseconds`;
-  }
-  return `once at ${localIsoTime(timezone, schedule.firstFireAt ?? c.createdAt)}`;
+  const timezone = schedule.timezone ?? DEFAULT_CRON_TIMEZONE;
+  if (schedule.cron) return { label: shortCron(schedule.cron), timezone };
+  if (schedule.everyMs != null) return { label: shortInterval(schedule.everyMs) };
+  const at = zonedParts(timezone, schedule.firstFireAt ?? c.createdAt);
+  return {
+    label: `once at ${at.year}-${at.month}-${at.day} ${clockTime(Number(at.hour), Number(at.minute))}`,
+    timezone,
+  };
 }
 
-export function renderStandingObligations(
-  crons: Cron[],
-  webhooks: Webhook[],
-  monitors: Monitor[],
-  timezone = DEFAULT_CRON_TIMEZONE,
-): string {
+export function renderStandingObligations(crons: Cron[], webhooks: Webhook[], monitors: Monitor[]): string {
   const summary = (text: string) => (text.length > 100 ? `${text.slice(0, 97)}…` : text);
+  const schedules = crons
+    .toSorted((a, b) => a.id.localeCompare(b.id))
+    .map((c) => ({ title: c.title || "Untitled scheduled task", ...scheduleLabel(c) }));
+  const zones = [...new Set(schedules.flatMap((s) => (s.timezone ? [s.timezone] : [])))];
   const lines = [
-    ...crons
-      .toSorted((a, b) => a.id.localeCompare(b.id))
-      .map((c) => `- ${c.title || "Untitled scheduled task"} — ${cronSchedulePromptLabel(c, timezone)}`),
+    ...schedules.map((s) => `- ${s.title} — ${s.label}${zones.length > 1 && s.timezone ? ` (${s.timezone})` : ""}`),
     ...webhooks.toSorted((a, b) => a.id.localeCompare(b.id)).map((w) => `- Webhook: ${summary(w.action)}`),
     ...monitors
       .toSorted((a, b) => a.id.localeCompare(b.id))
       .map((m) => `- Job watch: ${summary(m.purpose ?? m.command)}`),
   ];
   return [
-    "## Already scheduled here",
-    ...(lines.length ? lines : ["No active scheduled work was found for this conversation."]),
-  ].join("\n");
-}
-
-const REACH_ROSTER_CAP = 30;
-export function renderReachRoster(channels: DirectoryChannel[], displayName: string): string | null {
-  if (channels.length === 0) return null;
-  const shown = channels
-    .toSorted((a, b) => a.channelId.localeCompare(b.channelId))
-    .slice(0, REACH_ROSTER_CAP)
-    .map((c) => `#${c.name}`)
-    .join(", ");
-  const more =
-    channels.length > REACH_ROSTER_CAP ? ` …and ${channels.length - REACH_ROSTER_CAP} more — name one to check` : "";
-  return [
-    "## Other computers you can reach",
-    `Rooms you and ${displayName} share: ${shown}${more}`,
-    "This conversation's computer is where you work. Other rooms' computers are places you visit:",
-    'read, search, fetch — don\'t rearrange. Run a command there with execute(scope: "#room").',
-    "Say where anything you bring back came from.",
+    `## Crons scheduled here${zones.length === 1 ? ` (${zones[0]})` : ""}`,
+    ...(lines.length ? lines : ["Nothing is scheduled here."]),
   ].join("\n");
 }
 
@@ -110,17 +285,84 @@ const ROSTER_CAP = 20;
 export function renderConversationRoster(members: DirectoryMember[]): string | null {
   if (members.length === 0) return null;
   const shown = members.toSorted((a, b) => a.principalId.localeCompare(b.principalId)).slice(0, ROSTER_CAP);
-  const lines = shown.map((m) => `- ${m.displayName} (${m.principalId})`);
+  const lines = shown.map((m) => `- ${memberLabel(m)}`);
   const more = members.length > ROSTER_CAP ? `\n…and ${members.length - ROSTER_CAP} more in this conversation.` : "";
   return (
     [
       "## Who's in this conversation",
-      "The people party to this conversation, from the company directory. Each is a distinct, real person — when a request names someone, it means this specific person, not anyone who merely posted here:",
+      "Each is a distinct, real person from the company directory; a request naming someone means this person.",
       ...lines,
     ].join("\n") + more
   );
 }
 
 export function currentTimeBlock(timezone: string, nowMs: number): string {
-  return `## The user's local time\n${localIsoTime(timezone, nowMs)} (${timezone})`;
+  const at = zonedParts(timezone, nowMs);
+  return `Local time: ${at.year}-${at.month}-${at.day} ${at.hour!.padStart(2, "0")}:${at.minute} ${at.timeZoneName} (${timezone})`;
+}
+
+const SYSTEM_CONTEXT_ORDER = [
+  "Where you are",
+  "Project home channel",
+  "Where scheduled tasks post",
+  "Who's in this conversation",
+  "Files",
+  "Sandboxes",
+  "Model access",
+  "Crons scheduled here",
+  "Credentials",
+  "Skills",
+] as const;
+
+export type SystemContextBlocks = Partial<Record<(typeof SYSTEM_CONTEXT_ORDER)[number], string>>;
+
+export function renderSystemContext(blocks: SystemContextBlocks): string {
+  return SYSTEM_CONTEXT_ORDER.map((key) => blocks[key] ?? "")
+    .filter((block) => block.trim())
+    .join("\n\n");
+}
+
+const LOAD_STALE_MS = 60_000;
+const LOAD_FULL_SIGNAL = 0.85;
+
+const ageText = (ms: number): string => {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.round(sec / 60)}m`;
+  return `${Math.round(sec / 3600)}h`;
+};
+
+const gb = (mb: number): string => (mb / 1024).toFixed(1);
+
+export function sandboxLoadLine(
+  resource: Pick<SandboxResource, "id" | "name" | "backend" | "holders">,
+  sample: LoadSample | null,
+  nowMs: number,
+): string {
+  const sessions = resource.holders?.length ?? 0;
+  const memShare = sample ? sample.memUsedMb / sample.memTotalMb : 0;
+  const diskShare = sample ? sample.diskUsedGb / sample.diskTotalGb : 0;
+  const signal =
+    sessions >= 2 ||
+    (sample?.ioFull60 ?? 0) >= IO_SATURATED_FULL60 ||
+    diskShare >= LOAD_FULL_SIGNAL ||
+    memShare >= LOAD_FULL_SIGNAL;
+  if (!signal) return "";
+  const head = `Sandboxes: default "${resource.name || resource.id.slice(0, 8)}" (${resource.backend}) — ${sessions} ${sessions === 1 ? "session" : "sessions"} active`;
+  if (!sample) return `${head} (no load sample yet). Scratch: available.`;
+  const age = nowMs - sample.sampledAt;
+  const io = sample.ioFull60 === null ? "" : `, io ${Math.round(sample.ioFull60)}% saturated`;
+  const when = `${age > LOAD_STALE_MS ? "stale, " : ""}sampled ${ageText(age)} ago`;
+  return `${head}${io}, load ${sample.load1}, mem ${gb(sample.memUsedMb)}/${gb(sample.memTotalMb)} GB, disk ${Math.round(diskShare * 100)}% full (${when}). Scratch: available.`;
+}
+
+export async function defaultSandboxLoadLine(
+  resources: SandboxResources,
+  scopeId: ScopeId,
+  runId: string | undefined,
+): Promise<string> {
+  const resource = await resources.resolve(scopeId);
+  if (!resource) return "";
+  const holders = [...new Set([...(resource.holders ?? []), ...(runId ? [runId] : [])])];
+  return sandboxLoadLine({ ...resource, holders }, await resources.load(resource.id), Date.now());
 }

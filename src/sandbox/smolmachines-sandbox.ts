@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { WorkspaceStore } from "../workspace/workspace-store.ts";
-import { createMemoryAdvisoryLock, type AdvisoryLock } from "../persistence/advisory-lock.ts";
+import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import type { DurableMap } from "../persistence/durable-map.ts";
-import { createMemoryMap } from "../persistence/durable-map.ts";
 import { fetchWithRetry, sleep } from "../util/async.ts";
 import { httpFailure, errMessage, swallowAs } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
@@ -17,9 +15,17 @@ import { ephemeralCredLinkPaths, type CredentialPathSpec } from "../credentials/
 import { visibleNotInstalled, visibleTools } from "./sandbox.ts";
 import { createExecSandboxBase, sandboxScopeName } from "./exec-sandbox-base.ts";
 import { createLayerToolInstaller } from "./layer-tool-install.ts";
-import { createHomeSnapshotOps, HOME_SNAPSHOT_PRUNE, snapshotDue, type HomeSnapshotStore } from "./home-snapshot.ts";
+import {
+  attemptSnapshot,
+  createHomeSnapshotOps,
+  HOME_SNAPSHOT_PRUNE,
+  snapshotDue,
+  type HomeSnapshotStore,
+  type SnapshotBookkeeping,
+} from "./home-snapshot.ts";
 import type { LayerInstallFile } from "../deployment/load-layer.ts";
 import type { AgentComputerProfile, ComputerStatus, ExecResult, Sandbox, TeardownOptions } from "./sandbox.ts";
+import { trimTrailingSlashes } from "../util/text.ts";
 
 const HOME_DIR = "/root";
 const HOME_TAR = `${HOME_DIR}/.qm-home.tar`;
@@ -59,10 +65,8 @@ interface MachineExecResponse {
   stderrTruncated?: boolean;
 }
 
-export interface StoredSmolmachinesSandbox {
+export interface StoredSmolmachinesSandbox extends SnapshotBookkeeping {
   initializationPending?: boolean;
-  lastSnapshotMs?: number;
-  homeDirty?: boolean;
   snapshotError?: string;
 }
 
@@ -72,14 +76,13 @@ export interface SmolmachinesSandboxOptions extends BlobStagingOptions {
   namePrefix?: string;
   image?: string;
   cpus?: number;
-  memoryMb?: number;
   diskGb?: number;
   autoStopSec?: number;
   defaultTimeoutSec?: number;
   egressProxyUrl?: string;
   snapshotIntervalMs?: number;
-  store?: DurableMap<StoredSmolmachinesSandbox>;
-  advisoryLock?: AdvisoryLock;
+  store: DurableMap<StoredSmolmachinesSandbox>;
+  advisoryLock: AdvisoryLock;
   snapshots?: HomeSnapshotStore;
   extraTools?: string[];
   credentialPaths?: CredentialPathSpec[];
@@ -88,21 +91,21 @@ export interface SmolmachinesSandboxOptions extends BlobStagingOptions {
   onError?: (e: { category: string; code: string; message: string; scopeLabel?: string }) => void;
 }
 
-export function createSmolmachinesSandbox(workspace: WorkspaceStore, opts: SmolmachinesSandboxOptions = {}): Sandbox {
+export function createSmolmachinesSandbox(opts: SmolmachinesSandboxOptions): Sandbox {
   if (!opts.token && !opts.fetchImpl) throw new Error("SANDBOX_BACKEND=smolmachines requires SMOLMACHINES_TOKEN");
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const baseUrl = (opts.baseUrl ?? DEFAULT_SMOLMACHINES_BASE_URL).replace(/\/+$/, "");
+  const baseUrl = trimTrailingSlashes(opts.baseUrl ?? DEFAULT_SMOLMACHINES_BASE_URL);
   const prefix = opts.namePrefix ?? "qm";
   const image = opts.image ?? DEFAULT_IMAGE;
   const resources = {
     ...(opts.cpus ? { cpus: opts.cpus } : {}),
-    ...(opts.memoryMb ? { memoryMb: opts.memoryMb } : {}),
     ...(opts.diskGb ? { diskGb: opts.diskGb } : {}),
   };
   const defaultTimeoutSec = opts.defaultTimeoutSec ?? 600;
   const snapshotIntervalMs = opts.snapshotIntervalMs ?? 0;
-  const store = opts.store ?? createMemoryMap<StoredSmolmachinesSandbox>();
-  const advisoryLock = opts.advisoryLock ?? createMemoryAdvisoryLock();
+  const store = opts.store;
+  const sizeByName = new Map<string, number>();
+  const advisoryLock = opts.advisoryLock;
   const lifecycleKey = (scope: string): string => `smolmachines-provision:${prefix}:${scope}`;
   const egressProxyHost = opts.egressProxyUrl ? new URL(opts.egressProxyUrl).hostname : undefined;
   const network: MachineNetwork = egressProxyHost ? { mode: "allowCidrs", hosts: [egressProxyHost] } : { mode: "open" };
@@ -167,10 +170,12 @@ export function createSmolmachinesSandbox(workspace: WorkspaceStore, opts: Smolm
   }
 
   async function createMachine(name: string, ephemeral: boolean): Promise<{ info: MachineInfo; created: boolean }> {
+    const memoryGb = ephemeral ? undefined : sizeByName.get(name);
+    const sized = { ...resources, ...(memoryGb ? { memoryMb: memoryGb * 1024 } : {}) };
     const res = await api("POST", "/v1/machines", {
       name,
       source: { type: "image", reference: image },
-      ...(Object.keys(resources).length ? { resources } : {}),
+      ...(Object.keys(sized).length ? { resources: sized } : {}),
       network,
       workdir: HOME_DIR,
       ephemeral,
@@ -402,11 +407,7 @@ export function createSmolmachinesSandbox(workspace: WorkspaceStore, opts: Smolm
       return { coldStart: false };
     }
     await mergeStored(scope, { initializationPending: true });
-    try {
-      onStatus?.("Preparing the sandbox…");
-    } catch (error) {
-      void error;
-    }
+    onStatus?.("Preparing the sandbox…");
     try {
       const info = existing ?? (await createMachine(name, false)).info;
       idByName.set(name, info.id);
@@ -434,7 +435,6 @@ export function createSmolmachinesSandbox(workspace: WorkspaceStore, opts: Smolm
   }
 
   const base = createExecSandboxBase({
-    workspace,
     label: "smolmachines",
     prefix,
     homeDir: HOME_DIR,
@@ -462,6 +462,7 @@ export function createSmolmachinesSandbox(workspace: WorkspaceStore, opts: Smolm
   const idleNote = opts.autoStopSec ? `; stops after ${opts.autoStopSec}s idle and restarts on the next command` : "";
   const profile: AgentComputerProfile = {
     backend: "smolmachines",
+    sizesMemory: true,
     writablePersistence: "resident_disk",
     processSessions: true,
     egressEnforcement: egressProxyHost ? "domain" : "none",
@@ -475,7 +476,7 @@ export function createSmolmachinesSandbox(workspace: WorkspaceStore, opts: Smolm
         return visibleNotInstalled(["gh", "aws", "gcloud", "kubectl", "flyctl", "glab"], opts.extraTools ?? []);
       },
       cpus: opts.cpus ?? DEFAULT_CPUS,
-      memoryMb: opts.memoryMb ?? DEFAULT_MEMORY_MB,
+      memoryMb: DEFAULT_MEMORY_MB,
       ...(opts.diskGb ? { diskGb: opts.diskGb } : {}),
       homeDir: HOME_DIR,
       workdir: base.workspaceDir,
@@ -527,7 +528,14 @@ export function createSmolmachinesSandbox(workspace: WorkspaceStore, opts: Smolm
     listProcesses: procSessions.listProcesses,
     ...execFileOps,
     ...blobStaging,
-    provision: base.provision,
+    provision(scope, provOpts) {
+      if (!provOpts?.scratch) {
+        const name = sandboxScopeName(prefix, scope);
+        if (provOpts?.memoryGb) sizeByName.set(name, provOpts.memoryGb);
+        else sizeByName.delete(name);
+      }
+      return base.provision(scope, provOpts);
+    },
     run: base.run,
     writeFileBytes: base.writeFileBytes,
     writeFile: base.writeFile,
@@ -608,16 +616,18 @@ export function createSmolmachinesSandbox(workspace: WorkspaceStore, opts: Smolm
             if (stored?.initializationPending) return;
             if (!tdOpts?.homeUnchanged) await mergeStored(scope, { homeDirty: true });
             if (!snapshotDue(stored, tdOpts, snapshotIntervalMs)) return;
-            try {
-              await snapshotHome(scope, handle.id);
-            } catch (e) {
-              opts.onError?.({
-                category: "sandbox_snapshot",
-                code: "teardown_snapshot_failed",
-                message: errMessage(e),
-                scopeLabel: scope,
-              });
-            }
+            await attemptSnapshot(
+              stored,
+              (patch) => mergeStored(scope, patch),
+              () => snapshotHome(scope, handle.id),
+              (message) =>
+                opts.onError?.({
+                  category: "sandbox_snapshot",
+                  code: "teardown_snapshot_failed",
+                  message,
+                  scopeLabel: scope,
+                }),
+            );
           }),
         );
       }

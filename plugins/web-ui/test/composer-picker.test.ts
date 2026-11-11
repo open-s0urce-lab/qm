@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Agent } from "@earendil-works/pi-agent-core";
 import { JSDOM } from "jsdom";
-import { createServer } from "vite";
+import { testViteServer } from "./vite-server.ts";
 import type { ComposerSurface, ConvCtx } from "../src/conv-types.ts";
-import type { RuntimeConfig } from "../src/core-bridge.ts";
+import type { RuntimeConfig } from "../src/runtime-config-cache.ts";
 import type { ModelMetadata } from "../src/pi-models.ts";
 import type { LoadoutEntry } from "../src/composer-loadout.ts";
 
@@ -100,7 +100,6 @@ test("the personal-account picker preserves composer choices and saves context d
       }
       if (change.inherit) return Response.json({ ...config, effective: config.orgDefault, scopeOverride: null });
       const effective = {
-        harnessId: change.harnessId,
         modelId: change.modelId,
         effortLevel: change.effortLevel,
         fastMode: change.fastMode,
@@ -125,13 +124,7 @@ test("the personal-account picker preserves composer choices and saves context d
   }
   const config: RuntimeConfig = {
     scopeId: "personal:tester",
-    approvedHarnesses: ["pi", "claude", "opencode", "codex"],
-    modelsByHarness: {
-      pi: ["alpha", "gamma", "delta", "epsilon"],
-      claude: ["alpha", "delta"],
-      opencode: ["alpha"],
-      codex: ["beta"],
-    },
+    models: ["alpha", "beta", "gamma", "delta", "epsilon"],
     modelCatalog: {
       alpha: model("alpha", "Alpha"),
       beta: model("beta", "Beta", "openai"),
@@ -139,8 +132,8 @@ test("the personal-account picker preserves composer choices and saves context d
       delta: model("delta", "Delta"),
       epsilon: model("epsilon", "Epsilon"),
     },
-    orgDefault: { harnessId: "claude", modelId: "alpha", revision: 1 },
-    effective: { harnessId: "claude", modelId: "alpha" },
+    orgDefault: { modelId: "alpha", revision: 1 },
+    effective: { modelId: "alpha" },
     scopeOverride: null,
     upgradeAvailable: false,
     fastModeModelIds: ["alpha", "beta"],
@@ -148,13 +141,13 @@ test("the personal-account picker preserves composer choices and saves context d
   localStorage.setItem(
     "web-ui:loadout",
     JSON.stringify([
-      { value: "codex:beta", effort: "xhigh", fast: false },
+      { value: "pi:beta", effort: "xhigh", fast: false },
       { value: "claude:alpha", effort: "high", fast: true },
-      { value: "pi:alpha", effort: "low", fast: false },
-      { value: "pi:gamma", effort: "medium", fast: false },
+      { value: "gamma", effort: "medium", fast: false },
     ]),
   );
-  const vite = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom" });
+  localStorage.setItem("web-ui:model-picks", JSON.stringify([["web:tester:picker-test", "pi:alpha"]]));
+  const vite = await testViteServer();
   let composer: ComposerSurface | undefined;
   let siblingComposer: ComposerSurface | undefined;
   let resetContext: (() => void) | undefined;
@@ -179,6 +172,7 @@ test("the personal-account picker preserves composer choices and saves context d
         },
         activePendingApprovals: () => [],
         hasUnresolvedApproval: () => false,
+        turnRuntime: () => null,
         hasLiveRun: () => false,
         drawActiveChat: draw,
       },
@@ -214,11 +208,56 @@ test("the personal-account picker preserves composer choices and saves context d
     await mount();
     assert.match(composer!.state.error, /Could not load runtime settings/);
     await composer!.refreshRuntimeSelection(null, agent);
+    assert.equal(composer!.state.error, "", "a successful retry clears the runtime-load notice");
+    assert.equal(agent.state.model.id, "alpha", "saved prefixed selection resolves against the current catalog");
+    assert.deepEqual(JSON.parse(localStorage.getItem("web-ui:model-picks")!), [["web:tester:picker-test", "alpha"]]);
+    assert.deepEqual(saved(), [
+      { value: "beta", effort: "xhigh", fast: false },
+      { value: "alpha", effort: "high", fast: true },
+      { value: "gamma", effort: "medium", fast: false },
+    ]);
+    composer!.state.error = "Couldn't attach the files, so the message wasn't sent. Try again.";
+    await composer!.refreshRuntimeSelection(null, agent, true);
+    assert.match(
+      composer!.state.error,
+      /wasn't sent/,
+      "the end-of-turn runtime refresh leaves unrelated notices (a held send) on screen",
+    );
+    composer!.state.error = "";
     assert.equal(composer!.state.effortLevel, "high", "retry restores saved preset effort");
     assert.equal(composer!.state.fastMode, true, "retry restores saved preset Fast");
     await composer!.refreshRuntimeSelection(null, agent, true);
     assert.equal(composer!.state.effortLevel, "high", "identical refresh preserves restored effort");
     assert.equal(composer!.state.fastMode, true, "identical refresh preserves restored Fast");
+    const modelTrigger = button(".loadout-button");
+    const modelLabel = modelTrigger.querySelector<HTMLElement>(".menu-label")!;
+    let visibleLabel = false;
+    modelLabel.getClientRects = () => ({ length: visibleLabel ? 1 : 0 }) as DOMRectList;
+    const hoverModel = () => {
+      modelTrigger.dispatchEvent(new dom.window.MouseEvent("mouseenter"));
+      return modelTrigger.hasAttribute("data-qm-tooltip-anchor");
+    };
+    assert.equal(hoverModel(), false, "ordinary composers retain their original empty tooltip");
+    host.className = "split-canvas single-pane";
+    assert.equal(hoverModel(), false, "single-pane canvases retain the ordinary tooltip");
+    host.classList.remove("single-pane");
+    assert.equal(hoverModel(), true, "the compact split picker identifies its hidden model label");
+    visibleLabel = true;
+    assert.equal(hoverModel(), false, "visible split model labels need no tooltip");
+    host.className = "";
+    assert.equal(hoverModel(), false, "leaving split view restores the ordinary tooltip");
+    Reflect.deleteProperty(modelLabel, "getClientRects");
+    const readsBeforeWake = runtimeReads;
+    failNextGet = true;
+    document.dispatchEvent(new dom.window.Event("visibilitychange"));
+    await tick();
+    assert.equal(runtimeReads, readsBeforeWake + 1, "waking revalidates runtime settings");
+    assert.equal(composer!.state.error, "", "a failed wake revalidation keeps the cached settings quietly");
+    assert.equal(composer!.state.effortLevel, "high", "a failed wake revalidation keeps the selection");
+    window.dispatchEvent(new dom.window.Event("online"));
+    await tick();
+    assert.equal(runtimeReads, readsBeforeWake + 2, "coming back online retries the revalidation");
+    assert.equal(composer!.state.error, "");
     const readsBeforeAccountChange = runtimeReads;
     appState.me.individualModelAuth = false;
     window.dispatchEvent(new dom.window.CustomEvent("model-account-changed"));
@@ -245,7 +284,7 @@ test("the personal-account picker preserves composer choices and saves context d
     siblingHost.querySelector<HTMLButtonElement>('[aria-label="Make Beta default"]')!.click();
     await tick();
     assert.match(siblingComposer!.state.error, /default save failed/);
-    assert.equal(siblingComposer!.currentModelOption()?.value, "claude:alpha");
+    assert.equal(siblingComposer!.currentModelOption()?.value, "alpha");
     assert.equal(siblingComposer!.state.effortLevel, "high");
     assert.equal(siblingComposer!.state.fastMode, true);
     assert.equal(
@@ -254,16 +293,12 @@ test("the personal-account picker preserves composer choices and saves context d
       ),
       false,
     );
-    assert.equal(host.querySelector('.composer-toolbar [aria-label="Harness"]'), null);
-    assert.equal(host.querySelector(".composer-toolbar .harness-control"), null);
     assert.equal(host.querySelectorAll('.composer-toolbar [aria-haspopup="menu"]').length, 1);
     button(".loadout-button").click();
     await tick();
     assert.deepEqual(names(), ["Beta", "Alpha", "Gamma"]);
-    assert.ok(pick("Beta").querySelector('[aria-label="Codex"]'));
+    assert.ok(pick("Beta").querySelector('[aria-label="OpenAI"]'));
     assert.ok(pick("Gamma").querySelector('[aria-label="OpenAI"]'));
-    assert.equal(pick("Gamma").querySelector('[aria-label="Codex"]'), null);
-    assert.equal(pick("Alpha").querySelector(".loadout-harness")?.textContent, "Claude Code");
     assert.equal(host.querySelectorAll(".loadout-default").length, 1);
     assert.equal(pick("Alpha").querySelector(".loadout-default")?.textContent, "my default");
     pick("Beta").click();
@@ -271,39 +306,12 @@ test("the personal-account picker preserves composer choices and saves context d
     assert.equal(pick("Beta").querySelector(".loadout-default"), null);
     assert.equal(pick("Alpha").querySelector(".loadout-default")?.textContent, "my default");
     pick("Alpha").click();
-
-    button('[data-loadout-section="harness"]').click();
-    await tick();
-    const choices = [...host.querySelectorAll<HTMLButtonElement>('.loadout-submenu [role="menuitemradio"]')];
-    assert.deepEqual(
-      choices.map((choice) => choice.textContent?.trim()),
-      ["Pi", "Claude Code", "OpenCode", "Codex"],
-    );
-    assert.equal(choices[3]!.getAttribute("aria-disabled"), "true");
-    assert.equal(choices[3]!.getAttribute("aria-description"), "Codex cannot run Alpha.");
-    choices[3]!.dispatchEvent(new MouseEvent("mouseenter"));
-    assert.equal(document.querySelector(".qm-tooltip.visible")?.textContent, "Codex cannot run Alpha.");
-    const beforeDisabledClick = saved();
-    const beforeDisabledUpdates = updates.length;
-    choices[3]!.click();
-    assert.equal(composer!.currentModelOption()?.value, "claude:alpha");
-    assert.deepEqual(saved(), beforeDisabledClick);
-    assert.equal(updates.length, beforeDisabledUpdates);
-    assert.ok(host.querySelector(".loadout-submenu"));
-    assert.equal(choices[1]!.getAttribute("aria-checked"), "true");
-    assert.equal(document.activeElement, choices[1]);
-    choices[0]!.click();
-    await tick();
-    assert.equal(composer!.currentModelOption()?.value, "pi:alpha");
-    assert.equal(pick("Alpha").querySelector(".loadout-default"), null);
+    assert.equal(composer!.currentModelOption()?.value, "alpha");
     assert.equal(agent.state.model.id, "alpha");
-    assert.equal(host.querySelector(".loadout-submenu"), null);
-    assert.equal(document.activeElement, button('[data-loadout-section="harness"]'));
-    assert.deepEqual(names(), ["Beta", "Alpha", "Gamma"]);
     assert.deepEqual(saved(), [
-      { value: "codex:beta", effort: "xhigh", fast: false },
-      { value: "pi:alpha", effort: "high", fast: true },
-      { value: "pi:gamma", effort: "medium", fast: false },
+      { value: "beta", effort: "xhigh", fast: false },
+      { value: "alpha", effort: "high", fast: true },
+      { value: "gamma", effort: "medium", fast: false },
     ]);
 
     button('[data-loadout-section="add"]').click();
@@ -314,72 +322,35 @@ test("the personal-account picker preserves composer choices and saves context d
     button(".loadout-back").click();
 
     pick("Beta").click();
-    assert.equal(composer!.currentModelOption()?.value, "codex:beta");
-    button('[data-loadout-section="harness"]').click();
-    await tick();
-    const betaChoices = [...host.querySelectorAll<HTMLButtonElement>('.loadout-submenu [role="menuitemradio"]')];
-    assert.deepEqual(
-      betaChoices.map((choice) => choice.getAttribute("aria-disabled")),
-      ["true", "true", "true", "false"],
-    );
-    const claude = betaChoices[1]!;
-    claude.focus();
-    assert.equal(document.querySelector(".qm-tooltip.visible")?.textContent, "Claude Code cannot run Beta.");
-    claude.click();
-    assert.equal(composer!.currentModelOption()?.value, "codex:beta");
-    button(".loadout-back").click();
+    assert.equal(composer!.currentModelOption()?.value, "beta");
     pick("Alpha").click();
-    assert.equal(composer!.currentModelOption()?.value, "pi:alpha");
+    assert.equal(composer!.currentModelOption()?.value, "alpha");
     assert.equal(composer!.state.effortLevel, "high");
     assert.equal(composer!.state.fastMode, true);
-    assert.equal(pick("Alpha").querySelector(".loadout-harness")?.textContent, "Pi");
 
     await mount();
-    assert.equal(composer!.currentModelOption()?.value, "pi:alpha");
+    assert.equal(composer!.currentModelOption()?.value, "alpha");
     assert.equal(composer!.state.effortLevel, "high");
     assert.equal(composer!.state.fastMode, true);
     button(".loadout-button").click();
     assert.deepEqual(names(), ["Beta", "Alpha", "Gamma"]);
-    assert.equal(pick("Alpha").querySelector(".loadout-harness")?.textContent, "Pi");
     await tick();
 
     ctx.chat.state.threadRef = "web:tester:picker-new-thread";
     await mount();
-    assert.equal(composer!.currentModelOption()?.value, "pi:alpha");
+    assert.equal(composer!.currentModelOption()?.value, "alpha");
     assert.equal(agent.state.model.id, "alpha");
     assert.equal(composer!.state.effortLevel, "high");
     assert.equal(composer!.state.fastMode, true);
     button(".loadout-button").click();
     assert.deepEqual(names(), ["Beta", "Alpha", "Gamma"]);
-    assert.equal(pick("Alpha").querySelector(".loadout-harness")?.textContent, "Pi");
 
-    button('[data-loadout-section="harness"]').click();
-    const openCode = [...host.querySelectorAll<HTMLButtonElement>('.loadout-submenu [role="menuitemradio"]')].find(
-      (choice) => choice.textContent?.trim() === "OpenCode",
-    );
-    assert.ok(openCode);
-    openCode.click();
-    assert.equal(composer!.currentModelOption()?.value, "opencode:alpha");
-    assert.equal(agent.state.model.id, "alpha");
-    assert.equal(composer!.state.effortLevel, "auto");
-    assert.equal(composer!.state.fastMode, true);
-    assert.deepEqual(saved()[1], { value: "opencode:alpha", effort: "auto", fast: true });
-    assert.equal(host.querySelector('[data-loadout-section="effort"]'), null);
-    const openCodeFast = button('[aria-label="Fast"][role="menuitemcheckbox"]');
-    assert.equal(openCodeFast.disabled, false);
-    assert.equal(openCodeFast.getAttribute("aria-checked"), "true");
-    openCodeFast.click();
+    const fast = button('[aria-label="Fast"][role="menuitemcheckbox"]');
+    assert.equal(fast.disabled, false);
+    assert.equal(fast.getAttribute("aria-checked"), "true");
+    fast.click();
     assert.equal(composer!.state.fastMode, false);
-
-    button('[data-loadout-section="harness"]').click();
-    const pi = [...host.querySelectorAll<HTMLButtonElement>('.loadout-submenu [role="menuitemradio"]')].find(
-      (choice) => choice.textContent?.trim() === "Pi",
-    );
-    assert.ok(pi);
-    pi.click();
-    assert.equal(composer!.currentModelOption()?.value, "pi:alpha");
-    assert.equal(composer!.state.effortLevel, "auto");
-    assert.equal(composer!.state.fastMode, false);
+    assert.equal(composer!.state.effortLevel, "high");
     assert.deepEqual(names(), ["Beta", "Alpha", "Gamma"]);
     assert.equal(button('[aria-label="Fast"][role="menuitemcheckbox"]').disabled, false);
     pick("Gamma").click();
@@ -395,7 +366,7 @@ test("the personal-account picker preserves composer choices and saves context d
     assert.equal(button('[aria-label="Fast"][role="menuitemcheckbox"]').disabled, false);
     await tick();
 
-    button('[data-loadout-section="harness"]').click();
+    button('[data-loadout-section="effort"]').click();
     await tick();
     assert.ok(host.querySelector(".loadout-submenu"));
     assert.equal(composer!.closeMenus(), true);
@@ -421,7 +392,6 @@ test("the personal-account picker preserves composer choices and saves context d
     await tick();
     assert.equal(updates.length, 1);
     assert.deepEqual(updates[0], {
-      harnessId: "codex",
       modelId: "beta",
       effortLevel: "xhigh",
       fastMode: false,
@@ -435,11 +405,7 @@ test("the personal-account picker preserves composer choices and saves context d
       },
       current,
     );
-    assert.equal(
-      siblingComposer!.currentModelOption()?.value,
-      "codex:beta",
-      "failed save did not pin an untouched sibling",
-    );
+    assert.equal(siblingComposer!.currentModelOption()?.value, "beta", "failed save did not pin an untouched sibling");
     assert.equal(siblingComposer!.state.effortLevel, "xhigh", "sibling follows the new default effort");
     assert.equal(siblingComposer!.state.fastMode, false, "sibling follows the new default Fast setting");
     assert.equal(siblingAgent.state.model.id, "beta");
@@ -534,6 +500,8 @@ test("the personal-account picker preserves composer choices and saves context d
     assert.ok(contextHost.querySelector('[role="menu"][aria-label="Model settings"]'));
     assert.equal(contextHost.querySelector("select"), null);
     assert.equal(contextHost.querySelector(".loadout-make-default"), null);
+    assert.ok(contextHost.querySelector(".loadout-row:not(.active) .loadout-remove"));
+    assert.equal(contextHost.querySelector(".loadout-row.active .loadout-remove"), null);
     const betaPreset = [...contextHost.querySelectorAll<HTMLButtonElement>(".loadout-pick")].find((item) =>
       item.textContent?.includes("Beta"),
     );
@@ -593,23 +561,14 @@ test("the personal-account picker preserves composer choices and saves context d
       input.focus();
       input.value = query;
       input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-      assert.equal(document.activeElement, contextHost.querySelector(".loadout-search input"));
-      assert.equal((document.activeElement as HTMLInputElement).value, query);
+      const focused = contextHost.querySelector<HTMLInputElement>(".loadout-search input");
+      assert.equal(document.activeElement, focused);
+      assert.equal(focused?.value, query);
     }
     contextButton('[aria-label="Add Delta to presets"]').click();
     await tick();
     assert.equal(contextHost.querySelector(".loadout-popover"), null);
     assert.equal(context.contextModelState.config.effective.modelId, "delta");
-    contextButton(".loadout-button").click();
-    contextButton('[data-loadout-section="harness"]').click();
-    const harness = [...contextHost.querySelectorAll<HTMLButtonElement>(".loadout-effort")].find(
-      (item) => item.textContent?.trim() === "Claude Code",
-    )!;
-    harness.focus();
-    harness.click();
-    await tick();
-    assert.equal(context.contextModelState.config.effective.harnessId, "claude");
-    assert.equal(document.activeElement, contextButton('[data-loadout-section="harness"]'));
     context.resetContextModel();
     drawContext();
     assert.equal(contextHost.querySelector(".context-model"), null);
@@ -618,8 +577,8 @@ test("the personal-account picker preserves composer choices and saves context d
     seedRuntimeConfig(staleScope, {
       ...config,
       scopeId: staleScope,
-      effective: { harnessId: "removed", modelId: "retired" },
-      orgDefault: { harnessId: "removed", modelId: "retired", revision: 1 },
+      effective: { modelId: "retired" },
+      orgDefault: { modelId: "retired", revision: 1 },
       scopeOverride: null,
     });
     localStorage.removeItem("web-ui:loadout");
@@ -636,17 +595,13 @@ test("the personal-account picker preserves composer choices and saves context d
     await tick();
     assert.deepEqual(updates.at(-1), {
       scopeId: staleScope,
-      harnessId: "codex",
       modelId: "beta",
       effortLevel: "auto",
       fastMode: false,
     });
     assert.equal(context.contextModelState.config.effective.modelId, "beta");
-    config.modelCatalog!.alpha!.effortLevelsByHarness = {
-      pi: ["auto", "adaptive", "default", "low", "high"],
-      claude: ["auto", "low", "high"],
-    };
-    config.effective = { harnessId: "pi", modelId: "alpha", effortLevel: "auto" };
+    config.modelCatalog!.alpha!.effortLevels = ["auto", "adaptive", "default", "low", "high"];
+    config.effective = { modelId: "alpha", effortLevel: "auto" };
     ctx.chat.state.threadRef = "web:tester:native-auto";
     localStorage.removeItem("web-ui:loadout");
     await composer!.refreshRuntimeSelection(null, agent, true);
@@ -661,13 +616,13 @@ test("the personal-account picker preserves composer choices and saves context d
       .find((item) => item.textContent?.trim() === "Auto")!
       .click();
     assert.equal(composer!.state.effortLevel, "adaptive");
-    assert.equal(saved().find(({ value }) => value === "pi:alpha")?.effort, "adaptive");
+    assert.equal(saved().find(({ value }) => value === "alpha")?.effort, "adaptive");
     button('[data-loadout-section="effort"]').click();
     effortChoices()
       .find((item) => item.textContent?.trim() === "Default")!
       .click();
     assert.equal(composer!.state.effortLevel, "auto");
-    assert.equal(saved().find(({ value }) => value === "pi:alpha")?.effort, "auto");
+    assert.equal(saved().find(({ value }) => value === "alpha")?.effort, "auto");
     button('[data-loadout-section="effort"]').click();
     effortChoices()
       .find((item) => item.textContent?.trim() === "Provider default")!
@@ -684,36 +639,124 @@ test("the personal-account picker preserves composer choices and saves context d
     await tick();
     assert.equal(updates.at(-1)?.effortLevel, "adaptive");
     assert.equal(context.contextModelState.config.effective.effortLevel, "adaptive");
-    config.modelsByHarness.pi.push("gpt-6-astra", "gpt-6-astra-ultrafast");
-    config.modelCatalog!["gpt-6-astra"] = model("gpt-6-astra", "Astra", "openai");
-    config.modelCatalog!["gpt-6-astra-ultrafast"] = model("gpt-6-astra-ultrafast", "Astra Ultrafast", "openai");
-    config.fastModeModelIds!.push("gpt-6-astra");
-    config.effective = { harnessId: "pi", modelId: "gpt-6-astra", effortLevel: "high", fastMode: true };
-    ctx.chat.state.threadRef = "web:tester:ultrafast";
+    for (const [modelId, label] of [
+      ["gpt-6-astra", "Astra"],
+      ["gpt-6.1-sol", "Sol 6.1"],
+    ]) {
+      config.models.push(modelId, `${modelId}-ultrafast`);
+      config.modelCatalog![modelId] = model(modelId, label, "openai");
+      config.modelCatalog![`${modelId}-ultrafast`] = model(`${modelId}-ultrafast`, `${label} Ultrafast`, "openai");
+      config.fastModeModelIds!.push(modelId);
+      config.effective = { modelId: modelId, effortLevel: "high", fastMode: true };
+      ctx.chat.state.threadRef = `web:tester:${modelId}-ultrafast`;
+      localStorage.removeItem("web-ui:loadout");
+      await composer!.refreshRuntimeSelection(null, agent, true);
+      await mount();
+      button('[aria-label="Ultrafast"]').click();
+      assert.equal(button(".loadout-button").getAttribute("aria-label"), `Model: ${label}, High effort, Ultrafast`);
+      assert.equal(button('button[aria-label="Fast"]').getAttribute("aria-checked"), "false");
+      assert.equal(button('[aria-label="Ultrafast"]').getAttribute("aria-checked"), "true");
+      assert.deepEqual(
+        saved().filter(({ value }) => value.startsWith(modelId)),
+        [{ value: `${modelId}-ultrafast`, effort: "high", fast: false }],
+      );
+      ctx.chat.state.threadRef = `web:tester:${modelId}-ultrafast-new-thread`;
+      await mount();
+      assert.match(button(".loadout-button").getAttribute("aria-label")!, /High effort, Ultrafast/);
+      button('[data-loadout-section="add"]').click();
+      assert.equal(host.querySelector(`[aria-label="Add ${label} Ultrafast to presets"]`), null);
+      button('button[aria-label="Fast"]').click();
+      assert.equal(button('button[aria-label="Fast"]').getAttribute("aria-checked"), "true");
+      assert.equal(button('[aria-label="Ultrafast"]').getAttribute("aria-checked"), "false");
+      button('[aria-label="Ultrafast"]').click();
+      button('[aria-label="Ultrafast"]').click();
+      assert.equal(button('button[aria-label="Fast"]').getAttribute("aria-checked"), "false");
+      assert.equal(button('[aria-label="Ultrafast"]').getAttribute("aria-checked"), "false");
+      assert.equal(composer!.state.effortLevel, "high");
+    }
+    config.effective = { modelId: "gamma" };
     localStorage.removeItem("web-ui:loadout");
+    ctx.chat.state.threadRef = "web:tester:server-default";
     await composer!.refreshRuntimeSelection(null, agent, true);
     await mount();
-    button('[aria-label="Ultrafast"]').click();
-    assert.match(button(".loadout-button").getAttribute("aria-label")!, /Astra, High effort, Ultrafast/);
-    assert.equal(button('button[aria-label="Fast"]').getAttribute("aria-checked"), "false");
-    assert.equal(button('[aria-label="Ultrafast"]').getAttribute("aria-checked"), "true");
-    assert.deepEqual(
-      saved().filter(({ value }) => value.includes("astra")),
-      [{ value: "pi:gpt-6-astra-ultrafast", effort: "high", fast: false }],
+    assert.equal(composer!.followsDefault(), true, "a chat on the default leaves the model to the server");
+    const routed = { modelId: "beta", label: "Beta", change: { rule: "hard-task" } };
+    (ctx.chat as unknown as { turnRuntime: () => unknown }).turnRuntime = () => routed;
+    draw();
+    assert.equal(host.querySelector(".loadout-button .menu-label")?.textContent?.trim(), "Beta");
+    const routedTrigger = button(".loadout-button");
+    const routedLabel = routedTrigger.querySelector<HTMLElement>(".menu-label")!;
+    routedLabel.getClientRects = () => ({ length: 1 }) as DOMRectList;
+    for (const surface of ["", "split-canvas single-pane"]) {
+      host.className = surface;
+      routedTrigger.dispatchEvent(new dom.window.MouseEvent("mouseenter"));
+      assert.equal(
+        document.querySelector(".qm-tooltip")?.textContent,
+        "The hard-task rule ran this turn on Beta. Your setting is Gamma.",
+      );
+      assert.equal(routedTrigger.hasAttribute("data-qm-tooltip-anchor"), true);
+    }
+    host.className = "split-canvas";
+    routedTrigger.dispatchEvent(new dom.window.MouseEvent("mouseenter"));
+    assert.equal(routedTrigger.hasAttribute("data-qm-tooltip-anchor"), false);
+    host.className = "";
+    Reflect.deleteProperty(routedLabel, "getClientRects");
+
+    assert.equal(
+      button(".loadout-button").getAttribute("aria-label"),
+      "Model: Beta, routed by hard-task for this turn; your setting is Gamma",
     );
-    ctx.chat.state.threadRef = "web:tester:ultrafast-new-thread";
+    localStorage.setItem("web-ui:model-picks", JSON.stringify([["web:tester:picked", "beta"]]));
+    window.dispatchEvent(new dom.window.StorageEvent("storage", { key: "web-ui:model-picks" }));
+    ctx.chat.state.threadRef = "web:tester:picked";
     await mount();
-    assert.match(button(".loadout-button").getAttribute("aria-label")!, /High effort, Ultrafast/);
-    button('[data-loadout-section="add"]').click();
-    assert.equal(host.querySelector('[aria-label="Add Astra Ultrafast to presets"]'), null);
-    button('button[aria-label="Fast"]').click();
-    assert.equal(button('button[aria-label="Fast"]').getAttribute("aria-checked"), "true");
-    assert.equal(button('[aria-label="Ultrafast"]').getAttribute("aria-checked"), "false");
-    button('[aria-label="Ultrafast"]').click();
-    button('[aria-label="Ultrafast"]').click();
-    assert.equal(button('button[aria-label="Fast"]').getAttribute("aria-checked"), "false");
-    assert.equal(button('[aria-label="Ultrafast"]').getAttribute("aria-checked"), "false");
+    assert.equal(composer!.followsDefault(), false, "an explicit pick is sent with each message");
+    assert.match(button(".loadout-button").getAttribute("aria-label")!, /^Model: Beta, /);
+    ctx.chat.state.threadRef = "web:tester:server-default";
+    await mount();
+    (ctx.chat as unknown as { turnRuntime: () => unknown }).turnRuntime = () => ({
+      modelId: "beta",
+      change: { agent: "task" },
+    });
+    draw();
+    assert.equal(
+      button(".loadout-button").getAttribute("aria-label"),
+      "Model: Beta, switched for this request; your setting is Gamma",
+    );
+    (ctx.chat as unknown as { turnRuntime: () => unknown }).turnRuntime = () => ({
+      modelId: "beta",
+      change: { agent: "scope" },
+    });
+    draw();
+    assert.match(button(".loadout-button").getAttribute("aria-label")!, /^Model: Gamma, /);
+    (ctx.chat as unknown as { turnRuntime: () => unknown }).turnRuntime = () => null;
+    const beta = { value: "beta", effort: "high", fast: true };
+    const alpha = { value: "alpha", effort: "low", fast: false };
+    const gamma = { value: "gamma", effort: "medium", fast: false };
+    localStorage.setItem("web-ui:loadout", JSON.stringify([beta, gamma, alpha]));
+    ctx.chat.state.threadRef = "web:tester:remove-selected";
+    await mount();
+    const remove = (label: string): HTMLButtonElement | null =>
+      pick(label).closest(".loadout-row")!.querySelector<HTMLButtonElement>(".loadout-remove");
+    assert.equal(pick("Gamma").getAttribute("aria-checked"), "true");
+    remove("Gamma")!.click();
+    await tick();
+    assert.deepEqual(names(), ["Beta", "Alpha"], "removing the selected preset keeps the menu open without it");
+    assert.equal(pick("Alpha").getAttribute("aria-checked"), "true", "the preset that takes its place is selected");
+    assert.equal(document.activeElement, pick("Alpha"));
+    assert.equal(agent.state.model.id, "alpha");
+    assert.equal(composer!.state.effortLevel, "low");
+    assert.deepEqual(saved(), [beta, alpha]);
+    remove("Alpha")!.click();
+    await tick();
+    assert.deepEqual(names(), ["Beta"], "removing the last row selects the one above it");
+    assert.equal(pick("Beta").getAttribute("aria-checked"), "true");
+    assert.equal(document.activeElement, pick("Beta"));
+    assert.equal(agent.state.model.id, "beta");
     assert.equal(composer!.state.effortLevel, "high");
+    assert.equal(composer!.state.fastMode, true);
+    assert.deepEqual(saved(), [beta]);
+    assert.equal(remove("Beta"), null, "the only preset cannot be removed");
   } finally {
     resetContext?.();
     composer?.dispose();

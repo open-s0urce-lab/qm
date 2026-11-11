@@ -7,10 +7,11 @@ import {
   samePersonInDirectory,
   samePersonMatcher,
 } from "../src/directory/person.ts";
-import { createDirectoryStore } from "../src/directory/directory-store.ts";
-import { canAdministerCron, canAdministerWebhook, resolveRunAsChange } from "../src/api/control-service.ts";
-import type { Cron, Webhook } from "../src/types.ts";
+import { canAdministerCron, canAdministerWebhook } from "../src/api/control-service.ts";
+import type { Cron, Webhook } from "../src/triggers/types.ts";
 import { scopeId } from "../src/types.ts";
+import { createPostgresDirectoryStore } from "../src/directory/postgres-directory-store.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 describe("personKey / samePerson: the canonical same-person primitive", () => {
   it("trims, and lowercases emails only (the exact formula the connector/secret-drop checks used)", () => {
@@ -28,7 +29,7 @@ describe("personKey / samePerson: the canonical same-person primitive", () => {
   });
 
   it("bridges slackId ↔ email principal ONLY via an authoritative roster row", async () => {
-    const dir = createDirectoryStore();
+    const dir = createPostgresDirectoryStore(testDatabaseUrl());
     await dir.replace([
       { principalId: "jordan@acme.test", displayName: "Jordan", type: "internal", slackId: "U-jordan" },
       { principalId: "casey@acme.test", displayName: "Casey", type: "internal", slackId: "U-casey" },
@@ -46,7 +47,7 @@ describe("personKey / samePerson: the canonical same-person primitive", () => {
       "no roster row, no bridge — fail closed",
     );
     assert.equal(
-      await samePersonInDirectory(createDirectoryStore(), "jordan@acme.test", "U-jordan"),
+      await samePersonInDirectory(createPostgresDirectoryStore(testDatabaseUrl()), "jordan@acme.test", "U-jordan"),
       false,
       "empty directory bridges nothing",
     );
@@ -69,30 +70,30 @@ describe("canAdminister: owner checks are same-person, not raw id equality", () 
       ...over,
     }) as Cron;
 
-  function appOver(dir = createDirectoryStore()) {
+  function appOver(dir = createPostgresDirectoryStore(testDatabaseUrl())) {
     return {
+      isCurrentSharedScopeMember: async () => false,
+      artifactGrantPermission: async () => null,
       membershipControlsScope: async () => false,
       managesScope: async () => false,
-      isCurrentSharedScopeMember: async () => false,
-      isOpenScopeMember: async () => false,
       samePerson: (a: string, b: string) => samePersonInDirectory(dir, a, b),
     };
   }
 
   it("an email-cased owner passes for the lowercase capability actor", async () => {
-    assert.equal(await canAdministerCron(appOver(), cron(), "jordan@acme.test"), true);
-    assert.equal(await canAdministerCron(appOver(), cron(), "casey@acme.test"), false);
+    assert.equal(await canAdministerCron(appOver(), cron(), { actorId: "jordan@acme.test" }), true);
+    assert.equal(await canAdministerCron(appOver(), cron(), { actorId: "casey@acme.test" }), false);
   });
 
   it("a Slack-id owner resolves through the directory for an email-identity actor", async () => {
-    const dir = createDirectoryStore();
+    const dir = createPostgresDirectoryStore(testDatabaseUrl());
     await dir.replace([
       { principalId: "jordan@acme.test", displayName: "Jordan", type: "internal", slackId: "U-jordan" },
     ]);
     const slackOwned = cron({ owner: "U-jordan", ownerScopeId: scopeId("personal", "U-jordan") });
-    assert.equal(await canAdministerCron(appOver(dir), slackOwned, "jordan@acme.test"), true);
+    assert.equal(await canAdministerCron(appOver(dir), slackOwned, { actorId: "jordan@acme.test" }), true);
     assert.equal(
-      await canAdministerCron(appOver(), slackOwned, "jordan@acme.test"),
+      await canAdministerCron(appOver(), slackOwned, { actorId: "jordan@acme.test" }),
       false,
       "without the roster the bridge fails closed",
     );
@@ -104,24 +105,23 @@ describe("canAdminister: owner checks are same-person, not raw id equality", () 
       owner: "Alex@EXAMPLE.com",
       ownerScopeId: scopeId("personal", "Alex@EXAMPLE.com"),
     } as Webhook;
-    assert.equal(await canAdministerWebhook(appOver(), webhook, "alex@example.com"), true);
-    assert.equal(await canAdministerWebhook(appOver(), webhook, "casey@example.com"), false);
+    assert.equal(await canAdministerWebhook(appOver(), webhook, { actorId: "alex@example.com" }), true);
+    assert.equal(await canAdministerWebhook(appOver(), webhook, { actorId: "casey@example.com" }), false);
   });
 
   it("the list-path matcher agrees with the per-item check, including the roster bridge", async () => {
-    const dir = createDirectoryStore();
+    const dir = createPostgresDirectoryStore(testDatabaseUrl());
     await dir.replace([
       { principalId: "jordan@acme.test", displayName: "Jordan", type: "internal", slackId: "U-jordan" },
     ]);
     const slackOwned = cron({ owner: "U-jordan", ownerScopeId: scopeId("personal", "U-jordan") });
     const isJordan = await samePersonMatcher(dir, "jordan@acme.test");
-    assert.equal(await canAdministerCron(appOver(dir), slackOwned, "jordan@acme.test", undefined, isJordan), true);
+    assert.equal(await canAdministerCron(appOver(dir), slackOwned, { actorId: "jordan@acme.test" }, isJordan), true);
     assert.equal(
       await canAdministerCron(
         appOver(dir),
         cron({ owner: "casey@acme.test" }),
-        "jordan@acme.test",
-        undefined,
+        { actorId: "jordan@acme.test" },
         isJordan,
       ),
       false,
@@ -131,7 +131,7 @@ describe("canAdminister: owner checks are same-person, not raw id equality", () 
 
 describe("samePersonMatcher: one roster read answers many owner checks", () => {
   it("matches the actor's own row's ids without further lookups, and never a stranger", async () => {
-    const dir = createDirectoryStore();
+    const dir = createPostgresDirectoryStore(testDatabaseUrl());
     await dir.replace([
       { principalId: "jordan@acme.test", displayName: "Jordan", type: "internal", slackId: "U-jordan" },
       { principalId: "casey@acme.test", displayName: "Casey", type: "internal", slackId: "U-casey" },
@@ -145,57 +145,14 @@ describe("samePersonMatcher: one roster read answers many owner checks", () => {
   });
 
   it("an actor id with NO row of its own still bridges through the owner's row", async () => {
-    const dir = createDirectoryStore();
+    const dir = createPostgresDirectoryStore(testDatabaseUrl());
     await dir.replace([
       { principalId: "jordan@acme.test", displayName: "Jordan", type: "internal", slackId: "U-jordan" },
     ]);
     const isJordan = await samePersonMatcher(dir, "U-jordan");
     assert.equal(await isJordan("jordan@acme.test"), true, "falls back to the per-pair directory bridge");
     assert.equal(await isJordan("casey@acme.test"), false);
-    const noRoster = await samePersonMatcher(createDirectoryStore(), "U-jordan");
+    const noRoster = await samePersonMatcher(createPostgresDirectoryStore(testDatabaseUrl()), "U-jordan");
     assert.equal(await noRoster("jordan@acme.test"), false, "no roster row anywhere — fail closed");
-  });
-});
-
-describe("resolveRunAsChange: the owner gate is same-person, not raw id equality", () => {
-  const shared = (over: Partial<Cron> = {}): Cron =>
-    ({
-      id: "c2",
-      owner: "U-jordan",
-      ownerScopeId: scopeId("channel", "C1"),
-      schedule: { everyMs: 1 },
-      createdAt: 0,
-      runAs: "scopeFloor",
-      members: [{ id: "jordan@acme.test", type: "internal" }],
-      ...over,
-    }) as Cron;
-  const capability = {
-    actorId: "jordan@acme.test",
-    scopeId: scopeId("channel", "C1"),
-    members: [{ id: "jordan@acme.test", type: "internal" as const }],
-  };
-
-  it("a U-id owner with a roster bridge can change runAs as the email actor", async () => {
-    const dir = createDirectoryStore();
-    await dir.replace([
-      { principalId: "jordan@acme.test", displayName: "Jordan", type: "internal", slackId: "U-jordan" },
-    ]);
-    const app = {
-      isOpenScopeMember: async () => false,
-      samePerson: (a: string, b: string) => samePersonInDirectory(dir, a, b),
-    };
-    const r = await resolveRunAsChange(app, shared(), "owner", capability);
-    assert.equal(r.ok, true);
-    if (r.ok) assert.equal(r.patch.runAs, "owner");
-  });
-
-  it("without the roster the bridge fails closed — forbidden", async () => {
-    const app = {
-      isOpenScopeMember: async () => false,
-      samePerson: (a: string, b: string) => samePersonInDirectory(createDirectoryStore(), a, b),
-    };
-    const r = await resolveRunAsChange(app, shared(), "owner", capability);
-    assert.equal(r.ok, false);
-    if (!r.ok) assert.equal(r.code, "forbidden");
   });
 });

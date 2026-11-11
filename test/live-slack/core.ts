@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { signedRequestHeaders } from "../../plugins/chassis/src/source-auth-sign.ts";
 import { mintCapabilityToken } from "../../src/auth/capability-token.ts";
 import { mintPortalIdentity, PORTAL_IDENTITY_HEADER } from "../../src/auth/portal-identity.ts";
+import type { Item } from "../../src/sessions/items.ts";
 
 const ADMIN_PRINCIPAL = process.env.LIVE_E2E_ADMIN_PRINCIPAL || "admin-alice";
 
@@ -93,11 +94,16 @@ export class CoreClient {
     return this.request("POST", `/v1/admin/sandboxes/${encodeURIComponent(scopeId)}`, body);
   }
 
-  listSessions(): Promise<{ sessions: SessionSummary[] }> {
-    return this.request("GET", `/v1/admin/sessions?scope=${encodeURIComponent(this.orgScope)}&limit=200`);
+  listSessions(category: "conversation" | "all" = "conversation"): Promise<{ sessions: SessionSummary[] }> {
+    return this.request(
+      "GET",
+      `/v1/admin/sessions?scope=${encodeURIComponent(this.orgScope)}&limit=200&category=${category}`,
+    );
   }
 
-  getSession(id: string): Promise<{ session: { threadRef?: string; scopeId?: string }; entries: unknown[] }> {
+  getSession(
+    id: string,
+  ): Promise<{ session: { threadRef?: string; scopeId?: string; parentSessionId?: string | null }; items: Item[] }> {
     return this.request(
       "GET",
       `/v1/admin/sessions/${encodeURIComponent(id)}?scope=${encodeURIComponent(this.orgScope)}`,
@@ -150,13 +156,36 @@ export class CoreClient {
     if (!res.ok) throw new Error(`core DELETE /v1/crons/${cron.id}: ${res.status}`);
   }
 
-  async findSessionByThread(channel: string, rootTs?: string): Promise<{ id: string; entries: unknown[] } | null> {
+  async findSessionTreeByThread(channel: string, rootTs: string): Promise<{ id: string; items: Item[] } | null> {
+    const wanted = `ch:${channel}:${rootTs}`;
+    const { sessions } = await this.listSessions("all");
+    const loaded = new Map<string, Awaited<ReturnType<CoreClient["getSession"]>>>();
+    for (const s of sessions) {
+      const full = await this.getSession(s.id).catch(() => null);
+      if (full) loaded.set(s.id, full);
+    }
+    const root = [...loaded].find(([, full]) => full.session?.threadRef === wanted)?.[0];
+    if (!root) return null;
+    const tree = new Set([root]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const [id, full] of loaded) {
+        const parent = full.session?.parentSessionId;
+        if (tree.has(id) || !parent || !tree.has(parent)) continue;
+        tree.add(id);
+        grew = true;
+      }
+    }
+    return { id: root, items: [...tree].flatMap((id) => loaded.get(id)!.items) };
+  }
+
+  async findSessionByThread(channel: string, rootTs?: string): Promise<{ id: string; items: Item[] } | null> {
     const wanted = rootTs ? `ch:${channel}:${rootTs}` : `dm:${channel}`;
     const { sessions } = await this.listSessions();
     for (const s of sessions) {
       try {
         const full = await this.getSession(s.id);
-        if (full.session?.threadRef === wanted) return { id: s.id, entries: full.entries };
+        if (full.session?.threadRef === wanted) return { id: s.id, items: full.items };
       } catch {
         void 0;
       }

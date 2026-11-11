@@ -1,5 +1,6 @@
 import type { DurableMap } from "../persistence/durable-map.ts";
 import { decryptSecret, deriveConnectorKey, encryptSecret } from "../connectors/connector-client-store.ts";
+import { SLACK_AUTH_ERRORS } from "../slack/payloads.ts";
 
 interface ActiveSlackInstallation {
   serviceBlocked?: boolean;
@@ -76,6 +77,7 @@ export interface SlackInstallationStore {
   }): Promise<boolean>;
   disableManaged(installId: string): Promise<boolean>;
   enableManaged(): Promise<boolean>;
+  onSet(listener: () => void): void;
 }
 
 export function createSlackInstallationStore(
@@ -96,7 +98,11 @@ export function createSlackInstallationStore(
           version: record.version,
         }
       : { configured: false, managed: record !== null };
+  const setListeners = new Set<() => void>();
   return {
+    onSet(listener) {
+      setListeners.add(listener);
+    },
     async get() {
       const record = await map.get(orgId);
       if (!record || record.disabled) return null;
@@ -117,7 +123,6 @@ export function createSlackInstallationStore(
       return publicStatus(await map.get(orgId));
     },
     async set(input) {
-      if (!map.update) throw new Error("Atomic installation updates are required");
       const updatedAt = Date.now();
       const record: StoredSlackInstallation = {
         orgId,
@@ -139,10 +144,10 @@ export function createSlackInstallationStore(
         ...(current.installedAt !== undefined ? { installedAt: current.installedAt } : {}),
       }));
       if (!stored) throw new Error("Slack installation disappeared during update");
+      for (const listener of setListeners) listener();
       return publicStatus(stored);
     },
     async setManaged(input) {
-      if (!map.update) throw new Error("Atomic installation updates are required");
       await map.putIfAbsent(orgId, {
         orgId,
         disabled: true,
@@ -178,7 +183,6 @@ export function createSlackInstallationStore(
       return accepted;
     },
     async enableManaged() {
-      if (!map.update) throw new Error("Atomic installation updates are required");
       let accepted = true;
       await map.update(orgId, (record) => {
         if (!record.disabled && !record.installId) {
@@ -190,7 +194,6 @@ export function createSlackInstallationStore(
       return accepted;
     },
     async disableManaged(installId) {
-      if (!map.update) throw new Error("Atomic installation updates are required");
       let disabled = false;
       await map.update(orgId, (record) => {
         if (record.disabled || record.installId !== installId) return record;
@@ -207,18 +210,16 @@ export function createSlackInstallationStore(
       return disabled;
     },
     async delete(updatedBy) {
-      if (map.update) {
-        const record = await map.update(orgId, (current) => ({
-          orgId,
-          disabled: true,
-          serviceBlocked: current.serviceBlocked || (!current.disabled && !current.installId),
-          ...(current.installedAt ? { installedAt: current.installedAt } : {}),
-          updatedAt: Date.now(),
-          updatedBy,
-          version: crypto.randomUUID(),
-        }));
-        if (record) return;
-      }
+      const record = await map.update(orgId, (current) => ({
+        orgId,
+        disabled: true,
+        serviceBlocked: current.serviceBlocked || (!current.disabled && !current.installId),
+        ...(current.installedAt ? { installedAt: current.installedAt } : {}),
+        updatedAt: Date.now(),
+        updatedBy,
+        version: crypto.randomUUID(),
+      }));
+      if (record) return;
       const updatedAt = Date.now();
       await map.put(orgId, {
         orgId,
@@ -312,7 +313,7 @@ export async function validateSlackInstallation(
     }
     const payload = (await response.json()) as SlackValidationResponse;
     if (!response.ok || !payload.ok) {
-      if (["invalid_auth", "token_revoked", "not_authed", "account_inactive"].includes(payload.error ?? ""))
+      if (SLACK_AUTH_ERRORS.has(payload.error ?? ""))
         throw new Error(
           `${label} was rejected by Slack. Copy a current token from the same installed Slack app and try again.`,
         );

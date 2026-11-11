@@ -1,11 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { sendJson } from "../http.ts";
 import { isObj } from "./shared.ts";
-import { type ApiCtx, type Route } from "./route.ts";
-import { collectNamedOutbound, MAX_OUTBOUND_FILES, type ArtifactRegistration } from "../../core/attachments.ts";
-import { hasParentPathSegment } from "../../sandbox/sandbox.ts";
+import { tenantOf, type ApiCtx, type Route } from "./route.ts";
+import { collectNamedOutbound, parseOutboundFiles, type ArtifactRegistration } from "../../core/attachments.ts";
+import type { SandboxHandle } from "../../sandbox/sandbox.ts";
+import {
+  accessConversationSandbox,
+  assertBotMayUseComputer,
+  SandboxAccessError,
+  type SandboxResource,
+} from "../../sandbox/sandbox-resources.ts";
 import { resolveEnvironmentId } from "../../environments/environment-store.ts";
-import { errMessage } from "../../util/errors.ts";
+import { errMessage, swallowAs } from "../../util/errors.ts";
 import { scopeId, type OutgoingAttachment } from "../../types.ts";
 
 type ReachBody = {
@@ -18,23 +24,10 @@ type ReachBody = {
   unfurlLinks?: unknown;
   react?: unknown;
   delete?: unknown;
+  edit?: unknown;
   files?: unknown;
+  sandbox_id?: unknown;
 };
-
-function parseFiles(v: unknown): { ok: true; files: string[] } | { ok: false; message: string } {
-  if (v === undefined) return { ok: true, files: [] };
-  if (!Array.isArray(v) || v.some((p) => typeof p !== "string" || !p.trim())) {
-    return {
-      ok: false,
-      message: 'files must be an array of workspace-relative path strings, e.g. ["work/report.pdf"]',
-    };
-  }
-  if (v.length > MAX_OUTBOUND_FILES) return { ok: false, message: `too many files (max ${MAX_OUTBOUND_FILES})` };
-  if ((v as string[]).some(hasParentPathSegment)) {
-    return { ok: false, message: "files must stay inside the workspace — no .. path segments" };
-  }
-  return { ok: true, files: v as string[] };
-}
 
 function parseReact(v: unknown): { messageTs: string; emoji: string } | undefined {
   if (!isObj(v)) return undefined;
@@ -51,22 +44,30 @@ function parseDelete(v: unknown): { messageTs: string } | undefined {
   return { messageTs: ts };
 }
 
+const SLACK_TS = /^\d+\.\d+$/;
+
 async function reachNow(ctx: ApiCtx): Promise<void> {
   const { res, app, deps, body, capability } = ctx;
   if (!capability)
     return sendJson(res, 403, { error: "forbidden", message: "reach requires an agent capability token" });
-  const rate = await deps.rateLimiter?.check(`reach:${capability.actorId}`);
-  if (rate && !rate.allowed)
-    return sendJson(res, 429, { error: "rate_limited", message: "too many outbound actions; try again later" });
   const b = (isObj(body) ? body : {}) as ReachBody;
   let text: string | undefined;
   if (typeof b.text === "string") text = b.text;
   else if (typeof b.message === "string") text = b.message;
   const react = parseReact(b.react);
   const del = parseDelete(b.delete);
+  const editTs = isObj(b.edit) ? (b.edit as { ts?: unknown }).ts : undefined;
+  if (b.edit !== undefined && (typeof editTs !== "string" || !SLACK_TS.test(editTs.trim()))) {
+    return sendJson(res, 400, {
+      error: "bad_request",
+      message: 'edit needs { ts } — the ts string of your own message, e.g. "1723497600.123456"',
+    });
+  }
+  const edit = typeof editTs === "string" ? { messageTs: editTs.trim() } : undefined;
+  const action = react ?? del ?? edit;
   let threadTs: string | undefined;
   if (b.threadTs !== undefined) {
-    if (typeof b.threadTs !== "string" || !/^\d+\.\d+$/.test(b.threadTs.trim())) {
+    if (typeof b.threadTs !== "string" || !SLACK_TS.test(b.threadTs.trim())) {
       return sendJson(res, 400, {
         error: "bad_request",
         message:
@@ -74,44 +75,53 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
       });
     }
     threadTs = b.threadTs.trim();
-    if (react || del) {
+    if (action) {
       return sendJson(res, 400, {
         error: "bad_request",
-        message: "threadTs threads a text post — react/delete already name their target message ts",
+        message: "threadTs threads a text post — react/edit/delete already name their target message ts",
       });
     }
   }
   const hasNamedTarget =
     typeof b.recipient === "string" || typeof b.channel === "string" || Array.isArray(b.participants);
-  if (react && del) {
+  if ([react, del, edit].filter(Boolean).length > 1) {
     return sendJson(res, 400, {
       error: "bad_request",
-      message: "react and delete are separate actions — send one at a time",
+      message: "react, edit and delete are separate actions — send one at a time",
     });
   }
-  const filesParsed = parseFiles(b.files);
+  const filesParsed = parseOutboundFiles(b.files);
   if (!filesParsed.ok) return sendJson(res, 400, { error: "bad_request", message: filesParsed.message });
   const files = filesParsed.files;
-  if (files.length && (react || del)) {
+  let requestedSandboxId: string | undefined;
+  if (b.sandbox_id !== undefined) {
+    if (typeof b.sandbox_id !== "string" || !b.sandbox_id.trim()) {
+      return sendJson(res, 400, { error: "bad_request", message: "sandbox_id must be a sandbox id string" });
+    }
+    if (files.some((f) => typeof f === "string")) requestedSandboxId = b.sandbox_id.trim();
+  }
+  if (files.length && action) {
     return sendJson(res, 400, {
       error: "bad_request",
-      message: "files compose into a text post — a react/delete carries no attachments",
+      message: "files compose into a text post — a react/edit/delete carries no attachments",
     });
   }
-  if (!react && !del && (text === undefined || text.trim() === "")) {
+  if (!(react || del) && (text === undefined || text.trim() === "")) {
     return sendJson(res, 400, {
       error: "bad_request",
-      message: "text (the exact message to send), react ({ ts, emoji }), or delete ({ ts }) required",
+      message: edit
+        ? "an edit needs top-level text — the complete new message (edit carries only the ts)"
+        : "text (the exact message to send), react ({ ts, emoji }), or delete ({ ts }) required",
     });
   }
-  if ((react || del) && typeof b.recipient === "string") {
+  if (action && typeof b.recipient === "string") {
     return sendJson(res, 400, {
       error: "bad_request",
       message:
-        "react/delete targets a message in a channel, group DM, or this conversation — name a channel or participants, not a recipient",
+        "react/edit/delete targets a message in a channel, group DM, or this conversation — name a channel or participants, not a recipient",
     });
   }
-  if (!del && !hasNamedTarget) {
+  if (!del && !edit && !hasNamedTarget) {
     return sendJson(res, 400, {
       error: "bad_request",
       message: react
@@ -122,7 +132,8 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
   let attachments: OutgoingAttachment[] | undefined;
   if (files.length) {
     const { sandbox, blobTransfer } = deps;
-    if (!sandbox || !blobTransfer) {
+    const needsSandbox = files.some((f) => typeof f === "string");
+    if (!blobTransfer || (needsSandbox && !sandbox) || (requestedSandboxId && !deps.sandboxResources)) {
       return sendJson(res, 501, {
         error: "not_configured",
         message: "file attachments aren't available on this server — the sandbox/blob store isn't wired",
@@ -156,6 +167,7 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
           seed: `reach:${randomUUID()}`,
           onError: (e) =>
             deps.errors?.record(
+              tenantOf(ctx),
               {
                 category: "file_store",
                 code: "register_failed",
@@ -166,9 +178,51 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
             ),
         }
       : undefined;
-    const handle = await sandbox.provision([{ scopeId: envScope, mountPath: "", mode: "rw" }]);
+    const botMayUse =
+      capability.botActor && app.swarms
+        ? (computer: SandboxResource) =>
+            app.swarms!.botMayUseComputer(computer, {
+              actorId: capability.actorId,
+              threadRef: capability.threadRef ?? "",
+              sessionId: capability.sessionId ?? "",
+            })
+        : undefined;
+    let resource: SandboxResource | undefined;
+    if (requestedSandboxId) {
+      try {
+        resource = await accessConversationSandbox(
+          deps.sandboxResources,
+          capability.actorId,
+          requestedSandboxId,
+          (scope) => scope === capability.scopeId || scope === envScope,
+          botMayUse,
+        );
+      } catch (e) {
+        if (!(e instanceof SandboxAccessError)) throw e;
+        return sendJson(res, 403, {
+          error: "forbidden",
+          message: "sandbox_id isn't a computer this conversation can read files from",
+        });
+      }
+    } else if (needsSandbox) {
+      try {
+        await assertBotMayUseComputer(deps.sandboxResources, envScope, undefined, botMayUse);
+      } catch (e) {
+        if (!(e instanceof SandboxAccessError)) throw e;
+        return sendJson(res, 403, { error: "forbidden", message: e.message });
+      }
+    }
+    let provisioned: Promise<SandboxHandle> | undefined;
+    const handle = () =>
+      (provisioned ??= resource
+        ? sandbox!.provision(resource.ownerScopeId, {
+            sandboxId: resource.id,
+          })
+        : sandbox!.provision(envScope));
     try {
-      const r = await collectNamedOutbound(sandbox, handle, files, blobTransfer, register);
+      const r = await collectNamedOutbound(sandbox, handle, files, blobTransfer, register, [], (id) =>
+        app.openFileForViewer(tenantOf(ctx), id, capability.actorId),
+      );
       const bad = [
         ...r.missing.map((p) => `${p} (not found)`),
         ...r.empty.map((p) => `${p} (empty)`),
@@ -177,18 +231,23 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
       if (bad.length) {
         return sendJson(res, 400, {
           error: "attach_failed",
-          message: `couldn't attach: ${bad.join(", ")} — nothing was sent; fix the path(s) and retry`,
+          message: `couldn't attach: ${bad.join(", ")} — nothing was sent; fix the file(s) and retry`,
         });
       }
       attachments = r.attachments;
     } finally {
-      await sandbox.teardown(handle, { keepWarm: true }).catch(() => {});
+      if (provisioned) {
+        const used = await provisioned.catch(() => undefined);
+        if (used)
+          await sandbox!.teardown(used, { keepWarm: true }).catch(swallowAs("reach: sandbox teardown", undefined));
+      }
     }
   }
   const result = await app.reachNow({
     senderId: capability.actorId,
     senderScope: capability.scopeId,
     ...(text !== undefined ? { text } : {}),
+    ...(edit ? { edit } : {}),
     ...(threadTs !== undefined ? { threadTs } : {}),
     ...(react ? { react } : {}),
     ...(del ? { delete: del } : {}),

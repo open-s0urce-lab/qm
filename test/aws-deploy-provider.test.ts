@@ -1,223 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { createAwsDeployProvider, type StoredDeployBody } from "../src/deploy/aws-deploy-provider.ts";
+import { type StoredDeployBody } from "../src/deploy/aws-deploy-provider.ts";
+import { AwsApiError } from "../src/sandbox/aws-microvm-api.ts";
+import { testMap } from "./support/test-database.ts";
 import {
-  AwsApiError,
-  type AwsMicrovmApi,
-  type MicrovmDescription,
-  type MicrovmLifecycleState,
-} from "../src/sandbox/aws-microvm-api.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
-import type { Deployment, DeploymentVersion } from "../src/deploy/deploy-store.ts";
-import { scopeId } from "../src/types.ts";
-
-const REGION = "us-west-2";
-
-interface Vm {
-  state: MicrovmLifecycleState;
-  endpoint: string;
-}
-
-function fakeApi() {
-  const vms = new Map<string, Vm>();
-  const counts = { run: 0, resume: 0, terminate: 0, token: 0, describe: 0 };
-  let n = 0;
-  const api: AwsMicrovmApi = {
-    async listImages() {
-      return [{ name: "qm-microvm-sandbox", imageArn: "arn:img", state: "ACTIVE", latestActiveImageVersion: "1" }];
-    },
-    async findImage(name) {
-      return { name, imageArn: "arn:img", state: "ACTIVE", latestActiveImageVersion: "1" };
-    },
-    async createImage() {
-      throw new Error("createImage unused in deploy provider");
-    },
-    async updateImage() {
-      throw new Error("updateImage unused in deploy provider");
-    },
-    async runMicrovm() {
-      counts.run++;
-      const id = `mvm-${++n}`;
-      const endpoint = `${id}.lambda-microvm.${REGION}.on.aws`;
-      vms.set(id, { state: "RUNNING", endpoint });
-      return { microvmId: id, endpoint, state: "RUNNING" };
-    },
-    async getMicrovm(id) {
-      counts.describe++;
-      const v = vms.get(id);
-      if (!v) throw new AwsApiError("not found", 404);
-      return { microvmId: id, ...v };
-    },
-    async tryGetMicrovm(id) {
-      counts.describe++;
-      const v = vms.get(id);
-      return v ? { microvmId: id, ...v } : null;
-    },
-    async createAuthToken(id) {
-      counts.token++;
-      return `tok-${id}-${counts.token}`;
-    },
-    async suspend(id) {
-      const v = vms.get(id);
-      if (v) v.state = "SUSPENDED";
-    },
-    async resume(id) {
-      counts.resume++;
-      const v = vms.get(id);
-      if (v) v.state = "RUNNING";
-    },
-    async terminate(id) {
-      counts.terminate++;
-      const v = vms.get(id);
-      if (v) v.state = "TERMINATED";
-    },
-    async waitForState(id, target): Promise<MicrovmDescription> {
-      const v = vms.get(id);
-      return { microvmId: id, state: v?.state ?? target, ...(v?.endpoint ? { endpoint: v.endpoint } : {}) };
-    },
-  };
-  return { api, vms, counts };
-}
-
-function fakeDaemon(
-  opts: {
-    execCode?: (cmd: string, url: string) => number;
-    execStdout?: (cmd: string) => string;
-    readB64?: (path: string) => string;
-  } = {},
-) {
-  const execs: string[] = [];
-  const writes: Array<{ path: string; b64: string }> = [];
-  const fetchImpl = (async (url: string | URL, init?: { body?: string }) => {
-    const u = String(url);
-    const body = init?.body ? (JSON.parse(init.body) as Record<string, string>) : {};
-    const ok = (data: unknown) => ({
-      status: 200,
-      text: async () => JSON.stringify(data),
-      headers: { get: () => null },
-    });
-    if (u.endsWith("/health")) return ok({ ok: true });
-    if (u.endsWith("/exec")) {
-      execs.push(body.cmd ?? "");
-      return ok({
-        stdout: opts.execStdout?.(body.cmd ?? "") ?? "",
-        stderr: "",
-        code: opts.execCode?.(body.cmd ?? "", u) ?? 0,
-        timedOut: false,
-      });
-    }
-    if (u.endsWith("/write")) {
-      writes.push({ path: body.path!, b64: body.b64! });
-      return ok({ ok: true });
-    }
-    if (u.endsWith("/read")) return ok({ b64: opts.readB64?.(body.path ?? "") ?? "" });
-    return ok({});
-  }) as unknown as typeof fetch;
-  return { fetchImpl, execs, writes };
-}
-
-function fakeS3(objects: Map<string, Uint8Array> = new Map()) {
-  const calls: string[] = [];
-  const s3 = {
-    async send(cmd: { constructor: { name: string }; input: { Key?: string; Body?: Uint8Array } }) {
-      const kind = cmd.constructor.name;
-      const key = cmd.input.Key!;
-      calls.push(`${kind}:${key}`);
-      if (kind === "PutObjectCommand") objects.set(key, cmd.input.Body!);
-      if (kind === "DeleteObjectCommand") objects.delete(key);
-      if (kind === "GetObjectCommand") {
-        const bytes = objects.get(key);
-        if (!bytes) {
-          const e = new Error("no such key") as Error & { name: string };
-          e.name = "NoSuchKey";
-          throw e;
-        }
-        return { Body: { transformToByteArray: async () => bytes } };
-      }
-      if (kind === "ListObjectsV2Command") {
-        const prefix = (cmd.input as { Prefix?: string }).Prefix ?? "";
-        return {
-          Contents: [...objects.keys()].filter((k) => k.startsWith(prefix)).map((k) => ({ Key: k })),
-          IsTruncated: false,
-        };
-      }
-      if (kind === "DeleteObjectsCommand") {
-        for (const o of (cmd.input as unknown as { Delete: { Objects: Array<{ Key: string }> } }).Delete.Objects)
-          objects.delete(o.Key);
-      }
-      return {};
-    },
-  };
-  return { s3: s3 as unknown as Pick<import("@aws-sdk/client-s3").S3Client, "send">, objects, calls };
-}
-
-function fakeSts() {
-  const assumes: Array<{ policy: string; role: string }> = [];
-  const sts = {
-    async send(cmd: { input: { RoleArn?: string; Policy?: string } }) {
-      assumes.push({ policy: cmd.input.Policy ?? "", role: cmd.input.RoleArn ?? "" });
-      return {
-        Credentials: {
-          AccessKeyId: `AKIA${assumes.length}`,
-          SecretAccessKey: "sk",
-          SessionToken: "tok",
-          Expiration: new Date(),
-        },
-      };
-    },
-  };
-  return { sts: sts as unknown as Pick<import("@aws-sdk/client-sts").STSClient, "send">, assumes };
-}
-
-function provider(
-  api: AwsMicrovmApi,
-  fetchImpl: typeof fetch,
-  store = createMemoryMap<StoredDeployBody>(),
-  extra: Record<string, unknown> = {},
-) {
-  return createAwsDeployProvider({
-    region: REGION,
-    imageIdentifier: "qm-microvm-sandbox",
-    appPort: 8081,
-    appsDomain: "apps.example.com",
-    api,
-    fetchImpl,
-    store,
-    ...extra,
-  });
-}
-
-function deployment(id: string, name?: string): Deployment {
-  return {
-    id,
-    ownerScopeId: scopeId("personal", "U1"),
-    createdBy: "U1",
-    currentVersion: 1,
-    status: "stopped",
-    endpoint: null,
-    versions: [],
-    ...(name ? { name } : {}),
-  };
-}
-
-function localSnapshot(file: string, contents: string): string {
-  const dir = mkdtempSync(join(tmpdir(), "aws-deploy-"));
-  const target = join(dir, file);
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, contents);
-  return dir;
-}
-
-function version(snapshotDir: string, over: Partial<DeploymentVersion> = {}): DeploymentVersion {
-  return { version: 1, createdAt: 0, entrypoint: "node server.js", snapshotDir, env: { API_KEY: "secret" }, ...over };
-}
-
-const ID = "550e8400-e29b-41d4-a716-446655440000";
-const written = (writes: Array<{ path: string }>, p: string): boolean => writes.some((w) => w.path === p);
+  ID,
+  deployment,
+  fakeApi,
+  fakeDaemon,
+  fakeS3,
+  fakeSts,
+  localSnapshot,
+  provider,
+  version,
+  written,
+} from "./support/aws-deploy-fakes.ts";
 
 test("apply: launches a MicroVM, writes the snapshot into /app, starts the app, returns a TLS endpoint", async () => {
   const { api, counts } = fakeApi();
@@ -268,12 +66,7 @@ test("reconcile (git bundle): checks the commit out via git, writes home, no fil
       commit: "a".repeat(40),
       homeDir: localSnapshot(".ssh/id", "KEY"),
     }),
-    {
-      gitBundle: Buffer.from("bundle"),
-      allPaths: ["server.js"],
-      changedPaths: ["server.js"],
-      deletedPaths: [],
-    },
+    Buffer.from("bundle"),
   );
   assert.ok(
     execs.some((c) => c.includes("git fetch --force") && c.includes("refs/deploy-commits/")),
@@ -292,12 +85,7 @@ test("reconcile (relaunch): a missing ephemeral snapshot/home dir is tolerated �
     commit: "a".repeat(40),
     homeDir: "/data/deployments/also-gone",
   });
-  const endpoint = await provider(api, fetchImpl).reconcile!(d, ver, {
-    gitBundle: Buffer.from("bundle"),
-    allPaths: ["server.js"],
-    changedPaths: ["server.js"],
-    deletedPaths: [],
-  });
+  const endpoint = await provider(api, fetchImpl).reconcile!(d, ver, Buffer.from("bundle"));
   assert.equal(endpoint.tls, true, "endpoint returned despite the missing local dirs");
   assert.ok(
     execs.some((c) => c.includes("git fetch --force")),
@@ -308,7 +96,7 @@ test("reconcile (relaunch): a missing ephemeral snapshot/home dir is tolerated �
 test("resolveEndpoint (warm): a running, fresh body is reused — no relaunch — with a refreshed token", async () => {
   const { api, counts } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   const first = await p.apply(d, version(localSnapshot("a", "1")));
@@ -324,7 +112,7 @@ test("resolveEndpoint (warm): a running, fresh body is reused — no relaunch �
 test("resolveEndpoint (suspended): resumes the body and serves it warm", async () => {
   const { api, counts, vms } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -337,10 +125,83 @@ test("resolveEndpoint (suspended): resumes the body and serves it warm", async (
   assert.equal(counts.run, 1, "no relaunch — same body");
 });
 
+test("apply: an idle app stays suspended for its whole lifetime instead of being terminated after an hour", async () => {
+  const { api, launches } = fakeApi();
+  const { fetchImpl } = fakeDaemon();
+  const p = provider(api, fetchImpl);
+  await p.apply(deployment(ID), version(localSnapshot("a", "1")));
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0]!.idlePolicy?.maxIdleDurationSeconds, 900, "still suspends after 15 idle minutes");
+  assert.equal(
+    launches[0]!.idlePolicy?.suspendedDurationSeconds,
+    launches[0]!.maximumDurationInSeconds,
+    "a suspended body survives until its maximum lifetime",
+  );
+});
+
+test("apply: an explicit suspended-duration setting still wins", async () => {
+  const { api, launches } = fakeApi();
+  const { fetchImpl } = fakeDaemon();
+  const p = provider(api, fetchImpl, testMap<StoredDeployBody>(), { suspendedDurationSeconds: 600 });
+  await p.apply(deployment(ID), version(localSnapshot("a", "1")));
+  assert.equal(launches[0]!.idlePolicy?.suspendedDurationSeconds, 600);
+});
+
+test("rotation: the replacement body is launched before the old one is terminated, and the old one stays resumable until then", async () => {
+  const { api, vms } = fakeApi();
+  const order: string[] = [];
+  const realRun = api.runMicrovm.bind(api);
+  const realTerminate = api.terminate.bind(api);
+  api.runMicrovm = async (input) => {
+    const r = await realRun(input);
+    order.push(`run ${r.microvmId}`);
+    return r;
+  };
+  api.terminate = async (id) => {
+    order.push(`terminate ${id}`);
+    return realTerminate(id);
+  };
+  const { fetchImpl } = fakeDaemon();
+  const store = testMap<StoredDeployBody>();
+  const p = provider(api, fetchImpl, store);
+  const d = deployment(ID);
+  await p.apply(d, version(localSnapshot("a", "1")));
+  const first = (await store.get(ID))!;
+  assert.equal(await p.rotationDue!(d), false);
+  await store.put(ID, { ...first, createdAtMs: Date.now() - 7 * 3600_000 - 60_000 });
+  vms.get(first.microvmId)!.state = "SUSPENDED";
+  assert.equal(await p.rotationDue!(d), true, "due 30 minutes before the visit-path rotation");
+  assert.ok(await p.resolveEndpoint!(d, version("/unused")), "visits still reach the old body meanwhile");
+
+  await p.apply(d, version(localSnapshot("a", "1")));
+  const second = (await store.get(ID))!;
+  assert.notEqual(second.microvmId, first.microvmId);
+  assert.deepEqual(order.slice(-2), [`run ${second.microvmId}`, `terminate ${first.microvmId}`]);
+  assert.equal(await p.rotationDue!(d), false);
+});
+
+test("rotation: a replacement left behind by a crash mid-rotation is terminated on the next attempt", async () => {
+  const { api, vms } = fakeApi();
+  const { fetchImpl } = fakeDaemon();
+  const store = testMap<StoredDeployBody>();
+  const p = provider(api, fetchImpl, store);
+  const d = deployment(ID);
+  await p.apply(d, version(localSnapshot("a", "1")));
+  const first = (await store.get(ID))!;
+  vms.set("mvm-orphan", { state: "RUNNING", endpoint: "mvm-orphan.lambda-microvm.us-west-2.on.aws" });
+  await store.put(ID, { ...first, replacementMicrovmId: "mvm-orphan" });
+
+  await p.apply(d, version(localSnapshot("a", "1")));
+  assert.equal(vms.get("mvm-orphan")!.state, "TERMINATED");
+  const after = (await store.get(ID))!;
+  assert.equal(after.microvmId, first.microvmId);
+  assert.equal(after.replacementMicrovmId, undefined);
+});
+
 test("resolveEndpoint: reaches within the cache window skip the control plane", async () => {
   const { api, counts } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -354,10 +215,64 @@ test("resolveEndpoint: reaches within the cache window skip the control plane", 
   assert.equal(counts.describe, describesAfterFirst, "a fresh verdict is reused without re-asking the control plane");
 });
 
+test("resolveEndpoint: an app in use is served from cache and re-checked in the background, not on the visit", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const { api, counts } = fakeApi();
+  const { fetchImpl } = fakeDaemon();
+  const store = testMap<StoredDeployBody>();
+  const p = provider(api, fetchImpl, store);
+  const d = deployment(ID);
+  await p.apply(d, version(localSnapshot("a", "1")));
+  const first = await p.resolveEndpoint!(d, version("/unused"));
+  const describes = counts.describe;
+
+  t.mock.timers.tick(60_000);
+  const hot = await p.resolveEndpoint!(d, version("/unused"));
+  assert.equal(hot!.host, first!.host, "the visit is answered from cache");
+  for (let i = 0; i < 400 && counts.describe === describes; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(counts.describe, describes + 1, "a background re-check refreshed the verdict");
+
+  const moved = { ...d, endpoint: { host: "elsewhere.on.aws", port: 443 } };
+  await p.resolveEndpoint!(moved, version("/unused"));
+  assert.equal(counts.describe, describes + 2, "a placement changed by another core is re-checked before serving");
+});
+
+test("resolveEndpoint: after the idle window the visit waits for a real check, since the machine may be suspended", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const { api, counts, vms } = fakeApi();
+  const { fetchImpl } = fakeDaemon();
+  const store = testMap<StoredDeployBody>();
+  const p = provider(api, fetchImpl, store);
+  const d = deployment(ID);
+  await p.apply(d, version(localSnapshot("a", "1")));
+  await p.resolveEndpoint!(d, version("/unused"));
+  const body = (await store.get(ID))!;
+  vms.get(body.microvmId)!.state = "SUSPENDED";
+
+  t.mock.timers.tick(15 * 60_000);
+  const resumesBefore = counts.resume;
+  assert.ok(await p.resolveEndpoint!(d, version("/unused")));
+  assert.equal(counts.resume, resumesBefore + 1, "the suspended machine is resumed before the visit is served");
+});
+
+test("park: suspends the app's machine unless it is always-on", async () => {
+  const { api, vms } = fakeApi();
+  const { fetchImpl } = fakeDaemon();
+  const store = testMap<StoredDeployBody>();
+  const p = provider(api, fetchImpl, store);
+  const d = deployment(ID);
+  await p.apply(d, version(localSnapshot("a", "1")));
+  const body = (await store.get(ID))!;
+  await p.park!({ ...d, alwaysOn: true });
+  assert.equal(vms.get(body.microvmId)!.state, "RUNNING");
+  await p.park!(d);
+  assert.equal(vms.get(body.microvmId)!.state, "SUSPENDED");
+});
+
 test("resolveEndpoint: concurrent misses coalesce into one control-plane pass", async () => {
   const { api, counts } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -371,15 +286,15 @@ test("resolveEndpoint: concurrent misses coalesce into one control-plane pass", 
   assert.ok(a && b && c);
   assert.equal(
     counts.describe,
-    describesAfterApply + 2,
-    "three simultaneous misses share one tryGet + one ensureRunning describe",
+    describesAfterApply + 1,
+    "three simultaneous misses share one describe, reused by ensureRunning",
   );
 });
 
 test("resolveEndpoint: a control-plane 5xx serves the stored endpoint rather than failing the reach", async () => {
   const { api } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -399,7 +314,7 @@ test("resolveEndpoint: a control-plane 5xx serves the stored endpoint rather tha
 test("resolveEndpoint: a control-plane 429 serves the stored endpoint like a 5xx", async () => {
   const { api } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -416,7 +331,7 @@ test("resolveEndpoint: a control-plane 429 serves the stored endpoint like a 5xx
 test("resolveEndpoint: a resolve racing a body swap neither caches the old endpoint nor drops the new pointer", async () => {
   const { api, vms } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -447,7 +362,7 @@ test("resolveEndpoint: a resolve racing a body swap neither caches the old endpo
 test("resolveEndpoint: destroy invalidates a hot resolve cache", async () => {
   const { api } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -458,10 +373,24 @@ test("resolveEndpoint: destroy invalidates a hot resolve cache", async () => {
   assert.equal(resolved, null, "a destroyed deployment must not serve a cached endpoint");
 });
 
+test("resolveEndpoint: an app whose process and supervisor are both gone returns null, and the re-apply reuses the body", async () => {
+  const { api, counts } = fakeApi();
+  const appGoneProbe = (cmd: string): boolean => cmd.includes("qm-app.pid") && cmd.includes("exit 99");
+  const { fetchImpl, execs } = fakeDaemon({ execCode: (cmd) => (appGoneProbe(cmd) ? 99 : 0) });
+  const p = provider(api, fetchImpl);
+  const d = deployment(ID);
+  await p.apply(d, version(localSnapshot("a", "1")));
+
+  assert.equal(await p.resolveEndpoint!(d, version("/unused")), null, "a dead app is not served as a live endpoint");
+  await p.apply(d, version(localSnapshot("a", "1")));
+  assert.equal(counts.run, 1, "the running body is reused, only the app is restarted");
+  assert.equal(execs.filter(appStartScript).length, 2, "the app was started again");
+});
+
 test("resolveEndpoint (gone): a terminated body returns null (signal to re-apply) and clears the pointer", async () => {
   const { api, vms } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -476,7 +405,7 @@ test("resolveEndpoint (gone): a terminated body returns null (signal to re-apply
 test("resolveEndpoint (near the 8h cap): a stale-but-alive body returns null so the caller rotates to a fresh one", async () => {
   const { api, vms } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   vms.set("mvm-old", { state: "RUNNING", endpoint: "mvm-old.lambda-microvm.us-west-2.on.aws" });
@@ -550,12 +479,7 @@ test("reconcile: a reused body whose port stays held fails the deploy — it nev
 
   wedged = true;
   await assert.rejects(
-    () =>
-      p.reconcile!(d, version(localSnapshot("a", "v2"), { version: 2 }), {
-        changedPaths: ["a"],
-        deletedPaths: [],
-        allPaths: ["a"],
-      }),
+    () => p.apply(d, version(localSnapshot("a", "v2"), { version: 2 })),
     /still held by a process this body cannot account for/,
     "a body already running the old code must not be reported as carrying the new version",
   );
@@ -571,7 +495,7 @@ test("apply: the readiness gate fails when the launched process dies instead of 
   );
   assert.match(
     execs.find(readinessProbe)!,
-    /kill -0 -"\$pid"/,
+    /alive "\$pid"/,
     "readiness tracks the process this deploy launched, not just the port",
   );
 });
@@ -586,7 +510,7 @@ test("apply: a healthy app still publishes — the readiness gate does not fire 
 test("destroy: terminates the body and clears its pointer", async () => {
   const { api, counts } = fakeApi();
   const { fetchImpl } = fakeDaemon();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store);
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -595,19 +519,18 @@ test("destroy: terminates the body and clears its pointer", async () => {
   assert.equal(await store.get(ID), null, "the pointer is cleared");
 });
 
-test("profile: scale-to-zero is platform-managed and reconcile is in place", () => {
+test("profile: scale-to-zero is platform-managed", () => {
   const { api } = fakeApi();
   const { fetchImpl } = fakeDaemon();
   const p = provider(api, fetchImpl);
   assert.equal(p.profile.managedScaleToZero, true);
-  assert.equal(p.profile.inPlaceReconcile, true);
 });
 
 test("app data: a fresh body hydrates /data from the S3 snapshot before the app starts", async () => {
   const { api } = fakeApi();
   const { fetchImpl, execs, writes } = fakeDaemon();
   const { s3, objects } = fakeS3(new Map([[`deploy-data/${ID}.tar`, Buffer.from("TARBYTES")]]));
-  const p = provider(api, fetchImpl, createMemoryMap<StoredDeployBody>(), { dataBucket: "bkt", s3 });
+  const p = provider(api, fetchImpl, testMap<StoredDeployBody>(), { dataBucket: "bkt", s3 });
   await p.apply(deployment(ID), version(localSnapshot("a", "1")));
 
   assert.ok(
@@ -631,7 +554,7 @@ test("app data: rotating a body past the 8h window snapshots /data to S3 before 
     readB64: (p) => (p.startsWith("/tmp/qm-data-") ? Buffer.from("NEWTAR").toString("base64") : ""),
   });
   const { s3, objects } = fakeS3();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3 });
   vms.set("mvm-old", { state: "RUNNING", endpoint: "mvm-old.lambda-microvm.us-west-2.on.aws" });
   await store.put(ID, {
@@ -654,7 +577,7 @@ test("app data: an empty /data is never uploaded — a fresh body can't clobber 
   const { api, vms } = fakeApi();
   const { fetchImpl } = fakeDaemon({ execCode: (cmd) => (cmd.includes("exit 3") ? 3 : 0) });
   const { s3, calls } = fakeS3(new Map([[`deploy-data/${ID}.tar`, Buffer.from("PRECIOUS")]]));
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3 });
   vms.set("mvm-old", { state: "RUNNING", endpoint: "mvm-old.lambda-microvm.us-west-2.on.aws" });
   await store.put(ID, {
@@ -674,7 +597,7 @@ test("app data: a warm reach past the snapshot interval snapshots /data and stam
     readB64: (p) => (p.startsWith("/tmp/qm-data-") ? Buffer.from("LIVE").toString("base64") : ""),
   });
   const { s3, objects } = fakeS3();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3, snapshotIntervalMs: 0 });
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -694,7 +617,7 @@ test("app data: a failed rotate snapshot defers the rotation — the stale body 
   const { api, counts, vms } = fakeApi();
   const { fetchImpl } = fakeDaemon();
   const { s3 } = fakeS3();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3 });
   vms.set("mvm-old", { state: "RUNNING", endpoint: "mvm-old.lambda-microvm.us-west-2.on.aws" });
   await store.put(ID, {
@@ -705,8 +628,9 @@ test("app data: a failed rotate snapshot defers the rotation — the stale body 
   });
 
   const e = await p.apply(deployment(ID), version(localSnapshot("a", "1")));
-  assert.equal(counts.terminate, 0, "the stale body is not terminated when its data can't be saved");
-  assert.equal(counts.run, 0, "no replacement launched");
+  assert.equal(vms.get("mvm-old")!.state, "RUNNING", "the stale body is not terminated when its data can't be saved");
+  assert.equal(counts.run, 1, "a replacement was launched ahead of the snapshot");
+  assert.equal(vms.get("mvm-1")!.state, "TERMINATED", "and discarded instead of leaked");
   assert.equal(e.host, "mvm-old.lambda-microvm.us-west-2.on.aws", "the stale body keeps serving");
 });
 
@@ -714,7 +638,7 @@ test("app data: a failed hydrate terminates the fresh body instead of leaking it
   const { api, counts } = fakeApi();
   const { fetchImpl } = fakeDaemon({ execCode: (cmd) => (cmd.includes("tar -xf") ? 1 : 0) });
   const { s3 } = fakeS3(new Map([[`deploy-data/${ID}.tar`, Buffer.from("TAR")]]));
-  const p = provider(api, fetchImpl, createMemoryMap<StoredDeployBody>(), { dataBucket: "bkt", s3 });
+  const p = provider(api, fetchImpl, testMap<StoredDeployBody>(), { dataBucket: "bkt", s3 });
   await assert.rejects(p.apply(deployment(ID), version(localSnapshot("a", "1"))), /hydrate extract failed/);
   assert.equal(counts.terminate, 1, "the un-pointered body is terminated, not leaked to the 8h cap");
 });
@@ -723,7 +647,7 @@ test("app data: an over-cap /data is skipped loudly, never uploaded or thrown", 
   const { api, vms } = fakeApi();
   const { fetchImpl } = fakeDaemon({ execCode: (cmd) => (cmd.includes("wc -c") ? 4 : 0) });
   const { s3, calls } = fakeS3();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3 });
   vms.set("mvm-old", { state: "RUNNING", endpoint: "mvm-old.lambda-microvm.us-west-2.on.aws" });
   await store.put(ID, {
@@ -740,7 +664,7 @@ test("app data: a deferred rotation serves the stale body from resolveEndpoint i
   const { api, counts, vms } = fakeApi();
   const { fetchImpl } = fakeDaemon();
   const { s3 } = fakeS3();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3 });
   const d = deployment(ID);
   vms.set("mvm-old", { state: "RUNNING", endpoint: "mvm-old.lambda-microvm.us-west-2.on.aws" });
@@ -754,9 +678,10 @@ test("app data: a deferred rotation serves the stale body from resolveEndpoint i
 
   await p.apply(d, version(localSnapshot("a", "1")));
   assert.ok((await store.get(ID))!.rotateNotBeforeMs! > Date.now(), "deferral stamped");
+  const runsAfterDeferral = counts.run;
   const resolved = await p.resolveEndpoint!(d, version("/unused"));
   assert.ok(resolved, "stale-but-deferred body keeps serving");
-  assert.equal(counts.run, 0, "no replacement launched during the deferral");
+  assert.equal(counts.run, runsAfterDeferral, "no replacement launched during the deferral");
 });
 
 test("litestream: shadow-WAL dir is excluded from both snapshot and hydrate", async () => {
@@ -766,7 +691,7 @@ test("litestream: shadow-WAL dir is excluded from both snapshot and hydrate", as
   });
   const { s3 } = fakeS3(new Map([[`deploy-data/${ID}.tar`, Buffer.from("TAR")]]));
   const { sts } = fakeSts();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3, sts, dataRoleArn: "arn:aws:iam::1:role/data" });
   vms.set("mvm-old", { state: "RUNNING", endpoint: "mvm-old.lambda-microvm.us-west-2.on.aws" });
   await store.put(ID, {
@@ -787,7 +712,7 @@ test("litestream: the start script verifies replica auth and daemon liveness", a
   const { fetchImpl, execs } = fakeDaemon();
   const { s3 } = fakeS3();
   const { sts } = fakeSts();
-  const p = provider(api, fetchImpl, createMemoryMap<StoredDeployBody>(), {
+  const p = provider(api, fetchImpl, testMap<StoredDeployBody>(), {
     dataBucket: "bkt",
     s3,
     sts,
@@ -807,7 +732,7 @@ test("litestream: replicators are found by what they are running, so a lost pid 
   const { fetchImpl, execs } = fakeDaemon();
   const { s3 } = fakeS3();
   const { sts } = fakeSts();
-  const p = provider(api, fetchImpl, createMemoryMap<StoredDeployBody>(), {
+  const p = provider(api, fetchImpl, testMap<StoredDeployBody>(), {
     dataBucket: "bkt",
     s3,
     sts,
@@ -836,7 +761,7 @@ test("every script the provider hands the exec daemon parses under the shell tha
   const { fetchImpl, execs } = fakeDaemon();
   const { s3 } = fakeS3();
   const { sts } = fakeSts();
-  const p = provider(api, fetchImpl, createMemoryMap<StoredDeployBody>(), {
+  const p = provider(api, fetchImpl, testMap<StoredDeployBody>(), {
     dataBucket: "bkt",
     s3,
     sts,
@@ -856,7 +781,7 @@ test("litestream: a failed start un-pointers and terminates the body so reaches 
   const { fetchImpl } = fakeDaemon({ execCode: (cmd) => (cmd.includes("litestream replicate") ? 22 : 0) });
   const { s3 } = fakeS3();
   const { sts } = fakeSts();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3, sts, dataRoleArn: "arn:aws:iam::1:role/data" });
   await assert.rejects(p.apply(deployment(ID), version(localSnapshot("a", "1"))), /litestream start failed/);
   assert.equal(await store.get(ID), null, "pointer cleared");
@@ -873,7 +798,7 @@ test("app data: destroy tears down the runtime but preserves durable data — ar
     ]),
   );
   const { sts } = fakeSts();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3, sts, dataRoleArn: "arn:aws:iam::1:role/data" });
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -888,7 +813,7 @@ test("litestream: apply stages prefix-scoped creds + config, restores before the
   const { fetchImpl, execs, writes } = fakeDaemon();
   const { s3 } = fakeS3();
   const { sts, assumes } = fakeSts();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3, sts, dataRoleArn: "arn:aws:iam::1:role/data" });
   await p.apply(deployment(ID), version(localSnapshot("a", "1")));
 
@@ -916,7 +841,7 @@ test("litestream: a warm reach with stale creds re-mints and bounces litestream"
   const { fetchImpl, execs } = fakeDaemon();
   const { s3 } = fakeS3();
   const { sts, assumes } = fakeSts();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3, sts, dataRoleArn: "arn:aws:iam::1:role/data" });
   const d = deployment(ID);
   await p.apply(d, version(localSnapshot("a", "1")));
@@ -939,7 +864,7 @@ test("litestream: the tar snapshot excludes app.db so the replica owns the datab
   });
   const { s3 } = fakeS3();
   const { sts } = fakeSts();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3, sts, dataRoleArn: "arn:aws:iam::1:role/data" });
   vms.set("mvm-old", { state: "RUNNING", endpoint: "mvm-old.lambda-microvm.us-west-2.on.aws" });
   await store.put(ID, {
@@ -962,7 +887,7 @@ test("litestream: hydrate never extracts a legacy tar'd app.db — a stale db wo
   const { fetchImpl, execs } = fakeDaemon();
   const { s3 } = fakeS3(new Map([[`deploy-data/${ID}.tar`, Buffer.from("LEGACY-TAR-WITH-DB")]]));
   const { sts } = fakeSts();
-  const p = provider(api, fetchImpl, createMemoryMap<StoredDeployBody>(), {
+  const p = provider(api, fetchImpl, testMap<StoredDeployBody>(), {
     dataBucket: "bkt",
     s3,
     sts,
@@ -985,7 +910,7 @@ test("litestream: a failed restore aborts materialize instead of starting the ap
   const { fetchImpl } = fakeDaemon({ execCode: (cmd) => (cmd.includes("litestream restore") ? 21 : 0) });
   const { s3 } = fakeS3();
   const { sts } = fakeSts();
-  const p = provider(api, fetchImpl, createMemoryMap<StoredDeployBody>(), {
+  const p = provider(api, fetchImpl, testMap<StoredDeployBody>(), {
     dataBucket: "bkt",
     s3,
     sts,
@@ -1002,7 +927,7 @@ test("litestream: a reused body on a binary-less image is marked for rotation, n
   const { fetchImpl } = fakeDaemon({ execCode: (cmd) => (cmd.includes("command -v litestream") ? 24 : 0) });
   const { s3 } = fakeS3();
   const { sts } = fakeSts();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3, sts, dataRoleArn: "arn:aws:iam::1:role/data" });
   vms.set("mvm-live", { state: "RUNNING", endpoint: "mvm-live.lambda-microvm.us-west-2.on.aws" });
   await store.put(ID, {
@@ -1024,7 +949,7 @@ test("litestream: a reused body's failed refresh (non-24) defers rotation with a
   const { fetchImpl } = fakeDaemon({ execCode: (cmd) => (cmd.includes("litestream replicate") ? 22 : 0) });
   const { s3 } = fakeS3();
   const { sts } = fakeSts();
-  const store = createMemoryMap<StoredDeployBody>();
+  const store = testMap<StoredDeployBody>();
   const p = provider(api, fetchImpl, store, { dataBucket: "bkt", s3, sts, dataRoleArn: "arn:aws:iam::1:role/data" });
   vms.set("mvm-live", { state: "RUNNING", endpoint: "mvm-live.lambda-microvm.us-west-2.on.aws" });
   await store.put(ID, {
@@ -1053,7 +978,7 @@ test("app data: $DATA_DIR is only advertised to the app when persistence is actu
 
   const on = fakeDaemon();
   const { s3 } = fakeS3();
-  await provider(api, on.fetchImpl, createMemoryMap<StoredDeployBody>(), { dataBucket: "bkt", s3 }).apply(
+  await provider(api, on.fetchImpl, testMap<StoredDeployBody>(), { dataBucket: "bkt", s3 }).apply(
     deployment(ID),
     version(localSnapshot("a", "1")),
   );
@@ -1077,7 +1002,70 @@ test("profile: advertises the durable dataDir only when persistence is wired", (
   const { s3 } = fakeS3();
   assert.equal(provider(api, fetchImpl).profile.dataDir, undefined, "no bucket → no durable-data contract");
   assert.equal(
-    provider(api, fetchImpl, createMemoryMap<StoredDeployBody>(), { dataBucket: "bkt", s3 }).profile.dataDir,
+    provider(api, fetchImpl, testMap<StoredDeployBody>(), { dataBucket: "bkt", s3 }).profile.dataDir,
     "/data",
   );
+});
+
+test("liveEdit: writes changed files into the running app, removes deleted ones, and restarts only when asked", async () => {
+  const { api, counts } = fakeApi();
+  const { fetchImpl, execs, writes } = fakeDaemon();
+  const p = provider(api, fetchImpl);
+  const d = deployment(ID);
+  await p.apply(d, version(localSnapshot("src/App.jsx", "v1")));
+  const startsBefore = execs.filter((c) => c.includes("setsid")).length;
+
+  const edited = await p.liveEdit!(d, version("/unused", { entrypoint: "npm run dev" }), {
+    files: [{ path: "src/App.jsx", data: Buffer.from("v2") }],
+    deletedPaths: ["old.css"],
+    restart: false,
+  });
+  assert.equal(edited, true);
+  assert.equal(Buffer.from(writes.findLast((w) => w.path === "/app/src/App.jsx")!.b64, "base64").toString(), "v2");
+  assert.ok(
+    execs.some((c) => c.startsWith("rm -f") && c.includes("'/app/old.css'")),
+    "deleted file removed",
+  );
+  assert.equal(execs.filter((c) => c.includes("setsid")).length, startsBefore, "no restart without one asked for");
+
+  await p.liveEdit!(d, version("/unused", { entrypoint: "npm run dev" }), {
+    files: [],
+    deletedPaths: [],
+    restart: true,
+  });
+  assert.ok(
+    execs.some((c) => c.includes("setsid") && c.includes("npm run dev")),
+    "the app restarts with the given entrypoint",
+  );
+  assert.equal(counts.run, 1, "edits reuse the running microVM");
+});
+
+test("liveEdit: reports false when no microVM is running the app", async () => {
+  const { api } = fakeApi();
+  const { fetchImpl } = fakeDaemon();
+  const edited = await provider(api, fetchImpl).liveEdit!(deployment(ID), version("/unused"), {
+    files: [{ path: "a.js", data: Buffer.from("x") }],
+    deletedPaths: [],
+    restart: false,
+  });
+  assert.equal(edited, false);
+});
+
+test("resolveEndpoint: a dead body never drops a pointer that a rotation already replaced", async () => {
+  const { api, vms } = fakeApi();
+  const { fetchImpl } = fakeDaemon();
+  const store = testMap<StoredDeployBody>();
+  const p = provider(api, fetchImpl, store);
+  const d = deployment(ID);
+  await p.apply(d, version(localSnapshot("a", "1")));
+  const old = (await store.get(ID))!;
+  const describe = api.tryGetMicrovm.bind(api);
+  api.tryGetMicrovm = async (id) => {
+    await store.put(ID, { ...old, microvmId: "mvm-replacement" });
+    vms.get(old.microvmId)!.state = "TERMINATED";
+    return describe(id);
+  };
+
+  assert.equal(await p.resolveEndpoint!(d, version("/unused")), null);
+  assert.equal((await store.get(ID))?.microvmId, "mvm-replacement");
 });

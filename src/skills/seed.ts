@@ -1,9 +1,15 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import type { ScopeId } from "../types.ts";
-import { createKeyedQueue } from "../util/async.ts";
 import { parseSeedSkillFrontmatter } from "./frontmatter.ts";
-import { safeSkillFilePath, type Skill, type SkillFile, type SkillManifest, type SkillStore } from "./skill-store.ts";
+import {
+  foreignSkillCollision,
+  safeSkillFilePath,
+  type Skill,
+  type SkillFile,
+  type SkillManifest,
+  type SkillStore,
+} from "./skill-store.ts";
 
 export interface SeedInstallResult {
   installed: string[];
@@ -72,39 +78,37 @@ export function parseSeedSkill(raw: string): SkillManifest {
 
 export type UpsertOutcome = "installed" | "updated" | "skipped" | "foreign";
 
-export function foreignSkillCollision(
-  all: Skill[],
-  scopeId: ScopeId,
-  name: string,
-  createdBy: string,
-): Skill | undefined {
-  return all.find(
-    (s) => s.scopeId === scopeId && s.manifest.name === name && s.createdBy !== createdBy && s.status !== "archived",
-  );
-}
-
-const upsertQueue = createKeyedQueue<string>();
-
 export function upsertSeedSkill(
   skills: SkillStore,
-  input: { scopeId: ScopeId; manifest: SkillManifest; createdBy: string; reviewer: string; pack?: Skill["pack"] },
+  input: {
+    scopeId: ScopeId;
+    manifest: SkillManifest;
+    createdBy: string;
+    reviewer: string;
+    pack?: Skill["pack"];
+    respectArchived?: boolean;
+  },
 ): Promise<UpsertOutcome> {
-  const run = () => upsertSeedSkillUnsafe(skills, input);
-  return upsertQueue(`${input.scopeId}\0${input.manifest.name}`, () =>
-    skills.withNameLock ? skills.withNameLock(input.scopeId, input.manifest.name, run) : run(),
-  );
+  return skills.withNameLock(input.scopeId, input.manifest.name, () => upsertSeedSkillUnsafe(skills, input));
 }
 
 async function upsertSeedSkillUnsafe(
   skills: SkillStore,
-  input: { scopeId: ScopeId; manifest: SkillManifest; createdBy: string; reviewer: string; pack?: Skill["pack"] },
+  input: {
+    scopeId: ScopeId;
+    manifest: SkillManifest;
+    createdBy: string;
+    reviewer: string;
+    pack?: Skill["pack"];
+    respectArchived?: boolean;
+  },
 ): Promise<UpsertOutcome> {
   const { scopeId, manifest, createdBy, reviewer, pack } = input;
   const all = await skills.list();
-  const existing = all.find(
-    (s) => s.scopeId === scopeId && s.manifest.name === manifest.name && s.createdBy === createdBy,
-  );
-  if (!existing && foreignSkillCollision(all, scopeId, manifest.name, createdBy)) return "foreign";
+  const isOwn = (s: Skill) => (pack ? s.pack?.packId === pack.packId : s.createdBy === createdBy);
+  const existing = all.find((s) => s.scopeId === scopeId && s.manifest.name === manifest.name && isOwn(s));
+  if (!existing && foreignSkillCollision(all, scopeId, manifest.name, isOwn)) return "foreign";
+  if (existing?.status === "archived" && input.respectArchived) return "skipped";
   if (existing) {
     const changed = !sameManifest(existing.manifest, manifest);
     if (!changed && existing.status === "published") return "skipped";
@@ -121,7 +125,7 @@ async function upsertSeedSkillUnsafe(
 
 export async function installSeedSkills(
   skills: SkillStore,
-  opts: { dir: string; scopeId: ScopeId; createdBy?: string; reviewer?: string },
+  opts: { dir: string; scopeId: ScopeId; createdBy?: string; reviewer?: string; respectArchived?: boolean },
 ): Promise<SeedInstallResult> {
   if (!existsSync(opts.dir)) return { installed: [], updated: [], skipped: [] };
   const createdBy = opts.createdBy ?? "system:skills-seed";
@@ -134,7 +138,13 @@ export async function installSeedSkills(
     if (!existsSync(skillPath) || !statSync(skillPath).isFile()) continue;
     const manifest = parseSeedSkill(readFileSync(skillPath, "utf8"));
     manifest.files = readSkillFiles(skillDir);
-    const outcome = await upsertSeedSkill(skills, { scopeId: opts.scopeId, manifest, createdBy, reviewer });
+    const outcome = await upsertSeedSkill(skills, {
+      scopeId: opts.scopeId,
+      manifest,
+      createdBy,
+      reviewer,
+      ...(opts.respectArchived ? { respectArchived: true } : {}),
+    });
     result[outcome === "foreign" ? "skipped" : outcome].push(manifest.name);
   }
 

@@ -10,22 +10,31 @@ import type { Grant, Permission, ScopeId } from "../types.ts";
 import { isManageableCreationScope, parseScopeId, scopeId } from "../types.ts";
 import type { AclStore } from "../acl/acl-store.ts";
 import { deployRef, encodeRef } from "../acl/resource-ref.ts";
-import { normalizeRelPath } from "./deploy-fs.ts";
+import { bytes, normalizeRelPath } from "./deploy-fs.ts";
 import { samePerson } from "../directory/person.ts";
-import type { AuditLog } from "../audit/audit-log.ts";
+import { personOrOwningBot, type CapabilityClaims } from "../auth/capability-token.ts";
+import { CONNECTOR_HOSTS } from "../connectors/oauth.ts";
+import { recordAuditInBinding, type AuditEvent, type AuditLog } from "../audit/audit-log.ts";
 import {
+  appUrlOf,
   currentVersionOf,
   deployCurrentGitRef,
   type DeployStore,
   type Deployment,
   type DeployEndpoint,
+  type DeploymentDraft,
   type DeploymentVersion,
 } from "./deploy-store.ts";
 import type { DeployProfile, DeployProvider } from "./deploy-provider.ts";
-import { createNoopLeaderLease, type LeaderLease } from "../persistence/leader-lease.ts";
-import { createNoopAdvisoryLock, type AdvisoryLock } from "../persistence/advisory-lock.ts";
+import type { LeaderLease } from "../persistence/leader-lease.ts";
+import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import { createKeyedQueue } from "../util/async.ts";
 import { errMessage, reportFailure, swallow } from "../util/errors.ts";
+import { uuidSchema } from "../util/ids.ts";
+import { claimThenBind } from "../tenants/claim.ts";
+import { assertAppLabelFits } from "../tenants/settings.ts";
+import { createLiveEdits, type LiveEditSaved } from "./live-edits.ts";
+import { ambientTenant, type Tenant } from "../tenants/context.ts";
 
 export interface DeployFile {
   path: string;
@@ -39,6 +48,7 @@ export interface RedeployInput {
   env?: Record<string, string>;
   stampEnv?: Record<string, string>;
   alwaysOn?: boolean;
+  actor?: string;
 }
 
 export interface DeployInput extends RedeployInput {
@@ -51,9 +61,35 @@ export interface DeployInput extends RedeployInput {
 export type Reach =
   { status: "ok"; id: string; endpoint: DeployEndpoint } | { status: "denied" } | { status: "not_found" };
 
+type PublishedDeployment = Deployment & { liveEdit?: LiveEditSaved };
+
+export interface AppSourceReader {
+  commit: string;
+  source(paths?: string[], commit?: string): Promise<DeploymentSource>;
+}
+
+export interface DeploymentSource {
+  commit: string;
+  tree: Array<{ path: string; sha: string; size: number }>;
+  files: Array<{ path: string; data: Uint8Array }>;
+}
+
+export interface SourceEdit {
+  files: DeployFile[];
+  deletedPaths: string[];
+}
+
+export interface SourceSaved {
+  saved: Array<{ path: string; sha: string }>;
+  deleted: string[];
+  version: number;
+  liveEdit?: LiveEditSaved;
+}
+
 export interface DeployOrUpdateInput {
   ownerScopeId: ScopeId;
   createdBy: string;
+  botActor?: boolean;
   name?: string;
   entrypoint?: string;
   files?: DeployFile[];
@@ -67,6 +103,11 @@ export interface DeployOrUpdateInput {
   embedAncestors?: string[];
 }
 
+export interface DeploymentActor {
+  createdBy: string;
+  botActor?: boolean;
+}
+
 export interface ReachOptions {
   bypassAcl?: boolean;
 }
@@ -74,34 +115,54 @@ export interface ReachOptions {
 export interface DeployService {
   readonly providerProfile: DeployProfile;
   deploy(input: DeployInput): Promise<Deployment>;
-  redeploy(id: string, input: RedeployInput): Promise<Deployment>;
+  redeploy(id: string, input: RedeployInput): Promise<PublishedDeployment>;
   getDeployment(idOrName: string): Promise<Deployment | null>;
+  appUrl?(d: Deployment): string | undefined;
   listDeployments(): Promise<Deployment[]>;
-  rollbackDeployment(id: string, version: number, options?: { alwaysOn?: boolean }): Promise<void>;
+  rollbackDeployment(id: string, version: number, options?: { alwaysOn?: boolean; actor?: string }): Promise<void>;
   archiveDeployment(id: string): Promise<void>;
   restoreDeployment(id: string, actorId?: string): Promise<Deployment>;
   renameDeployment(id: string, name: string): Promise<Deployment>;
   setDeploymentDisplayName(id: string, displayName: string): Promise<Deployment>;
   setDeploymentAlwaysOn(id: string, alwaysOn: boolean): Promise<Deployment>;
   setDeploymentEmbedAncestors(id: string, embedAncestors: string[]): Promise<Deployment>;
-  setDeploymentPublic(idOrName: string, isPublic: boolean, actor: { createdBy: string }): Promise<Deployment>;
+  setDeploymentPublic(idOrName: string, isPublic: boolean, actor: DeploymentActor): Promise<Deployment>;
+  setDeploymentConnectors(idOrName: string, connectors: string[], actor: { createdBy: string }): Promise<Deployment>;
 
-  keepAlwaysOnWarm(): Promise<number>;
+  maintainDeployments(): Promise<number>;
+  publishDueLiveEdits(): Promise<number>;
+  liveEditOf(idOrName: string): Promise<{ draft: DeploymentDraft | null } | null>;
   reachDeployment(idOrName: string, principalId: string, opts?: ReachOptions): Promise<Reach>;
-  /** Recent app output (entrypoint stdout+stderr) for a deployment, newest last; null when the provider keeps none. */
   deploymentLogs(idOrName: string, opts: { tailLines: number }): Promise<string | null>;
   gitRepoPath(idOrName: string): Promise<string | null>;
-  pushGit<T>(id: string, runReceivePack: () => Promise<{ result: T; ok: boolean }>): Promise<T>;
+  pushGit<T>(id: string, runReceivePack: () => Promise<{ result: T; ok: boolean }>, actor?: string): Promise<T>;
+  source(idOrName: string, paths?: string[], commit?: string): Promise<DeploymentSource | null>;
+  sourceReader(
+    idOrName: string,
+    caller: Pick<CapabilityClaims, "actorId" | "botActor">,
+    actingScopeId?: ScopeId,
+  ): Promise<AppSourceReader | null>;
+  editSource(
+    idOrName: string,
+    actor: string,
+    edit: (read: (paths: string[]) => Promise<DeploymentSource>) => Promise<SourceEdit>,
+  ): Promise<SourceSaved>;
   reapIdleDeployments(ttlMs: number, now?: number): Promise<number>;
-  deployOrUpdate(input: DeployOrUpdateInput): Promise<Deployment>;
+  deployOrUpdate(input: DeployOrUpdateInput): Promise<PublishedDeployment>;
   deploymentGrantees(idOrName: string): Promise<DeploymentGrantee[]>;
-  canManageDeployment(idOrName: string, callerId: string, actingScopeId?: ScopeId): Promise<boolean>;
+  canManageDeployment(
+    idOrName: string,
+    caller: Pick<CapabilityClaims, "actorId" | "botActor">,
+    actingScopeId?: ScopeId,
+  ): Promise<boolean>;
   shareDeployment(
     idOrName: string,
     grantee: ScopeId,
     permission: Permission | null,
-    actor: { createdBy: string },
+    actor: DeploymentActor,
+    opts?: { notify?: boolean },
   ): Promise<DeploymentGrantee[]>;
+  assertDeploymentOwner(d: Deployment, actor: DeploymentActor): Promise<void>;
   assertShareAllowed(ownerScopeId: ScopeId, grantee: ScopeId, permission: Permission | null): Promise<void>;
   transferDeploymentOwner(
     idOrName: string,
@@ -115,18 +176,33 @@ export interface DeploymentGrantee {
   permission: Permission;
 }
 
+const PUBLIC_LINKS_UNAVAILABLE =
+  "This instance serves apps at /d/<app>/ on its own domain, which always requires sign-in, so a public link would still ask visitors to sign in. Public links need an apps domain: set DEPLOY_APPS_DOMAIN to a domain with a wildcard DNS record routed to the portal, and AWS_DEPLOY_GATE_SECRET.";
+
+export type DeployAccessErrorCode =
+  "not_found" | "forbidden" | "external_sharing_disabled" | "public_links_unavailable" | "unknown_connector";
+
+export class DeployAccessError extends Error {
+  readonly code: DeployAccessErrorCode;
+  constructor(code: DeployAccessErrorCode, message: string) {
+    super(message);
+    this.name = "DeployAccessError";
+    this.code = code;
+  }
+}
+
 export interface DeployServiceDeps {
   deliveries?: DeliveryStore;
   deployAppsDomain?: string;
+  publicLinksAvailable?: boolean;
   publicWebUrl?: string;
   deployStore: DeployStore;
   provider: DeployProvider;
   deployDir: string;
   auditLog: AuditLog;
-  appPublished?: (principal: string, deploymentId: string, version: number) => Promise<void>;
   acl: AclStore;
-  leaderLease?: LeaderLease;
-  advisoryLock?: AdvisoryLock;
+  leaderLease: LeaderLease;
+  advisoryLock: AdvisoryLock;
   canReadScope?: (principalId: string, scopeId: ScopeId) => Promise<boolean>;
   canWriteScope?: (principalId: string, scopeId: ScopeId) => Promise<boolean>;
   canManageEmail?: (email: string) => Promise<boolean>;
@@ -136,15 +212,28 @@ export interface DeployServiceDeps {
 }
 
 const NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertAppSize(sizes: readonly number[], maxBytes: number | undefined): void {
+  if (!maxBytes) return;
+  const total = sizes.reduce((sum, n) => sum + n, 0);
+  if (total > maxBytes) {
+    throw new Error(
+      `the app is too large to publish: ${total} bytes, maximum ${maxBytes} bytes — publish fewer or smaller files`,
+    );
+  }
+}
+
+const fileSizes = (files: readonly DeployFile[] | undefined): number[] =>
+  (files ?? []).map((f) => (typeof f.data === "string" ? Buffer.byteLength(f.data) : f.data.byteLength));
 
 function validateName(name: string): void {
-  if (UUID_RE.test(name)) throw new Error(`invalid deployment name (looks like an id): ${name}`);
+  if (uuidSchema.safeParse(name).success) throw new Error(`invalid deployment name (looks like an id): ${name}`);
   if (!NAME_RE.test(name)) {
     throw new Error(
       `invalid deployment name "${name}": use 2-40 chars, lowercase letters/digits/hyphens, no leading/trailing hyphen`,
     );
   }
+  assertAppLabelFits(name);
 }
 
 const DISPLAY_NAME_MAX = 60;
@@ -164,8 +253,8 @@ function requiredEntrypoint(input: string | undefined, d: Deployment | null): st
 }
 
 export function createDeployService(deps: DeployServiceDeps): DeployService {
-  const leaderLease = deps.leaderLease ?? createNoopLeaderLease();
-  const advisoryLock = deps.advisoryLock ?? createNoopAdvisoryLock();
+  const leaderLease = deps.leaderLease;
+  const advisoryLock = deps.advisoryLock;
   const deployQueue = createKeyedQueue();
   const externalSharingAllowed = (ownerScopeId: ScopeId): Promise<boolean> =>
     deps.externalSharingAllowed?.(ownerScopeId) ?? Promise.resolve(false);
@@ -173,39 +262,48 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     const { kind, ref } = parseScopeId(grantee);
     if (permission === null || kind !== "personal" || !ref?.includes("@")) return;
     if ((await deps.canManageEmail?.(ref)) || (await externalSharingAllowed(ownerScopeId))) return;
-    throw new Error(EXTERNAL_APP_SHARING_OFF);
+    throw new DeployAccessError("external_sharing_disabled", EXTERNAL_APP_SHARING_OFF);
   }
+  const recordAudit = (e: AuditEvent): void => recordAuditInBinding(deps.auditLog, e);
+  async function withdrawLoanUnlessPublisher(d: Deployment, actor: string | undefined): Promise<void> {
+    if (!d.connectors || samePerson(actor, d.createdBy)) return;
+    await deps.deployStore.setConnectors(d.id, undefined);
+    recordAudit({
+      at: Date.now(),
+      principalId: actor ?? "unknown",
+      action: "deploy_connectors",
+      resource: deploymentRef(d.id),
+      scopeLabel: d.ownerScopeId,
+      detail: "withdrawn: someone other than the publisher changed the running version",
+    });
+  }
+
+  const eachRunning = (work: (d: Deployment) => Promise<void>) =>
+    claimThenBind(deps.deployStore.claimTenants, async () => {
+      for (const d of await deps.deployStore.list()) if (d.status === "running") await work(d);
+    });
   function withDeployLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
     return deployQueue(id, () => advisoryLock.withLock(`deploy:${id}`, fn));
   }
 
-  const applyVersion = async (
-    id: string,
-    version: DeploymentVersion,
-    fromVersion?: number,
-    alwaysOn?: boolean,
-  ): Promise<DeployEndpoint> => {
+  const withDeploymentEnv = async (d: Deployment, version: DeploymentVersion): Promise<DeploymentVersion> => {
+    const deploymentEnv = await deps.deploymentEnv?.(d);
+    return deploymentEnv && Object.keys(deploymentEnv).length
+      ? { ...version, env: { ...version.env, ...deploymentEnv } }
+      : version;
+  };
+
+  const applyVersion = async (id: string, version: DeploymentVersion, alwaysOn?: boolean): Promise<DeployEndpoint> => {
     const stored = (await deps.deployStore.get(id))!;
     const d = alwaysOn === undefined ? stored : { ...stored, alwaysOn };
-    const deploymentEnv = await deps.deploymentEnv?.(d);
-    if (deploymentEnv && Object.keys(deploymentEnv).length)
-      version = { ...version, env: { ...version.env, ...deploymentEnv } };
+    version = await withDeploymentEnv(d, version);
     let endpoint: DeployEndpoint;
     if (deps.provider.reconcile && version.commit) {
-      const diff = await deps.deployStore.diffVersions(id, fromVersion, version.version);
-      const allPaths = ((await deps.deployStore.treeOf(id, version.version)) ?? []).map((f) => f.path);
-      const gitBundle = await deps.deployStore.bundleOf(id, version.version);
-      endpoint = await deps.provider.reconcile(d, version, {
-        ...(gitBundle ? { gitBundle } : {}),
-        changedPaths: diff ? [...diff.added, ...diff.modified].map((f) => f.path) : allPaths,
-        deletedPaths: diff?.deleted.map((f) => f.path) ?? [],
-        allPaths,
-      });
+      endpoint = await deps.provider.reconcile(d, version, await deps.deployStore.bundleOf(id, version.commit));
     } else {
       let materialized = version;
       if (version.commit) {
-        const files = await deps.deployStore.filesOf(id, version.version);
-        if (files == null) throw new Error(`cannot materialize deployment ${id} version ${version.version}`);
+        const files = await deps.deployStore.filesOf(id, version.commit);
         materialized = { ...version, snapshotDir: await snapshotFiles(deps.deployDir, files) };
       }
       endpoint = await deps.provider.apply(d, materialized);
@@ -217,14 +315,81 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     return endpoint;
   };
 
-  const markVersionRunning = async (id: string, version: number, endpoint: DeployEndpoint): Promise<void> => {
+  const markVersionRunning = async (
+    id: string,
+    version: number,
+    endpoint: DeployEndpoint,
+    placedCommit?: string,
+  ): Promise<void> => {
     await deps.deployStore.setEndpoint(id, endpoint);
     await deps.deployStore.setStatus(id, "running");
-    await deps.deployStore.setAppliedVersion(id, version);
+    await deps.deployStore.setAppliedVersion(id, version, placedCommit);
   };
 
-  const liveEndpoint = async (d: Deployment): Promise<DeployEndpoint> => {
-    if (!deps.provider.resolveEndpoint || d.endpoint == null) return d.endpoint!;
+  const liveEdits = createLiveEdits({
+    deployStore: deps.deployStore,
+    provider: deps.provider,
+    recordAudit,
+    leaderLease,
+    withDeployLock,
+    applyVersion: (id, version) => applyVersion(id, version),
+    markVersionRunning,
+    withDeploymentEnv,
+  });
+
+  const publishCommit = async (
+    before: Deployment,
+    commit: string,
+    audit: { principalId: string; action: "deploy_git_push" | "deploy_version" },
+  ): Promise<DeploymentVersion | null> => {
+    const v = await deps.deployStore.addVersionFromCommit(before.id, commit);
+    if (!v) return null;
+    await deps.deployStore.deleteDraft(before.id);
+    const endpoint = await applyVersion(before.id, v);
+    await markVersionRunning(before.id, v.version, endpoint);
+    recordAudit({
+      at: Date.now(),
+      ...audit,
+      resource: `${before.id}@v${v.version}`,
+      scopeLabel: before.ownerScopeId,
+    });
+    return v;
+  };
+
+  const getDeployment = async (idOrName: string) =>
+    (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
+
+  async function sourceReaderOf(d: Deployment): Promise<AppSourceReader | null> {
+    const head = await liveEdits.savedHeadOf(d);
+    if (!head) return null;
+    const trees = new Map<string, Promise<DeploymentSource["tree"]>>();
+    return {
+      commit: head.commit,
+      async source(paths, commit = head.commit) {
+        const tree = trees.get(commit) ?? deps.deployStore.commitTreeOf(d.id, commit);
+        trees.set(commit, tree);
+        return sourceOf(d.id, { commit, tree: await tree }, paths);
+      },
+    };
+  }
+
+  const sourceOf = async (
+    id: string,
+    saved: Pick<DeploymentSource, "commit" | "tree">,
+    paths: string[] = [],
+  ): Promise<DeploymentSource> => ({
+    commit: saved.commit,
+    tree: saved.tree.map(({ path, sha, size }) => ({ path, sha, size })),
+    files: (
+      await deps.deployStore.filesIn(
+        id,
+        saved.tree.filter((f) => paths.includes(f.path)),
+      )
+    ).map((f) => ({ path: f.path, data: bytes(f.data) })),
+  });
+
+  const liveEndpoint = async (d: Deployment): Promise<DeployEndpoint | null> => {
+    if (!deps.provider.resolveEndpoint || d.endpoint == null) return d.endpoint;
     const version = currentVersionOf(d);
     if (!version) return d.endpoint;
     const resolved = await deps.provider.resolveEndpoint(d, version);
@@ -233,21 +398,36 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       return resolved;
     }
     return withDeployLock(d.id, async () => {
-      const cur = (await deps.deployStore.get(d.id)) ?? d;
+      const cur = await deps.deployStore.get(d.id);
+      if (cur?.status !== "running") return null;
       const v = currentVersionOf(cur) ?? version;
       const again = await deps.provider.resolveEndpoint!(cur, v);
       if (again) {
         if (!endpointsEqual(again, cur.endpoint)) await deps.deployStore.setEndpoint(cur.id, again);
         return again;
       }
-      const fresh = await applyVersion(cur.id, v, cur.appliedVersion ?? cur.currentVersion);
-      await markVersionRunning(cur.id, v.version, fresh);
+      const placed = (await liveEdits.runningVersion(cur)) ?? v;
+      const fresh = await applyVersion(cur.id, placed);
+      await markVersionRunning(cur.id, v.version, fresh, placed.commit);
       return fresh;
     });
   };
 
+  const rotateDeployment = (id: string): Promise<void> =>
+    withDeployLock(id, async () => {
+      const cur = await deps.deployStore.get(id);
+      if (!cur || cur.status !== "running" || !(await deps.provider.rotationDue?.(cur))) return;
+      const v = currentVersionOf(cur);
+      if (!v) return;
+      const placed = (await liveEdits.runningVersion(cur)) ?? v;
+      const endpoint = await applyVersion(cur.id, placed);
+      await markVersionRunning(cur.id, v.version, endpoint, placed.commit);
+      await deps.provider.park?.(cur).catch((e) => swallow("deploy: park rotated app", e));
+    });
+
   const deploymentRef = (id: string): string => encodeRef(deployRef(id));
-  const grantsOn = (d: Deployment): Promise<Grant[]> => deps.acl.grantsFor(d.ownerScopeId, deploymentRef(d.id));
+  const grantsOn = (tenant: Tenant, d: Deployment): Promise<Grant[]> =>
+    deps.acl.grantsFor(tenant, d.ownerScopeId, deploymentRef(d.id));
 
   async function reachAllowed(d: Deployment, principalId: string): Promise<boolean> {
     if (!principalId) return false;
@@ -257,7 +437,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       return kind === "org" || (kind === "personal" && samePerson(ref, principalId));
     };
     if (await reaches(d.ownerScopeId)) return true;
-    for (const g of await grantsOn(d)) {
+    for (const g of await grantsOn(ambientTenant(), d)) {
       if ((g.permission === "read" || g.permission === "write") && (await reaches(g.granteeScopeId))) return true;
     }
     return false;
@@ -282,19 +462,20 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
 
   async function canManage(
     d: Deployment,
-    _ownerScopeId: ScopeId,
-    callerId: string,
+    caller: Pick<CapabilityClaims, "actorId" | "botActor">,
     actingScopeId?: ScopeId,
   ): Promise<boolean> {
-    if (await managesHome(d, callerId, actingScopeId)) return true;
-    for (const grant of await grantsOn(d)) {
+    if (!(await personOrOwningBot(caller, async () => samePerson(d.createdBy, caller.actorId)))) return false;
+    if (await managesHome(d, caller.actorId, actingScopeId)) return true;
+    for (const grant of await grantsOn(ambientTenant(), d)) {
       if (grant.permission !== "write") continue;
-      if (await canWriteScope(callerId, grant.granteeScopeId, actingScopeId)) return true;
+      if (await canWriteScope(caller.actorId, grant.granteeScopeId, actingScopeId)) return true;
     }
     return false;
   }
 
   return {
+    appUrl: (d) => appUrlOf(d, { sharedWebUrl: deps.publicWebUrl, appsDomain: deps.deployAppsDomain }),
     providerProfile: deps.provider.profile,
     assertShareAllowed,
 
@@ -303,12 +484,14 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         validateName(input.name);
         if (await deps.deployStore.getByName(input.name)) throw new Error(`deployment name taken: ${input.name}`);
       }
+      const id = randomUUID();
+      if (input.name === undefined) assertAppLabelFits(id);
+      assertAppSize(fileSizes(input.files), deps.provider.profile.maxAppBytes);
       const snapshotDir = await snapshotFiles(deps.deployDir, input.files);
       const homeDir = input.homeFiles?.length ? await snapshotFiles(deps.deployDir, input.homeFiles) : undefined;
       const env = input.stampEnv ? { ...input.env, ...input.stampEnv } : input.env;
-      const id = randomUUID();
       if (input.createdInScope && parseScopeId(input.createdInScope).kind === "channel") {
-        await deps.acl.grant({
+        await deps.acl.grant(ambientTenant(), {
           ownerScopeId: input.ownerScopeId,
           ref: deploymentRef(id),
           granteeScopeId: input.createdInScope,
@@ -331,8 +514,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       });
       const endpoint = await applyVersion(d.id, d.versions[0]!);
       await markVersionRunning(d.id, d.versions[0]!.version, endpoint);
-      void deps.appPublished?.(input.createdBy, d.id, d.versions[0]!.version).catch(() => {});
-      deps.auditLog.record({
+      recordAudit({
         at: Date.now(),
         principalId: input.createdBy,
         action: "deploy",
@@ -346,12 +528,25 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       return withDeployLock(id, async () => {
         const before = await deps.deployStore.get(id);
         if (!before) throw new Error(`unknown deployment: ${id}`);
+        await withdrawLoanUnlessPublisher(before, input.actor);
         const current = currentVersionOf(before);
+        assertAppSize(fileSizes(input.files), deps.provider.profile.maxAppBytes);
+        const inherited = input.env ?? current?.env;
+        const env = input.stampEnv ? { ...inherited, ...input.stampEnv } : inherited;
+        if (
+          current &&
+          input.entrypoint === current.entrypoint &&
+          input.homeFiles === undefined &&
+          (input.alwaysOn === undefined || input.alwaysOn === !!before.alwaysOn) &&
+          envKey(env) === envKey(current.env)
+        ) {
+          const liveEdit = await liveEdits.save(before, input.actor ?? before.createdBy, { files: input.files });
+          if (liveEdit) return { ...(await deps.deployStore.get(id))!, liveEdit };
+        }
+        await deps.deployStore.deleteDraft(id);
         const snapshotDir = await snapshotFiles(deps.deployDir, input.files);
         let homeDir = input.homeFiles === undefined ? current?.homeDir : undefined;
         if (input.homeFiles?.length) homeDir = await snapshotFiles(deps.deployDir, input.homeFiles);
-        const inherited = input.env ?? current?.env;
-        const env = input.stampEnv ? { ...inherited, ...input.stampEnv } : inherited;
         const v = await deps.deployStore.addVersion(id, {
           entrypoint: input.entrypoint,
           snapshotDir,
@@ -359,10 +554,9 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
           ...(homeDir ? { homeDir } : {}),
           ...(env ? { env } : {}),
         });
-        const endpoint = await applyVersion(id, v, before.appliedVersion ?? before.currentVersion, input.alwaysOn);
+        const endpoint = await applyVersion(id, v, input.alwaysOn);
         await markVersionRunning(id, v.version, endpoint);
-        void deps.appPublished?.(before.createdBy, id, v.version).catch(() => {});
-        deps.auditLog.record({
+        recordAudit({
           at: Date.now(),
           principalId: before.createdBy,
           action: "deploy_version",
@@ -373,9 +567,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       });
     },
 
-    async getDeployment(idOrName) {
-      return (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
-    },
+    getDeployment,
 
     listDeployments() {
       return deps.deployStore.list();
@@ -384,13 +576,15 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     async rollbackDeployment(id, version, options) {
       return withDeployLock(id, async () => {
         const before = await deps.deployStore.get(id);
+        if (before) await withdrawLoanUnlessPublisher(before, options?.actor);
+        await deps.deployStore.deleteDraft(id);
         await deps.deployStore.setCurrentVersion(id, version);
         const v = await deps.deployStore.versionOf(id, version);
         const d = await deps.deployStore.get(id);
         if (!d || !v) return;
-        const endpoint = await applyVersion(id, v, before?.appliedVersion ?? before?.currentVersion, options?.alwaysOn);
+        const endpoint = await applyVersion(id, v, options?.alwaysOn);
         await markVersionRunning(id, v.version, endpoint);
-        deps.auditLog.record({
+        recordAudit({
           at: Date.now(),
           principalId: d.createdBy,
           action: "deploy_rollback",
@@ -419,8 +613,9 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         const version = currentVersionOf(d);
         if (!version) throw new Error(`no such version ${d.currentVersion}`);
         try {
-          const endpoint = await applyVersion(id, version, d.appliedVersion);
-          await markVersionRunning(id, version.version, endpoint);
+          const placed = (await liveEdits.runningVersion(d)) ?? version;
+          const endpoint = await applyVersion(id, placed);
+          await markVersionRunning(id, version.version, endpoint, placed.commit);
         } catch (error) {
           await deps.provider
             .destroy(d)
@@ -433,7 +628,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
             .catch((cleanupError) => swallow("deploy restore endpoint cleanup", cleanupError));
           throw error;
         }
-        deps.auditLog.record({
+        recordAudit({
           at: Date.now(),
           principalId: actorId ?? d.createdBy,
           action: "deploy_restore",
@@ -452,7 +647,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         const clash = await deps.deployStore.getByName(name);
         if (clash && clash.id !== id) throw new Error(`deployment name taken: ${name}`);
         await deps.deployStore.setName(id, name);
-        deps.auditLog.record({
+        recordAudit({
           at: Date.now(),
           principalId: d.createdBy,
           action: "deploy_rename",
@@ -469,7 +664,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         const d = await deps.deployStore.get(id);
         if (!d) throw new Error(`unknown deployment: ${id}`);
         await deps.deployStore.setDisplayName(id, displayName || undefined);
-        deps.auditLog.record({
+        recordAudit({
           at: Date.now(),
           principalId: d.createdBy,
           action: "deploy_display_name",
@@ -486,7 +681,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         if (!d) throw new Error(`unknown deployment: ${id}`);
         if (d.status === "running" && Boolean(d.alwaysOn) !== alwaysOn) await deps.provider.setAlwaysOn?.(d, alwaysOn);
         await deps.deployStore.setAlwaysOn(id, alwaysOn);
-        deps.auditLog.record({
+        recordAudit({
           at: Date.now(),
           principalId: d.createdBy,
           action: "deploy_always_on",
@@ -504,7 +699,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         const d = await deps.deployStore.get(id);
         if (!d) throw new Error(`unknown deployment: ${id}`);
         await deps.deployStore.setEmbedAncestors(id, ancestors);
-        deps.auditLog.record({
+        recordAudit({
           at: Date.now(),
           principalId: d.createdBy,
           action: "deploy_embed_ancestors",
@@ -515,15 +710,47 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       });
     },
 
+    async setDeploymentConnectors(idOrName, connectors, actor) {
+      const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
+      if (!d) throw new DeployAccessError("not_found", `no such app: ${idOrName}`);
+      if (!samePerson(d.createdBy, actor.createdBy))
+        throw new DeployAccessError(
+          "forbidden",
+          `only the person who published "${d.name ?? d.id}" can lend it their connectors`,
+        );
+      const hosts = [...new Set(connectors.map((host) => host.toLowerCase()))].sort();
+      const unknown = hosts.filter((host) => !CONNECTOR_HOSTS.includes(host));
+      if (unknown.length)
+        throw new DeployAccessError("unknown_connector", `not a connected-app host: ${unknown.join(", ")}`);
+      if (hosts.length && d.public)
+        throw new DeployAccessError("forbidden", "a public app cannot borrow connectors; make it restricted first");
+      await deps.deployStore.setConnectors(d.id, hosts.length ? hosts : undefined);
+      recordAudit({
+        at: Date.now(),
+        principalId: actor.createdBy,
+        action: "deploy_connectors",
+        resource: deploymentRef(d.id),
+        scopeLabel: d.ownerScopeId,
+        detail: hosts.join(",") || "(none)",
+      });
+      return (await deps.deployStore.get(d.id))!;
+    },
+
     async setDeploymentPublic(idOrName, isPublic, actor) {
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
-      if (!d) throw new Error(`no such app: ${idOrName}`);
-      if (d.ownerScopeId !== scopeId("personal", actor.createdBy)) {
-        throw new Error(`only the owner can change who can reach "${d.name ?? d.id}"`);
-      }
-      if (isPublic && !(await externalSharingAllowed(d.ownerScopeId))) throw new Error(EXTERNAL_APP_SHARING_OFF);
+      if (!d) throw new DeployAccessError("not_found", `no such app: ${idOrName}`);
+      await this.assertDeploymentOwner(d, actor);
+      if (isPublic && !(await externalSharingAllowed(d.ownerScopeId)))
+        throw new DeployAccessError("external_sharing_disabled", EXTERNAL_APP_SHARING_OFF);
+      if (isPublic && deps.publicLinksAvailable === false)
+        throw new DeployAccessError("public_links_unavailable", PUBLIC_LINKS_UNAVAILABLE);
+      if (isPublic && d.connectors)
+        throw new DeployAccessError(
+          "forbidden",
+          "an app that borrows connectors cannot be public; withdraw them first",
+        );
       await deps.deployStore.setPublic(d.id, isPublic);
-      deps.auditLog.record({
+      recordAudit({
         at: Date.now(),
         principalId: actor.createdBy,
         action: isPublic ? "deploy_public_enable" : "deploy_public_disable",
@@ -533,23 +760,31 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       return (await deps.deployStore.get(d.id))!;
     },
 
-    async keepAlwaysOnWarm() {
+    async maintainDeployments() {
       const result = await leaderLease.hold("deployments:keep-warm", async () => {
-        let warmed = 0;
-        for (const d of await deps.deployStore.list()) {
-          if (!d.alwaysOn || d.status !== "running") continue;
+        let maintained = 0;
+        await eachRunning(async (listed) => {
           try {
-            const cur = await deps.deployStore.get(d.id);
-            if (!cur?.alwaysOn || cur.status !== "running") continue;
-            await liveEndpoint(cur);
-            warmed++;
+            const rotate = await deps.provider.rotationDue?.(listed);
+            const cur = rotate || listed.alwaysOn ? await deps.deployStore.get(listed.id) : null;
+            if (cur?.status !== "running") return;
+            if (rotate) await rotateDeployment(cur.id);
+            if (rotate || (cur.alwaysOn && (await liveEndpoint(cur)))) maintained++;
           } catch (e) {
-            console.error("%s", `[deploy] keep-warm failed for ${d.name ?? d.id}:`, errMessage(e));
+            console.error("%s", `[deploy] maintenance failed for ${listed.id}:`, errMessage(e));
           }
-        }
-        return warmed;
+        });
+        return maintained;
       });
       return result ?? 0;
+    },
+
+    publishDueLiveEdits: () => liveEdits.publishDue(),
+
+    async liveEditOf(idOrName) {
+      if (!deps.provider.liveEdit) return null;
+      const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
+      return d ? { draft: await deps.deployStore.draftOf(d.id) } : null;
     },
 
     async reachDeployment(idOrName, principalId, opts = {}): Promise<Reach> {
@@ -557,6 +792,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       if (!d || d.status !== "running" || d.endpoint == null) return { status: "not_found" };
       if (!opts.bypassAcl && !(await reachAllowed(d, principalId))) return { status: "denied" };
       const endpoint = await liveEndpoint(d);
+      if (!endpoint) return { status: "not_found" };
       await deps.deployStore.touch(d.id, Date.now()).catch((e) => swallow("deploy reach touch", e));
       return { status: "ok", id: d.id, endpoint };
     },
@@ -573,7 +809,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       return d ? await deps.deployStore.repoUrl(d.id) : null;
     },
 
-    async pushGit(id, runReceivePack) {
+    async pushGit(id, runReceivePack, actor) {
       return withDeployLock(id, async () => {
         const { result, ok } = await runReceivePack();
         if (!ok) return result;
@@ -584,21 +820,17 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
           ownerScopeId = before.ownerScopeId;
           const pushed = await deps.deployStore.refOf(id, deployCurrentGitRef);
           if (!pushed) return result;
-          const v = await deps.deployStore.addVersionFromCommit(id, pushed);
-          if (!v) return result;
-          const endpoint = await applyVersion(id, v, before.appliedVersion ?? before.currentVersion);
-          await markVersionRunning(id, v.version, endpoint);
-          void deps.appPublished?.(before.createdBy, id, v.version).catch(() => {});
-          deps.auditLog.record({
-            at: Date.now(),
-            principalId: before.createdBy,
-            action: "deploy_git_push",
-            resource: `${id}@v${v.version}`,
-            scopeLabel: before.ownerScopeId,
-          });
+          const tree = await deps.deployStore.commitTreeOf(id, pushed);
+          assertAppSize(
+            tree.map((f) => f.size),
+            deps.provider.profile.maxAppBytes,
+          );
+          await withdrawLoanUnlessPublisher(before, actor);
+          if (await liveEdits.save(before, actor ?? before.createdBy, { commit: pushed })) return result;
+          await publishCommit(before, pushed, { principalId: before.createdBy, action: "deploy_git_push" });
         } catch (e) {
           reportFailure("deploy: register pushed version", e, `deployment=${id}`);
-          deps.auditLog.record({
+          recordAudit({
             at: Date.now(),
             principalId: "system",
             action: "deploy_git_push_failed",
@@ -611,24 +843,64 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       });
     },
 
+    async source(idOrName, paths, commit) {
+      const d = await getDeployment(idOrName);
+      const reader = d ? await sourceReaderOf(d) : null;
+      return reader ? reader.source(paths, commit) : null;
+    },
+
+    async sourceReader(idOrName, caller, actingScopeId) {
+      const d = await getDeployment(idOrName);
+      return d && (await canManage(d, caller, actingScopeId)) ? sourceReaderOf(d) : null;
+    },
+
+    async editSource(idOrName, actor, edit) {
+      const found = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
+      if (!found) throw new Error(`no such app: ${idOrName}`);
+      return withDeployLock(found.id, async () => {
+        const before = await deps.deployStore.get(found.id);
+        const saved = before ? await liveEdits.savedOf(before) : null;
+        if (!before || !saved) throw new Error(`${idOrName} has no saved source; publish it again first`);
+        const wanted = await edit((paths) => sourceOf(before.id, saved, paths));
+        const written = wanted.files.map((f) => ({ path: normalizeRelPath(f.path), data: bytes(f.data) }));
+        const change = await liveEdits.changeOf(before.id, saved, {
+          written,
+          deletedPaths: wanted.deletedPaths.map(normalizeRelPath),
+        });
+        const done = { saved: change.changed, deleted: change.deletedPaths, version: before.currentVersion };
+        if (!change.changed.length && !change.deletedPaths.length) return done;
+        const touched = new Set([...change.deletedPaths, ...change.changed.map((f) => f.path)]);
+        assertAppSize(
+          [
+            ...saved.tree.filter((f) => !touched.has(f.path)).map((f) => f.size),
+            ...written.filter((f) => touched.has(f.path)).map((f) => f.data.byteLength),
+          ],
+          deps.provider.profile.maxAppBytes,
+        );
+        await withdrawLoanUnlessPublisher(before, actor);
+        const liveEdit = await liveEdits.save(before, actor, change);
+        if (liveEdit) return { ...done, liveEdit };
+        const commit = await change.next.commit();
+        const published = await publishCommit(before, commit, { principalId: actor, action: "deploy_version" });
+        return { ...done, version: published?.version ?? before.currentVersion };
+      });
+    },
+
     async reapIdleDeployments(ttlMs, now = Date.now()) {
       const result = await leaderLease.hold("deployments:reaper", async () => {
         if (deps.provider.profile.managedScaleToZero) return 0;
         let stopped = 0;
-        for (const d of await deps.deployStore.list()) {
-          if (d.status !== "running") continue;
-          if (d.alwaysOn) continue;
-          const last = d.lastAccessAt ?? d.versions[d.versions.length - 1]?.createdAt ?? 0;
-          if (now - last < ttlMs) continue;
-          await withDeployLock(d.id, async () => {
-            const cur = await deps.deployStore.get(d.id);
+        await eachRunning(async ({ id, alwaysOn, lastAccessAt, versions }) => {
+          if (alwaysOn || now - (lastAccessAt ?? versions.at(-1)?.createdAt ?? 0) < ttlMs) return;
+          await withDeployLock(id, async () => {
+            const cur = await deps.deployStore.get(id);
             if (!cur || cur.status !== "running" || cur.alwaysOn) return;
             await deps.provider.destroy(cur);
-            await deps.deployStore.setStatus(d.id, "stopped");
-            await deps.deployStore.setEndpoint(d.id, null);
+            await deps.deployStore.setStatus(id, "stopped");
+            await deps.deployStore.setEndpoint(id, null);
             stopped++;
           });
-        }
+        });
         return stopped;
       });
       return result ?? 0;
@@ -636,6 +908,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
 
     async deployOrUpdate(input) {
       const { ownerScopeId, createdBy } = input;
+      const caller = { actorId: createdBy, botActor: input.botActor };
       if (input.embedAncestors !== undefined && !parseEmbedAncestors(input.embedAncestors))
         throw new Error(`embedAncestors must be an ${EMBED_ANCESTORS_HINT}`);
 
@@ -644,45 +917,46 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         validateName(input.name);
         const existing = await deps.deployStore.getByName(input.renameFrom);
         if (!existing) throw new Error(`no deployment named: ${input.renameFrom}`);
-        if (!(await canManage(existing, ownerScopeId, createdBy, input.createdInScope)))
+        if (!(await canManage(existing, caller, input.createdInScope)))
           throw new Error(`not authorized to manage deployment: ${input.renameFrom}`);
         const clash = await deps.deployStore.getByName(input.name);
         if (clash && clash.id !== existing.id) throw new Error(`deployment name taken: ${input.name}`);
         await deps.deployStore.setName(existing.id, input.name);
-        deps.auditLog.record({
+        recordAudit({
           at: Date.now(),
           principalId: createdBy,
           action: "deploy_rename",
           resource: existing.id,
           scopeLabel: existing.ownerScopeId,
         });
+        let liveEdit: LiveEditSaved | undefined;
         if (input.files?.length) {
           const entrypoint = requiredEntrypoint(input.entrypoint, existing);
-          await this.redeploy(existing.id, {
+          ({ liveEdit } = await this.redeploy(existing.id, {
+            actor: createdBy,
             entrypoint,
             files: input.files,
             ...(input.alwaysOn !== undefined ? { alwaysOn: input.alwaysOn } : {}),
             ...(input.homeFiles ? { homeFiles: input.homeFiles } : {}),
             ...(input.env ? { env: input.env } : {}),
             ...(input.stampEnv ? { stampEnv: input.stampEnv } : {}),
-          });
+          }));
         } else if (input.alwaysOn !== undefined) await this.setDeploymentAlwaysOn(existing.id, input.alwaysOn);
         if (input.embedAncestors !== undefined)
           await this.setDeploymentEmbedAncestors(existing.id, input.embedAncestors);
-        return (await deps.deployStore.get(existing.id))!;
+        return { ...(await deps.deployStore.get(existing.id))!, ...(liveEdit ? { liveEdit } : {}) };
       }
 
       if (input.rollbackTo !== undefined) {
         if (input.name === undefined) throw new Error("rollback requires the deployment name");
         const existing = await deps.deployStore.getByName(input.name);
         if (!existing) throw new Error(`no deployment named: ${input.name}`);
-        if (!(await canManage(existing, ownerScopeId, createdBy, input.createdInScope)))
+        if (!(await canManage(existing, caller, input.createdInScope)))
           throw new Error(`not authorized to manage deployment: ${input.name}`);
-        await this.rollbackDeployment(
-          existing.id,
-          input.rollbackTo,
-          input.alwaysOn !== undefined ? { alwaysOn: input.alwaysOn } : undefined,
-        );
+        await this.rollbackDeployment(existing.id, input.rollbackTo, {
+          actor: createdBy,
+          ...(input.alwaysOn !== undefined ? { alwaysOn: input.alwaysOn } : {}),
+        });
         if (input.embedAncestors !== undefined)
           await this.setDeploymentEmbedAncestors(existing.id, input.embedAncestors);
         return (await deps.deployStore.get(existing.id))!;
@@ -691,14 +965,14 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       const files = input.files ?? [];
       const existing = input.name !== undefined ? await deps.deployStore.getByName(input.name) : null;
       if (existing) {
-        if (
-          existing.ownerScopeId !== ownerScopeId &&
-          !(await canManage(existing, ownerScopeId, createdBy, input.createdInScope))
-        ) {
+        if (existing.ownerScopeId !== ownerScopeId && !(await canManage(existing, caller, input.createdInScope))) {
           throw new Error(`deployment name taken: ${input.name}`);
         }
+        if (!(await personOrOwningBot(caller, async () => samePerson(existing.createdBy, caller.actorId))))
+          throw new Error(`not authorized to manage deployment: ${input.name}`);
         const entrypoint = requiredEntrypoint(input.entrypoint, existing);
-        await this.redeploy(existing.id, {
+        const { liveEdit } = await this.redeploy(existing.id, {
+          actor: createdBy,
           entrypoint,
           files,
           ...(input.alwaysOn !== undefined ? { alwaysOn: input.alwaysOn } : {}),
@@ -708,7 +982,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         });
         if (input.embedAncestors !== undefined)
           await this.setDeploymentEmbedAncestors(existing.id, input.embedAncestors);
-        return (await deps.deployStore.get(existing.id))!;
+        return { ...(await deps.deployStore.get(existing.id))!, ...(liveEdit ? { liveEdit } : {}) };
       }
       const d = await this.deploy({
         ownerScopeId,
@@ -726,30 +1000,38 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       return (await deps.deployStore.get(d.id))!;
     },
 
-    async canManageDeployment(idOrName, callerId, actingScopeId) {
-      const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
+    async assertDeploymentOwner(d, actor) {
+      const caller = { actorId: actor.createdBy, botActor: actor.botActor };
+      if (
+        d.ownerScopeId !== scopeId("personal", actor.createdBy) ||
+        !(await personOrOwningBot(caller, async () => samePerson(d.createdBy, actor.createdBy)))
+      )
+        throw new DeployAccessError("forbidden", `only the owner can change who can reach "${d.name ?? d.id}"`);
+    },
+
+    async canManageDeployment(idOrName, caller, actingScopeId) {
+      const d = await getDeployment(idOrName);
       if (!d) return false;
-      return canManage(d, scopeId("personal", callerId), callerId, actingScopeId);
+      return canManage(d, caller, actingScopeId);
     },
 
     async deploymentGrantees(idOrName) {
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
       if (!d) return [];
-      return (await grantsOn(d)).map((g) => ({ scope: g.granteeScopeId, permission: g.permission }));
+      return (await grantsOn(ambientTenant(), d)).map((g) => ({ scope: g.granteeScopeId, permission: g.permission }));
     },
 
-    async shareDeployment(idOrName, grantee, permission, actor) {
+    async shareDeployment(idOrName, grantee, permission, actor, opts) {
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
-      if (!d) throw new Error(`no such app: ${idOrName}`);
-      if (d.ownerScopeId !== scopeId("personal", actor.createdBy)) {
-        throw new Error(`only the owner can change who can reach "${d.name ?? d.id}"`);
-      }
+      if (!d) throw new DeployAccessError("not_found", `no such app: ${idOrName}`);
+      await this.assertDeploymentOwner(d, actor);
       grantee = await deploymentShareScope(grantee, permission, deps.canManageEmail);
       await assertShareAllowed(d.ownerScopeId, grantee, permission);
       const ref = deploymentRef(d.id);
-      await deps.acl.revoke(d.ownerScopeId, ref, grantee, actor.createdBy);
+      const tenant = ambientTenant();
+      await deps.acl.revoke(tenant, d.ownerScopeId, ref, grantee, actor.createdBy);
       if (permission === null) {
-        deps.auditLog.record({
+        deps.auditLog.record(tenant, {
           at: Date.now(),
           principalId: actor.createdBy,
           action: "deploy_unshare",
@@ -757,14 +1039,14 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
           scopeLabel: grantee,
         });
       } else {
-        await deps.acl.grant({
+        await deps.acl.grant(tenant, {
           ownerScopeId: d.ownerScopeId,
           ref,
           granteeScopeId: grantee,
           permission,
           grantedBy: actor.createdBy,
         });
-        deps.auditLog.record({
+        deps.auditLog.record(tenant, {
           at: Date.now(),
           principalId: actor.createdBy,
           action: "deploy_share",
@@ -772,33 +1054,35 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
           scopeLabel: grantee,
         });
       }
-      await notifyDeploymentShared(deps, d, grantee, permission, actor.createdBy);
-      return (await grantsOn(d)).map((g) => ({ scope: g.granteeScopeId, permission: g.permission }));
+      if (opts?.notify !== false) await notifyDeploymentShared(deps, d, grantee, permission, actor.createdBy);
+      return (await grantsOn(tenant, d)).map((g) => ({ scope: g.granteeScopeId, permission: g.permission }));
     },
 
     async transferDeploymentOwner(idOrName, toScope, actor) {
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
-      if (!d) throw new Error(`no such app: ${idOrName}`);
+      if (!d) throw new DeployAccessError("not_found", `no such app: ${idOrName}`);
       if (!(await managesHome(d, actor.callerId, actor.actingScopeId))) {
-        throw new Error(`only the owner can transfer "${d.name ?? d.id}"`);
+        throw new DeployAccessError("forbidden", `only the owner can transfer "${d.name ?? d.id}"`);
       }
       if (d.ownerScopeId === toScope) return d;
       const ref = deploymentRef(d.id);
       const fromScope = d.ownerScopeId;
-      const prior = await grantsOn(d);
+      const tenant = ambientTenant();
+      const prior = await grantsOn(tenant, d);
       const newOwnerId = parseScopeId(toScope).kind === "personal" ? parseScopeId(toScope).ref! : actor.callerId;
       const oldOwnerId = parseScopeId(fromScope).kind === "personal" ? parseScopeId(fromScope).ref! : actor.callerId;
       for (const g of prior) {
         if (g.granteeScopeId === toScope) continue;
-        await deps.acl.grant({ ...g, ownerScopeId: toScope, grantedBy: newOwnerId }, d.createdBy);
+        await deps.acl.grant(tenant, { ...g, ownerScopeId: toScope, grantedBy: newOwnerId }, d.createdBy);
       }
       await deps.acl.grant(
+        tenant,
         { ownerScopeId: toScope, ref, granteeScopeId: fromScope, permission: "write", grantedBy: newOwnerId },
         d.createdBy,
       );
       await deps.deployStore.setOwnerScope(d.id, toScope);
-      for (const g of prior) await deps.acl.revoke(fromScope, ref, g.granteeScopeId, oldOwnerId, d.createdBy);
-      deps.auditLog.record({
+      for (const g of prior) await deps.acl.revoke(tenant, fromScope, ref, g.granteeScopeId, oldOwnerId, d.createdBy);
+      deps.auditLog.record(tenant, {
         at: Date.now(),
         principalId: actor.callerId,
         action: "deploy_transfer",
@@ -808,6 +1092,10 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       return (await deps.deployStore.get(d.id))!;
     },
   };
+}
+
+function envKey(env: Record<string, string> | undefined): string {
+  return JSON.stringify(Object.entries(env ?? {}).sort(([a], [b]) => a.localeCompare(b)));
 }
 
 function endpointsEqual(a: DeployEndpoint, b: DeployEndpoint | null): boolean {

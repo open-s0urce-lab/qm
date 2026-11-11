@@ -1,32 +1,33 @@
 import "./support/auto-fake-sprites.ts";
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import * as mockHarness from "../src/harness/mock-harness.ts";
+import * as mockAgent from "./support/mock-agent.ts";
 import { testConfig } from "./support/test-config.ts";
 import type { TurnRequest } from "../src/types.ts";
-import type { HarnessTurnInput } from "../src/harness/harness.ts";
+import type { AgentTurnInput } from "../src/agent/agent.ts";
+import { settle } from "./support/settle.ts";
 
-let exercise: (turn: HarnessTurnInput) => Promise<void>;
-mock.module("../src/harness/mock-harness.ts", {
+let exercise: (turn: AgentTurnInput) => Promise<void>;
+mock.module("./support/mock-agent.ts", {
   namedExports: {
-    ...mockHarness,
-    createMockHarness: () => {
-      const harness = mockHarness.createMockHarness();
-      harness.turns.runTurn = async (turn) => {
+    ...mockAgent,
+    createMockAgent: () => {
+      const agent = mockAgent.createMockAgent();
+      agent.runTurn = async (turn) => {
         await exercise(turn);
         return { reply: "Done" };
       };
-      return harness;
+      return agent;
     },
   },
 });
-const { buildApp } = await import("../src/wiring.ts");
+const { buildApp } = await import("./support/build-app.ts");
 
 for (const scenario of [
   { name: "human DM", enabled: true },
   { name: "channel", enabled: false, conversation: { kind: "channel", channelRef: "C1" } },
   { name: "group DM", enabled: false, conversation: { kind: "group", channelRef: "G1", isMpim: true } },
-  { name: "automation", enabled: false, triggered: true },
+  { name: "automation", enabled: false, origin: { kind: "automation" } },
   { name: "bot", enabled: false, botActor: true },
 ] as const) {
   test(`queued ${scenario.name} closes acknowledgement at tool start=${scenario.enabled}`, async () => {
@@ -50,7 +51,7 @@ for (const scenario of [
     try {
       const request: TurnRequest = {
         surface: "slack",
-        liveActor: true,
+        origin: { kind: "human" },
         actor: { externalId: "U1" },
         ...scenario,
         conversation: {
@@ -75,7 +76,7 @@ for (const scenario of [
   });
 }
 
-for (const action of ["read", "react", "post"] as const) {
+for (const action of ["read", "react", "post", "delegated-read"] as const) {
   test(`surface ${action} defers early acknowledgement until the parsed action`, async () => {
     const built = buildApp(testConfig({ workers: 1 }));
     let release!: () => void;
@@ -91,7 +92,12 @@ for (const action of ["read", "react", "post"] as const) {
       turn.onDelta?.("Building the website now.");
       turn.onToolCallStart?.("slack");
       assert.equal((await built.deliveries.pending("slack")).length, 0);
-      await turn.emit({ type: "tool_call", payload: { tool: "slack", action }, scopeLabel: turn.scopeLabel });
+      await turn.emit({
+        kind: "ToolCall",
+        tool: "slack",
+        callId: `slack-${action}`,
+        body: { action: action === "delegated-read" ? "read" : action },
+      });
       started();
       await block;
     };
@@ -99,20 +105,23 @@ for (const action of ["read", "react", "post"] as const) {
     try {
       const queued = await built.app.turn({
         surface: "slack",
-        liveActor: true,
+        origin: { kind: "human" },
         actor: { externalId: "U1" },
         conversation: { kind: "dm", threadRef: `surface-${action}` },
         text: "Build a website",
+        ...(action === "delegated-read" ? { spawned: true, sessionSenderId: "child", delegatingRunId: "parent" } : {}),
         surfaceTools: true,
         addressed: true,
         deliveryTarget: "D1",
         async: true,
       });
       await ready;
+      const expected = action === "post" || action === "delegated-read" ? [] : ["Building the website now."];
+      await settle(async () => (await built.deliveries.pending("slack")).length >= expected.length);
       const deliveries = await built.deliveries.pending("slack");
       assert.deepEqual(
         deliveries.map((delivery) => delivery.text),
-        action === "post" ? [] : ["Building the website now."],
+        expected,
       );
       release();
       await built.runs.waitFor(queued.runId!, 5000);

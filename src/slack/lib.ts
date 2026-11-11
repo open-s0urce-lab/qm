@@ -1,10 +1,9 @@
-export { isBoundaryRefusal, refusalDelivery, postThenAckRunDelivery, refusalNote } from "./refusals.ts";
+export { refusalDelivery, postThenAckRunDelivery, refusalNote } from "./refusals.ts";
 export { inlineCode, clip, sleep } from "./util.ts";
 export { safeChunks } from "./safe-cut.ts";
 export {
   decodeSlackEntities,
   resolveMentionsInText,
-  stripMention,
   neutralizeMassMentions,
   neutralizeMentions,
   wireMentionKeys,
@@ -12,6 +11,8 @@ export {
   setMentionIndex,
   isReservedMentionName,
   slackSectionBlocks,
+  plainContext,
+  blocksWithContext,
 } from "./mrkdwn.ts";
 export {
   type ActorAssertion,
@@ -48,9 +49,6 @@ export {
   dedupeKey,
   createDeduper,
   dedupedRun,
-  isBareStop,
-  createInFlightThreadMap,
-  maybeInterceptStop,
 } from "./message-gating.ts";
 export {
   type SlackFile,
@@ -71,6 +69,8 @@ export {
   APPROVAL_ACTION_IDS,
   approvalCardDestination,
   approvalMessage,
+  approvalDecisionMessage,
+  type ApprovalDecisionRecord,
   type StoredApproval,
   recoveredApprovalContext,
   createApprovalRegistry,
@@ -98,7 +98,6 @@ export {
   buildContextWindow,
   type RecentMessage,
   MAX_RECENT_MESSAGES,
-  MAX_TOP_LEVEL_CONTEXT_AGE_S,
   recentWindow,
   resolveMentions,
   type ConversationView,
@@ -142,12 +141,7 @@ export {
 export {
   DEFAULT_ACK_REACTIONS,
   CURATED_ACK_EMOJI,
-  stripAckPrefix,
   createAckPresenter,
-  type RunTaskView,
-  renderTaskList,
-  type TaskListPresenter,
-  createTaskListPresenter,
   renderGoalNotice,
   type GoalNoticeView,
   type GoalNoticePresenter,

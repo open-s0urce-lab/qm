@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { renderGatewayContext } from "../src/core/gateway-context.ts";
-import { buildApp } from "../src/wiring.ts";
+import { renderGatewayContext } from "../src/core/orchestrator/prompt-blocks.ts";
+import { buildApp } from "./support/build-app.ts";
 import type { Config } from "../src/config.ts";
 import { scopeId } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
@@ -16,7 +16,7 @@ test("renders gateway + location + identifier lines", () => {
     details: { channel: "C0123", channel_name: "#eng-platform", thread_ts: "1718.0001" },
   });
   assert.match(out, /^## Where you are/);
-  assert.match(out, /over slack, in #eng-platform/);
+  assert.match(out, /^Slack, in #eng-platform\.$/m);
   assert.match(out, /- channel: C0123/);
   assert.match(out, /- channel_name: #eng-platform/);
   assert.match(out, /- thread_ts: 1718\.0001/);
@@ -24,17 +24,14 @@ test("renders gateway + location + identifier lines", () => {
 
 test("gateway only (no surface-provided context) still names the gateway", () => {
   const out = renderGatewayContext("slack");
-  assert.match(out, /over slack\./);
+  assert.match(out, /^Slack conversation\.$/m);
   assert.doesNotMatch(out, /Identifiers for this conversation/);
 });
 
 test("web gateway keeps scheduled deliveries in the web conversation by default", () => {
-  const out = renderGatewayContext("web");
-  assert.match(out, /over web\./);
-  assert.match(out, /no explicit destination posts back into this web conversation/);
-  assert.match(out, /Leave the destination unset by default/);
-  assert.doesNotMatch(out, /cannot receive future external notifications/);
-  assert.doesNotMatch(out, /use `recipient` for a Slack DM/);
+  const out = renderGatewayContext("web", undefined, "ada");
+  assert.match(out, /^Web DM with ada\.$/m);
+  assert.match(out, /post back here/);
 });
 
 test("surface-supplied instructions are appended verbatim (and alone are enough to render)", () => {
@@ -64,7 +61,7 @@ function freshApp() {
   return buildApp(config);
 }
 
-test("gateway context flows into the system prompt the harness sees", async () => {
+test("gateway context flows into the system prompt the agent sees", async () => {
   const { app } = freshApp();
   const res = await app.turn({
     surface: "slack",
@@ -75,7 +72,7 @@ test("gateway context flows into the system prompt the harness sees", async () =
   });
   assert.equal(res.status, "ok");
   assert.match(res.reply ?? "", /## Where you are/);
-  assert.match(res.reply ?? "", /over slack, in a direct message with the user/);
+  assert.match(res.reply ?? "", /^Slack DM with U1\.$/m);
   assert.match(res.reply ?? "", /- channel: D9/);
 });
 
@@ -88,8 +85,28 @@ test("no gateway context: prompt names the surface but adds no identifier lines"
     text: "!sysprompt",
   });
   assert.equal(res.status, "ok");
-  assert.match(res.reply ?? "", /over slack\./);
+  assert.match(res.reply ?? "", /^Slack DM with U2\.$/m);
   assert.doesNotMatch(res.reply ?? "", /Identifiers for this conversation/);
+});
+
+test("a DM names the person by the name stored at sign-in, then by email, never by the raw sign-in id", async () => {
+  const { app, users } = freshApp();
+  const dmWith = async (externalId: string) => {
+    const res = await app.turn({
+      surface: "web",
+      actor: { externalId },
+      conversation: { kind: "dm", threadRef: `web:${externalId}:t1` },
+      text: "!sysprompt",
+    });
+    assert.equal(res.status, "ok", JSON.stringify(res));
+    return res.reply ?? "";
+  };
+  await users.setDisplayName("oidc:issuer:ada", "Ada Founder");
+  const named = await dmWith("oidc:issuer:ada");
+  assert.match(named, /^Web DM with Ada Founder\.$/m);
+  assert.doesNotMatch(named, /oidc:issuer:ada\./);
+  assert.match(await dmWith("grace@example.com"), /^Web DM with grace@example\.com\.$/m);
+  assert.match(await dmWith("oidc:issuer:nobody"), /^Web DM with Unknown person\.$/m);
 });
 
 test("web prompt tells cron creators to use a real notification destination", async () => {
@@ -101,7 +118,7 @@ test("web prompt tells cron creators to use a real notification destination", as
     text: "!sysprompt",
   });
   assert.equal(res.status, "ok");
-  assert.match(res.reply ?? "", /posts back into this web conversation/);
+  assert.match(res.reply ?? "", /^Crons you create here post back here\.$/m);
   assert.doesNotMatch(res.reply ?? "", /cannot receive future external notifications/);
 });
 
@@ -112,12 +129,14 @@ test("triggered destination turns tell the agent to return the deliverable, not 
     actor: { externalId: "U1" },
     conversation: { kind: "dm", threadRef: "cron:c1:slot" },
     text: "!sysprompt",
-    triggered: true,
-    triggerDestination: {
-      type: "principal",
-      target: "U1",
-      audienceScopeId: scopeId("personal", "U1"),
-      onBehalfOf: "U1",
+    origin: {
+      kind: "automation",
+      destination: {
+        type: "principal",
+        target: "U1",
+        audienceScopeId: scopeId("personal", "U1"),
+        onBehalfOf: "U1",
+      },
     },
   });
   assert.equal(res.status, "ok");
@@ -128,7 +147,10 @@ test("triggered destination turns tell the agent to return the deliverable, not 
 
 test("a web turn's default delivery destination is its own web session", async () => {
   const { deliveryCandidatesFor } = await import("../src/core/orchestrator/turn-helpers.ts");
-  const delivery = deliveryCandidatesFor("web", "web:session-1", undefined, scopeId("personal", "a@example.com"));
+  const delivery = deliveryCandidatesFor(
+    { surface: "web", deliveryTarget: "web:session-1" },
+    scopeId("personal", "a@example.com"),
+  );
   const chosen = delivery.candidates.find((c) => c.key === delivery.defaultKey);
   assert.equal(chosen?.type, "web");
   assert.equal(chosen?.target, "web:session-1");

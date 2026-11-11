@@ -1,5 +1,6 @@
-import { errMessage, swallow } from "../util/errors.ts";
-import type { EgressPolicy, WorkspaceLayer } from "../types.ts";
+import { errMessage, swallow, swallowAs } from "../util/errors.ts";
+import type { EgressPolicy, ScopeId } from "../types.ts";
+import type { LoadSample } from "./load-probe.ts";
 
 export interface SandboxHandle {
   resourceId?: string;
@@ -69,6 +70,7 @@ export interface AgentComputerProfile {
   parksOnTeardown?: boolean;
   egressEnforcement?: EgressEnforcement;
   spec?: AgentComputerSpec;
+  sizesMemory?: boolean;
 }
 
 export function effectiveEgressEnforcement(
@@ -99,14 +101,8 @@ export interface ProvisionOptions {
   egress?: EgressPolicy;
   egressToken?: string;
   scratch?: { key: string };
-  routeScopeId?: string;
   onStatus?: (text: string) => void;
-}
-
-export interface ExecPressure {
-  ioFull10: number;
-  ioFull60: number;
-  load1: number;
+  memoryGb?: number;
 }
 
 export interface ExecResult {
@@ -114,7 +110,7 @@ export interface ExecResult {
   stderr: string;
   code: number;
   timedOut: boolean;
-  pressure?: ExecPressure;
+  load?: LoadSample;
 }
 
 export interface ExecOptions {
@@ -186,16 +182,7 @@ export interface ComputerStatus {
   provisioned?: boolean;
   guestResponsive: boolean;
   probeError?: string;
-  pressure?: ExecPressure;
-  resources?: ComputerResources;
-}
-
-interface ComputerResources {
-  cpuUsedPct: number;
-  memUsedMb: number;
-  memTotalMb: number;
-  diskUsedGb: number;
-  diskTotalGb: number;
+  load?: LoadSample;
 }
 
 export type ComputerVerdict = "ok" | "wedged" | "down";
@@ -218,7 +205,7 @@ export interface TeardownOptions {
 export interface Sandbox {
   readonly profile: AgentComputerProfile;
   profileFor?(scopeId: string, sandboxId?: string): Promise<AgentComputerProfile>;
-  provision(layers: WorkspaceLayer[], opts?: ProvisionOptions): Promise<SandboxHandle>;
+  provision(ownerScopeId: ScopeId, opts?: ProvisionOptions): Promise<SandboxHandle>;
   run(handle: SandboxHandle, command: string, opts?: ExecOptions): Promise<ExecResult>;
   readFile(handle: SandboxHandle, relPath: string): Promise<string | null>;
   writeFile(handle: SandboxHandle, relPath: string, data: string): Promise<void>;
@@ -244,10 +231,21 @@ export interface Sandbox {
   listProcesses?(handle: SandboxHandle): Promise<ProcessSession[]>;
   persistHomeSnapshot?(scopeId: string): Promise<void>;
   computerStatus?(scopeId: string): Promise<ComputerStatus>;
-  restartComputer?(scopeId: string): Promise<void>;
+  restartComputer?(scopeId: string, memoryGb?: number): Promise<void>;
   teardown(handle: SandboxHandle, opts?: TeardownOptions): Promise<void>;
   destroyScope?(scopeId: string): Promise<void>;
   reapDeepIdle?(idleMs: number, devIdleMs?: number): Promise<{ reaped: number }>;
+}
+
+export async function removeDirAndList(
+  sandbox: Sandbox,
+  handle: SandboxHandle,
+  removeRelDir: string,
+  listRelDir: string,
+): Promise<string[]> {
+  if (sandbox.removeDirAndList) return sandbox.removeDirAndList(handle, removeRelDir, listRelDir);
+  await sandbox.removeDir(handle, removeRelDir);
+  return sandbox.listDir(handle, listRelDir).catch(swallowAs(`sandbox: list ${listRelDir}`, [] as string[]));
 }
 
 export class CapabilityUnsupportedError extends Error {
