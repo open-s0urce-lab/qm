@@ -14,6 +14,9 @@ permissions:
   contents: read
   packages: write
 
+env:
+  REGISTRY: ghcr.io/msklv/qm
+
 jobs:
   image:
     name: ${{ matrix.name }}
@@ -52,7 +55,40 @@ jobs:
           push: true
           build-args: ${{ matrix.build-args }}
           tags: |
-            ghcr.io/msklv/qm/${{ matrix.name }}:${{ github.sha }}
-            ghcr.io/msklv/qm/${{ matrix.name }}:${{ env.IMAGE_TAG }}
+            ${{ env.REGISTRY }}/${{ matrix.name }}:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ matrix.name }}:${{ env.IMAGE_TAG }}
           cache-from: type=gha,scope=qm-${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=qm-${{ matrix.name }}
+
+  sandbox-local:
+    name: sandbox-local
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Derive tag
+        run: |
+          tag=$(printf '%s' "${GITHUB_REF_NAME,,}" | sed -E 's/[^a-z0-9_.-]/-/g; s/^-+|-+$//g' | cut -c1-60)
+          [ -z "$tag" ] && tag="${GITHUB_SHA:0:12}"
+          echo "IMAGE_TAG=$tag" >> "$GITHUB_ENV"
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: local/Dockerfile
+          platforms: linux/amd64
+          provenance: false
+          push: true
+          build-args: |
+            BASE=${{ env.REGISTRY }}/sandbox-base:${{ github.sha }}
+          tags: |
+            ${{ env.REGISTRY }}/sandbox-local:${{ github.sha }}
+            ${{ env.REGISTRY }}/sandbox-local:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=qm-sandbox-local
+          cache-to: type=gha,mode=max,scope=qm-sandbox-local
