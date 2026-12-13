@@ -6,18 +6,15 @@ import { tmpdir } from "node:os";
 import { zstdDecompressSync } from "node:zlib";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import {
-  buildDetectionPrompt,
   createAgent,
   oneShot,
-  parseDetectVerdict,
   agentConfigOptions,
-  piLastAssistantTextOrThrow,
-  piTurnError,
-  refusalFallbackNote,
-  renderDetectPrompt,
   seedRawMessagesIntoSession,
   toPiMessage,
 } from "../src/agent/agent-run.ts";
+import { buildDetectionPrompt, parseDetectVerdict, renderDetectPrompt } from "../src/agent/utility-prompts.ts";
+import { piLastAssistantTextOrThrow, piTurnError } from "../src/agent/pi-messages.ts";
+import { refusalFallbackNote } from "../src/agent/turn-fallback.ts";
 import { configRouteOptions, createModelRoutes, resolveConfiguredModelId } from "../src/model/model-route.ts";
 import { DEFAULT_AGENT_MODEL_ID, auxiliaryModelFor, getRequiredModel } from "../src/model/pi-models.ts";
 import { modelGatewayRequest } from "../src/model/provider-endpoints.ts";
@@ -965,7 +962,6 @@ test("Pi provider errors are classified once into a typed code from structured f
     [{ providerError: { status: 400, code: "context_length_exceeded" } }, "context_too_long", 400],
     [{ providerError: { status: 529, type: "overloaded_error" } }, "transient", 529],
     [{ rawStopReason: "refusal" }, "refusal", undefined],
-    // Anthropic documents prompt-too-long only as a 400 invalid_request_error, so it is a bad_request, not context_too_long.
     [
       {
         errorMessage: "prompt is too long: 250000 tokens > 200000 maximum",

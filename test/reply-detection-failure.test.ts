@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { testTenant } from "./support/test-tenant.ts";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ import type { Agent } from "../src/agent/agent.ts";
 import type { Sandbox } from "../src/sandbox/sandbox.ts";
 import type { Conversation, Principal } from "../src/types.ts";
 import { singleProcessDeps } from "./support/single-process.ts";
+import { orchestratorTestDeps } from "./support/orchestrator-deps.ts";
 import { createPostgresAuditLog } from "../src/admin/postgres-audit-log.ts";
 import { createPostgresErrorLog } from "../src/admin/postgres-error-log.ts";
 import { createPostgresFileArtifactStore } from "../src/files/postgres-file-artifact-store.ts";
@@ -43,9 +45,10 @@ test("an ambient message whose reply detection fails stays silent and leaves the
   const auditLog = createPostgresAuditLog(testDatabaseUrl());
   const errors = createPostgresErrorLog(testDatabaseUrl());
   const orch = createOrchestrator({
-    ...singleProcessDeps(),
+    ...orchestratorTestDeps(),
     identity: createIdentityService(testMap(), { externalMembers: testMap() }),
     resolution: createResolutionService("default-org", config, acl),
+    config,
     sessions: createPostgresSessionStore(testDatabaseUrl()),
     files: createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore()),
     sandbox: {
@@ -76,11 +79,11 @@ test("an ambient message whose reply detection fails stays silent and leaves the
 
   assert.equal(result.status, "silent");
   assert.equal(ran, false);
-  const [failure] = await errors.list({ sessionId: result.sessionId! });
+  const [failure] = await errors.list(testTenant, { sessionId: result.sessionId! });
   assert.deepEqual(
     { category: failure?.category, code: failure?.code, message: failure?.message },
     { category: "turn", code: "detection_failed", message: "401 invalid x-api-key" },
   );
-  const silent = (await auditLog.events()).find((e) => e.action === "turn.silent");
+  const silent = (await auditLog.events(testTenant)).find((e) => e.action === "turn.silent");
   assert.equal(silent?.detail, "detection failed: 401 invalid x-api-key");
 });

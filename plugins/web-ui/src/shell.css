@@ -303,7 +303,7 @@ html:not([data-qm-desktop="darwin"]) .layout.sidebar-closed .history-nav {
   flex: 0 0 22px;
   overflow: hidden;
   border-radius: 5px;
-  background: var(--brand-accent) url("./assets/brand-mark.svg") center / cover no-repeat;
+  background: var(--brand-accent) var(--brand-mark-image, url("./assets/brand-mark.svg")) center / cover no-repeat;
   color: white;
   font-size: var(--font-16);
   font-weight: 500;
@@ -1862,6 +1862,9 @@ a.chat-row-open {
      collapsed 'Worked for Ns' header). Revealing the footer still changes no layout. */
   padding-bottom: var(--meta-lane);
 }
+.message-row[tabindex="-1"]:focus:not(.linked-message) {
+  outline: none;
+}
 .user-row {
   flex-direction: column;
   align-items: flex-end;
@@ -1999,6 +2002,18 @@ a.chat-row-open {
 }
 .system-note-text {
   font-style: italic;
+}
+.system-note:has(> .system-note-line) {
+  width: 100%;
+  max-width: var(--content-w);
+  min-width: 0;
+}
+.system-note-line {
+  display: block;
+  text-align: center;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .subagent-chip {
@@ -2202,9 +2217,6 @@ button.subagent-chip:hover {
 }
 .streaming-text {
   position: relative;
-}
-.streaming-text.live-stream {
-  overflow-anchor: none;
 }
 
 qm-markdown .tok-in {
@@ -3399,6 +3411,26 @@ qm-markdown .tok-in {
 .scroll-bottom-btn:hover {
   color: var(--foreground);
 }
+.scroll-bottom-btn::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #2f81f7;
+  box-shadow: 0 0 0 2px var(--background);
+  opacity: 0;
+  transform: scale(0.5);
+  transition:
+    opacity 160ms ease,
+    transform 160ms ease;
+}
+.chat-scroll[data-new-below] ~ .chat-bottom-dock .scroll-bottom-btn::after {
+  opacity: 1;
+  transform: none;
+}
 .chat-scroll[data-away-from-bottom] ~ .chat-bottom-dock .scroll-bottom-btn {
   opacity: 1;
   visibility: visible;
@@ -3409,6 +3441,7 @@ qm-markdown .tok-in {
 }
 @media (prefers-reduced-motion: reduce) {
   .scroll-bottom-btn,
+  .scroll-bottom-btn::after,
   .chat-scroll[data-away-from-bottom] ~ .chat-bottom-dock .scroll-bottom-btn {
     transform: none;
     transition: none;
@@ -4191,7 +4224,11 @@ qm-draft .draft-card-body {
   gap: 7px;
   min-width: 0;
 }
+.composer-right {
+  flex: none;
+}
 .composer-attach {
+  flex: none;
   transform: scale(0.81);
 }
 .runtime-upgrade {
@@ -5659,18 +5696,6 @@ a.connector-widget:focus-visible {
   }
   .composer-approval .approval-btn {
     width: 100%;
-  }
-  .composer-toolbar {
-    flex-wrap: wrap;
-  }
-  .composer-left,
-  .composer-right {
-    width: 100%;
-    justify-content: space-between;
-  }
-  .composer-right {
-    flex-wrap: wrap;
-    justify-content: flex-end;
   }
   .runtime-upgrade {
     align-items: flex-start;
@@ -7876,6 +7901,10 @@ h3.ambient-field-label {
   display: flex;
   align-items: center;
   margin-right: 4px;
+}
+
+.dockview-theme-qm .dv-tabs-and-actions-container:not(.dv-single-tab) .dv-tabs-container {
+  cursor: pointer;
 }
 
 .dockview-theme-qm .dv-tabs-and-actions-container:not(.dv-single-tab) .split-pane-title {
@@ -10480,6 +10509,9 @@ h3.ambient-field-label {
   flex: none;
   margin-left: auto;
 }
+.goal-strip .goal-strip-resume {
+  margin-left: -2px;
+}
 
 .file-chip-group {
   display: inline-flex;
@@ -10760,13 +10792,7 @@ h3.ambient-field-label {
   }
   :where(html:not(.desktop-embed)) .composer-wrap .composer-toolbar {
     grid-column: 2;
-    flex-wrap: nowrap;
     gap: 6px;
-  }
-  :where(html:not(.desktop-embed)) .composer-wrap .composer-left,
-  :where(html:not(.desktop-embed)) .composer-wrap .composer-right {
-    width: auto;
-    flex-wrap: nowrap;
   }
   :where(html:not(.desktop-embed)) .composer-wrap .composer-right {
     margin-left: auto;
@@ -11716,12 +11742,6 @@ h3.ambient-field-label {
   background: white;
 }
 
-.menu-suffix {
-  flex: none;
-  white-space: nowrap;
-  color: var(--muted-foreground);
-}
-
 .effort-confetti {
   position: fixed;
   inset: auto;
@@ -12340,13 +12360,10 @@ body.app-edit-embed .custom-chat-shell.app-edit-chat > .chat-bottom-dock {
 }
 .split-canvas:not(.single-pane) .composer-wrap .composer-toolbar {
   grid-column: 2;
-  flex-wrap: nowrap;
   gap: 4px;
 }
 .split-canvas:not(.single-pane) .composer-wrap .composer-left,
 .split-canvas:not(.single-pane) .composer-wrap .composer-right {
-  width: auto;
-  flex-wrap: nowrap;
   gap: 4px;
 }
 .split-canvas:not(.single-pane) .composer-wrap .composer-toolbar .menu-button.loadout-button {
@@ -12378,6 +12395,7 @@ body.app-edit-embed .custom-chat-shell.app-edit-chat > .chat-bottom-dock {
     width: var(--composer-control-size, 34px);
     padding: 0;
     justify-content: center;
+    gap: 2px;
   }
 }
 
@@ -12798,12 +12816,6 @@ body.app-edit-embed .custom-chat-shell.app-edit-chat > .chat-bottom-dock {
   align-items: center;
   gap: 3px;
   color: var(--ultrafast-accent);
-  font-size: 10px;
-  font-weight: 600;
-}
-.loadout-button.ultrafast-active {
-  background: color-mix(in srgb, var(--ultrafast-accent) 14%, var(--background));
-  border-color: color-mix(in srgb, var(--ultrafast-accent) 45%, var(--background));
 }
 .loadout-ultrafast .loadout-setting-label {
   display: inline-flex;

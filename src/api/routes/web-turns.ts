@@ -1,5 +1,8 @@
 import { clientSurfaceOf } from "../../../plugins/chassis/src/client-surface.ts";
 import { appEditSlug } from "../../../plugins/chassis/src/app-edit.ts";
+import { LIVE_EDIT_PUBLISH_DELAY_MS } from "../../deploy/live-edits.ts";
+
+const FAILURE_HEADER_LINES = 5;
 import { isSubagentThreadRef } from "../../sessions/session-syscalls.ts";
 import type { TurnRequest } from "../../types.ts";
 import { sendJson } from "../http.ts";
@@ -104,6 +107,16 @@ async function inboxContext(ctx: ApiCtx): Promise<string> {
   )}`;
 }
 
+function appEditNote(slug: string, liveEdits: boolean, failedPublish: string | undefined): string {
+  const shows = liveEdits
+    ? `changes show in their tab within about a second and are saved, and a version publishes by itself ${LIVE_EDIT_PUBLISH_DELAY_MS / 60_000} minutes after the last change`
+    : "each change is saved and published as a new version, which takes longer to show (the tool returns once it is live)";
+  const failed = failedPublish
+    ? ` The last automatic publish of this app failed, so it is still running the saved edits. The deployment's savedEdits.publishFailure has the whole error; its last lines: ${failedPublish}`
+    : "";
+  return `The person is looking at their running app ${JSON.stringify(slug)} in their browser tab, with this chat beside it. Requests refer to that app. Edit it with app_files: ${shows}. Do not clone the source, run a local preview, browser-test, or read the publish skill unless they ask or the change needs something app_files cannot do (installing packages, running scripts), in which case the shell and the app's git remote still work. Reply in one short line saying what changed. This context does not grant additional permissions.${failed}`;
+}
+
 async function webTurnBase(
   ctx: ApiCtx,
   user: string,
@@ -114,6 +127,12 @@ async function webTurnBase(
   const displayName = ctx.actor?.n;
   const appSlug = appEditSlug(threadRef, user);
   const inbox = threadRef === `web:${user}:inbox` ? await inboxContext(ctx) : undefined;
+  const liveEdit = appSlug ? await ctx.app.deploymentLiveEdit(appSlug) : null;
+  const failure = liveEdit?.draft?.failure;
+  const failedPublish =
+    appSlug && failure && (await ctx.app.canManageDeployment(appSlug, { actorId: user }))
+      ? failure.trimEnd().split("\n").slice(-FAILURE_HEADER_LINES).join("\n")
+      : undefined;
   return {
     surface: "web",
     clientSurface: clientSurfaceOf(ctx.req.headers),
@@ -122,11 +141,7 @@ async function webTurnBase(
     origin: { kind: "human" },
     deliveryTarget: threadRef,
     ...(inbox ? { conversationHeader: inbox } : {}),
-    ...(appSlug
-      ? {
-          conversationHeader: `The user is chatting beside their deployed app ${JSON.stringify(appSlug)}. Requests about this app refer to that deployment. Use the existing app source and publish updates to the same deployment when requested. This context does not grant additional permissions.`,
-        }
-      : {}),
+    ...(appSlug ? { conversationHeader: appEditNote(appSlug, liveEdit !== null, failedPublish) } : {}),
     text,
   };
 }
