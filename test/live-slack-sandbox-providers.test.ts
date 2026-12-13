@@ -99,6 +99,7 @@ test("every provider has its own parallel execution scenario", () => {
     "e2b",
     "local",
     "modal",
+    "opensandbox",
     "porter",
     "render",
     "smolmachines",
@@ -192,7 +193,7 @@ test("explicit provider selection retains strict coverage without treating defer
       "sandbox-execute-modal",
     ],
   );
-  assert.equal(selectSandboxProviderScenarios("all").length, 11);
+  assert.equal(selectSandboxProviderScenarios("all").length, 12);
   assert.deepEqual(selectSandboxProviderScenarios(undefined), []);
   for (const value of ["", "sprites,", "typo", "sprites,sprites", "all,sprites", "constructor", "__proto__"])
     assert.throws(() => selectSandboxProviderScenarios(value));

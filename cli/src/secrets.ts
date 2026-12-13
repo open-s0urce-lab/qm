@@ -237,6 +237,13 @@ export const FIRST_PARTY_SECRET_SPECS: readonly SecretSpec[] = [
     generate: "mint a key in the Agent37 dashboard (https://agent37.com/dashboard/cloud/api-keys)",
   },
   {
+    name: "OPENSANDBOX_API_KEY",
+    service: "core",
+    required: { when: { kind: "sandbox-backend", backend: "opensandbox" } },
+    description: "Lifecycle API key for the OpenSandbox server.",
+    generate: "use the API key configured on your OpenSandbox server",
+  },
+  {
     name: "SUPERSERVE_API_KEY",
     service: "core",
     required: { when: { kind: "sandbox-backend", backend: "superserve" } },
