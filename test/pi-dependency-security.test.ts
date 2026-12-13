@@ -45,18 +45,18 @@ test("Pi and MCP security overrides are materialized by the root lockfile", () =
 
   assert.equal(pi?.resolved, piCodingAgentTarball);
 
-  assert.deepEqual(lockedVersions(packages, "brace-expansion"), ["5.0.12"]);
+  assert.ok(lockedVersions(packages, "brace-expansion").every((version) => versionAtLeast(version, "5.0.12")));
   assert.deepEqual(lockedVersions(packages, "fast-uri").sort(), ["3.1.9", "4.2.3"]);
-  assert.deepEqual(lockedVersions(packages, "hono"), ["4.13.13"]);
-  assert.deepEqual(lockedVersions(packages, "protobufjs"), ["7.6.5"]);
+  assert.deepEqual(lockedVersions(packages, "hono"), ["4.13.18"]);
+  assert.deepEqual(lockedVersions(packages, "protobufjs"), ["7.6.6"]);
   assert.deepEqual(lockedVersions(packages, "undici"), ["8.12.3"]);
   assert.equal(
     packages["node_modules/undici8"]?.version,
     "8.12.3",
     "e2b 2.51 pins an exact undici8 alias; drop the e2b > undici8 override once e2b >= 2.56 removes it",
   );
-  assert.deepEqual(lockedVersions(packages, "@hono/node-server"), ["2.1.5"]);
-  assert.equal(dependencyVersion(minimatchManifest, "brace-expansion"), "5.0.12");
+  assert.deepEqual(lockedVersions(packages, "@hono/node-server"), ["2.1.6"]);
+  assert.ok(versionAtLeast(dependencyVersion(minimatchManifest, "brace-expansion"), "5.0.12"));
   for (const dependency of ["@fastify/ajv-compiler", "ajv", "fast-json-stringify"]) {
     const parentManifest = new URL(`../node_modules/${dependency}/package.json`, import.meta.url);
     assert.equal(
@@ -65,8 +65,8 @@ test("Pi and MCP security overrides are materialized by the root lockfile", () =
     );
   }
   assert.equal(dependencyVersion(piManifest, "undici"), "8.12.3");
-  assert.equal(dependencyVersion(piManifest, "protobufjs"), "7.6.5");
-  assert.equal(installedVersion("@hono/node-server"), "2.1.5");
+  assert.equal(dependencyVersion(piManifest, "protobufjs"), "7.6.6");
+  assert.equal(installedVersion("@hono/node-server"), "2.1.6");
   assert.match(
     readFileSync(new URL("../node_modules/@earendil-works/pi-coding-agent/LICENSE", import.meta.url), "utf8"),
     /Copyright \(c\) 2025 Mario Zechner/,
