@@ -15,7 +15,7 @@ permissions:
   packages: write
 
 env:
-  REGISTRY: ghcr.io/msklv/qm
+  REGISTRY: ghcr.io/${{ github.repository }}
 
 jobs:
   image:
@@ -53,6 +53,7 @@ jobs:
           platforms: linux/amd64
           provenance: false
           push: true
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           build-args: ${{ matrix.build-args }}
           tags: |
             ${{ env.REGISTRY }}/${{ matrix.name }}:${{ github.sha }}
@@ -85,6 +86,7 @@ jobs:
           platforms: linux/amd64
           provenance: false
           push: true
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           build-args: |
             BASE=${{ env.REGISTRY }}/sandbox-base:${{ github.sha }}
           tags: |
