@@ -228,6 +228,7 @@ import { createAwsSandbox, type StoredMicrovm } from "./sandbox/aws-sandbox.ts";
 import { createLocalSandbox } from "./sandbox/local-sandbox.ts";
 import { createSpritesSandbox, type StoredSprite } from "./sandbox/sprites-sandbox.ts";
 import { createSmolmachinesSandbox, type StoredSmolmachinesSandbox } from "./sandbox/smolmachines-sandbox.ts";
+import { createOpenSandbox } from "./sandbox/opensandbox.ts";
 import { createAgent37Sandbox } from "./sandbox/agent37-sandbox.ts";
 import {
   createConfigEpochResolver,
@@ -1180,6 +1181,20 @@ export function buildApp(
     aws: buildAws,
     porter: buildPorter,
     agent37: buildAgent37,
+    opensandbox: () =>
+      createOpenSandbox({
+        ...config.openSandbox,
+        advisoryLock,
+        credentialPaths: deploymentLayer.credentialPaths,
+        connectorSdk: loadConnectorSdk,
+        layerToolFiles: () => deploymentLayer.installFiles,
+        extraTools: deploymentLayer.advertisedTools,
+        blobTransfer,
+        signingSecret: config.signingSecret,
+        capabilitySecret: config.capabilitySecret,
+        apiBaseUrl: config.apiBaseUrl,
+        onError: sandboxOnError,
+      }),
     render: buildRender,
     superserve: buildSuperserve,
     "do-managed-agents": buildManagedAgents,

@@ -45,6 +45,7 @@ export type SandboxBackendName =
   | "modal"
   | "porter"
   | "agent37"
+  | "opensandbox"
   | "superserve"
   | "do-managed-agents"
   | "render";
