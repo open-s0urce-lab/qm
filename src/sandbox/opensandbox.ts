@@ -23,6 +23,7 @@ const BACKEND = "opensandbox";
 const HOME = "/root";
 const METADATA_KEY = "qm-computer";
 const SCRATCH_TTL_SEC = 24 * 60 * 60;
+const PROVISION_TIMEOUT_SEC = 300;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 export interface OpenSandboxOptions {
@@ -65,6 +66,11 @@ export function createOpenSandbox(opts: OpenSandboxOptions): Sandbox {
   }
 
   const connectionConfig = new ConnectionConfig({ domain: url, apiKey });
+  const provisionConnection = new ConnectionConfig({
+    domain: url,
+    apiKey,
+    requestTimeoutSeconds: PROVISION_TIMEOUT_SEC,
+  });
   const manager = SandboxManager.create({ connectionConfig });
   const defaultTimeoutSec = opts.defaultTimeoutSec ?? 600;
   const credentialPaths = opts.credentialPaths ?? [];
@@ -113,7 +119,7 @@ export function createOpenSandbox(opts: OpenSandboxOptions): Sandbox {
       if (existing && scratch) await remove(name);
       onStatus?.("Preparing the OpenSandbox computer…");
       const sandbox = await OpenSandbox.create({
-        connectionConfig,
+        connectionConfig: provisionConnection,
         image,
         resource: { cpu: "2", memory: "4Gi" },
         env: { HOME },
