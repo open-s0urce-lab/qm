@@ -81,7 +81,7 @@ test("/d/ proxy keeps JSON gateway errors for non-document requests", async () =
 
     const postRes = await fetch(`${base}/d/some-id/`, {
       method: "POST",
-      headers: { accept: "text/html", "content-type": "text/plain", "content-length": "2" },
+      headers: { accept: "text/html", "content-type": "text/plain" },
       body: "hi",
     });
     assert.equal(postRes.status, 504);
