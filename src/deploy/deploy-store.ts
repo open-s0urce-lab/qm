@@ -142,7 +142,7 @@ export interface DeployStore {
   setConnectors(id: string, connectors: string[] | undefined): Promise<void>;
   setPublic(id: string, isPublic: boolean): Promise<void>;
   setDefaultAudience(id: string, snapshot: DefaultAudienceSnapshot): Promise<void>;
-  setAppliedVersion(id: string, version: number, placedCommit?: string): Promise<void>;
+  setAppliedVersion(id: string, version: number, placedCommit?: string, endpoint?: DeployEndpoint): Promise<void>;
   touch(id: string, at: number): Promise<void>;
   versionOf(id: string, version: number): Promise<DeploymentVersion | null>;
   treeOf(id: string, version: number): Promise<DeployGitTreeFile[] | null>;
@@ -413,12 +413,16 @@ export function createDeployStore(backing: DeployStoreBackings): DeployStore {
     async setDefaultAudience(id, snapshot) {
       await backingMap.merge(id, { defaultAudience: snapshot });
     },
-    async setAppliedVersion(id, version, placedCommit) {
+    async setAppliedVersion(id, version, placedCommit, endpoint) {
       let commit: string | undefined;
       const d = await backingMap.update(id, (d) => {
         const v = d.versions.find((x) => x.version === version);
         if (!v) throw new Error(`no such version ${version}`);
         commit = v.commit;
+        if (endpoint) {
+          d.endpoint = endpoint;
+          d.status = "running";
+        }
         d.appliedVersion = version;
         return d;
       });
