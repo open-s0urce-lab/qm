@@ -1940,6 +1940,8 @@ export function buildApp(
     ...(deployGitSecret && deployGitBase
       ? {
           deploymentEnv: async (deployment: Deployment): Promise<Record<string, string>> => {
+            const identity = { VIEWER_IDENTITY_KEY: viewerIdentityKey(deployGitSecret, deployment.id) };
+            if (config.deployProvider === "kubernetes") return identity;
             const orgScope = scopeId("org", config.orgId);
             const credentials = await deploymentCredentialSlugs(
               ambientTenant(),
@@ -1948,7 +1950,7 @@ export function buildApp(
               acl,
             );
             return {
-              VIEWER_IDENTITY_KEY: viewerIdentityKey(deployGitSecret, deployment.id),
+              ...identity,
               AGENT_API_URL: deployGitBase,
               AGENT_CREDENTIAL_TOKEN: await mintCapabilityToken(
                 {

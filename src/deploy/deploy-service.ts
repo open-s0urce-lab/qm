@@ -612,10 +612,10 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         if (d.status !== "archived") throw new Error(`deployment is not archived: ${id}`);
         const version = currentVersionOf(d);
         if (!version) throw new Error(`no such version ${d.currentVersion}`);
+        const placed = (await liveEdits.runningVersion(d)) ?? version;
         try {
-          const placed = (await liveEdits.runningVersion(d)) ?? version;
           const endpoint = await applyVersion(id, placed);
-          await markVersionRunning(id, version.version, endpoint, placed.commit);
+          await markVersionRunning(id, placed.version, endpoint, placed.commit);
         } catch (error) {
           await deps.provider
             .destroy(d)
@@ -632,7 +632,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
           at: Date.now(),
           principalId: actorId ?? d.createdBy,
           action: "deploy_restore",
-          resource: `${id}@v${version.version}`,
+          resource: `${id}@v${placed.version}`,
           scopeLabel: d.ownerScopeId,
         });
         return (await deps.deployStore.get(id))!;

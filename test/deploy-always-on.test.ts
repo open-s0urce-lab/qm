@@ -324,4 +324,9 @@ test("only authorized requests wake the last working version once after idle cle
   );
   assert.equal((await deployStore.get(d.id))?.appliedVersion, 1);
   assert.equal(harness.applies, 3);
+  await deploy.archiveDeployment(d.id);
+  assert.equal((await deploy.reachDeployment(d.id, "U1")).status, "not_found");
+  const restored = await deploy.restoreDeployment(d.id);
+  assert.equal(restored.appliedVersion, 1);
+  assert.equal(harness.applies, 4);
 });
