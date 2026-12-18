@@ -278,9 +278,9 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     });
   }
 
-  const eachRunning = (work: (d: Deployment) => Promise<void>) =>
+  const eachDeployment = (work: (d: Deployment) => Promise<void>) =>
     claimThenBind(deps.deployStore.claimTenants, async () => {
-      for (const d of await deps.deployStore.list()) if (d.status === "running") await work(d);
+      for (const d of await deps.deployStore.list()) await work(d);
     });
   function withDeployLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
     return deployQueue(id, () => advisoryLock.withLock(`deploy:${id}`, fn));
@@ -321,9 +321,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     endpoint: DeployEndpoint,
     placedCommit?: string,
   ): Promise<void> => {
-    await deps.deployStore.setEndpoint(id, endpoint);
-    await deps.deployStore.setStatus(id, "running");
-    await deps.deployStore.setAppliedVersion(id, version, placedCommit);
+    await deps.deployStore.setAppliedVersion(id, version, placedCommit, endpoint);
   };
 
   const liveEdits = createLiveEdits({
@@ -408,7 +406,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       }
       const placed = (await liveEdits.runningVersion(cur)) ?? v;
       const fresh = await applyVersion(cur.id, placed);
-      await markVersionRunning(cur.id, v.version, fresh, placed.commit);
+      await markVersionRunning(cur.id, placed.version, fresh, placed.commit);
       return fresh;
     });
   };
@@ -421,7 +419,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       if (!v) return;
       const placed = (await liveEdits.runningVersion(cur)) ?? v;
       const endpoint = await applyVersion(cur.id, placed);
-      await markVersionRunning(cur.id, v.version, endpoint, placed.commit);
+      await markVersionRunning(cur.id, placed.version, endpoint, placed.commit);
       await deps.provider.park?.(cur).catch((e) => swallow("deploy: park rotated app", e));
     });
 
@@ -499,29 +497,31 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
           grantedBy: input.createdBy,
         });
       }
-      const d = await deps.deployStore.create({
-        id,
-        ownerScopeId: input.ownerScopeId,
-        createdBy: input.createdBy,
-        entrypoint: input.entrypoint,
-        snapshotDir,
-        files: input.files,
-        ...(homeDir ? { homeDir } : {}),
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.createdInScope !== undefined ? { createdInScope: input.createdInScope } : {}),
-        ...(env ? { env } : {}),
-        ...(input.alwaysOn !== undefined ? { alwaysOn: input.alwaysOn } : {}),
+      return withDeployLock(id, async () => {
+        const d = await deps.deployStore.create({
+          id,
+          ownerScopeId: input.ownerScopeId,
+          createdBy: input.createdBy,
+          entrypoint: input.entrypoint,
+          snapshotDir,
+          files: input.files,
+          ...(homeDir ? { homeDir } : {}),
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.createdInScope !== undefined ? { createdInScope: input.createdInScope } : {}),
+          ...(env ? { env } : {}),
+          ...(input.alwaysOn !== undefined ? { alwaysOn: input.alwaysOn } : {}),
+        });
+        const endpoint = await applyVersion(d.id, d.versions[0]!);
+        await markVersionRunning(d.id, d.versions[0]!.version, endpoint);
+        recordAudit({
+          at: Date.now(),
+          principalId: input.createdBy,
+          action: "deploy",
+          resource: d.id,
+          scopeLabel: input.ownerScopeId,
+        });
+        return (await deps.deployStore.get(d.id))!;
       });
-      const endpoint = await applyVersion(d.id, d.versions[0]!);
-      await markVersionRunning(d.id, d.versions[0]!.version, endpoint);
-      recordAudit({
-        at: Date.now(),
-        principalId: input.createdBy,
-        action: "deploy",
-        resource: d.id,
-        scopeLabel: input.ownerScopeId,
-      });
-      return (await deps.deployStore.get(d.id))!;
     },
 
     async redeploy(id, input) {
@@ -763,8 +763,14 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     async maintainDeployments() {
       const result = await leaderLease.hold("deployments:keep-warm", async () => {
         let maintained = 0;
-        await eachRunning(async (listed) => {
+        await eachDeployment(async (listed) => {
           try {
+            if (deps.provider.prune)
+              await withDeployLock(listed.id, async () => {
+                const fresh = await deps.deployStore.get(listed.id);
+                if (fresh) await deps.provider.prune?.(fresh);
+              });
+            if (listed.status !== "running") return;
             const rotate = await deps.provider.rotationDue?.(listed);
             const cur = rotate || listed.alwaysOn ? await deps.deployStore.get(listed.id) : null;
             if (cur?.status !== "running") return;
@@ -789,9 +795,23 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
 
     async reachDeployment(idOrName, principalId, opts = {}): Promise<Reach> {
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
-      if (!d || d.status !== "running" || d.endpoint == null) return { status: "not_found" };
+      if (!d || d.status === "archived") return { status: "not_found" };
+      const wake = d.status === "stopped" && deps.provider.profile.wakeOnAccess && d.appliedVersion;
+      if (!wake && (d.status !== "running" || !d.endpoint)) return { status: "not_found" };
       if (!opts.bypassAcl && !(await reachAllowed(d, principalId))) return { status: "denied" };
-      const endpoint = await liveEndpoint(d);
+      const endpoint = wake
+        ? await withDeployLock(d.id, async () => {
+            const cur = await deps.deployStore.get(d.id);
+            if (!cur || cur.status === "archived" || (!opts.bypassAcl && !(await reachAllowed(cur, principalId))))
+              return null;
+            if (cur.status === "running") return cur.endpoint;
+            const version = cur.versions.find((v) => v.version === cur.appliedVersion);
+            if (!version) return null;
+            const fresh = await applyVersion(cur.id, version);
+            await markVersionRunning(cur.id, version.version, fresh);
+            return fresh;
+          })
+        : await liveEndpoint(d);
       if (!endpoint) return { status: "not_found" };
       await deps.deployStore.touch(d.id, Date.now()).catch((e) => swallow("deploy reach touch", e));
       return { status: "ok", id: d.id, endpoint };
@@ -890,7 +910,8 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       const result = await leaderLease.hold("deployments:reaper", async () => {
         if (deps.provider.profile.managedScaleToZero) return 0;
         let stopped = 0;
-        await eachRunning(async ({ id, alwaysOn, lastAccessAt, versions }) => {
+        await eachDeployment(async ({ id, alwaysOn, lastAccessAt, versions, status }) => {
+          if (status !== "running") return;
           if (alwaysOn || now - (lastAccessAt ?? versions.at(-1)?.createdAt ?? 0) < ttlMs) return;
           await withDeployLock(id, async () => {
             const cur = await deps.deployStore.get(id);

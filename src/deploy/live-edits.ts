@@ -92,7 +92,7 @@ export function createLiveEdits(deps: LiveEditDeps) {
   const publishDelayMs = deps.publishDelayMs ?? LIVE_EDIT_PUBLISH_DELAY_MS;
 
   async function runningVersion(d: Deployment): Promise<DeploymentVersion | undefined> {
-    const current = currentVersionOf(d);
+    const current = d.versions.find((v) => v.version === d.appliedVersion) ?? currentVersionOf(d);
     const draft = current && deps.provider.liveEdit ? await store.draftOf(d.id) : null;
     return current && draft ? draftVersion(current, draft) : current;
   }

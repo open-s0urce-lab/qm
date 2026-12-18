@@ -16,6 +16,7 @@ import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
 function svc(
   opts: {
     managedScaleToZero?: boolean;
+    wakeOnAccess?: boolean;
     resolve?: () => Promise<DeployEndpoint | null>;
     setAlwaysOn?: DeployProvider["setAlwaysOn"];
     apply?: DeployProvider["apply"];
@@ -27,7 +28,7 @@ function svc(
   let applies = 0;
   let resolves = 0;
   const provider: DeployProvider = {
-    profile: { managedScaleToZero: opts.managedScaleToZero ?? true },
+    profile: { managedScaleToZero: opts.managedScaleToZero ?? true, wakeOnAccess: opts.wakeOnAccess ?? false },
     apply: async (d, version) => {
       applies++;
       if (opts.apply) return opts.apply(d, version);
@@ -299,4 +300,28 @@ test("repair publication and rollback apply always-on with the version instead o
   await deploy.deployOrUpdate({ ...owner, name: "repair-app", rollbackTo: 1, alwaysOn: false });
   assert.equal((await deployStore.get(d.id))!.alwaysOn, false);
   assert.equal((await deployStore.get(d.id))!.appliedVersion, 1);
+});
+
+test("only authorized requests wake the last working version once after idle cleanup", async () => {
+  const harness = svc({
+    managedScaleToZero: false,
+    wakeOnAccess: true,
+    apply: async (_, v) => {
+      if (v.entrypoint === "broken") throw new Error("broken");
+      return { host: "app", port: 8080 };
+    },
+  });
+  const { deploy, deployStore } = harness;
+  const d = await deploy.deploy({ ...owner, entrypoint: "first", files: [] });
+  await assert.rejects(deploy.redeploy(d.id, { entrypoint: "broken", files: [] }), /broken/);
+  await deploy.reapIdleDeployments(1, Date.now() + 100000);
+  assert.equal((await deploy.reachDeployment(d.id, "U2")).status, "denied");
+  assert.equal((await deployStore.get(d.id))?.status, "stopped");
+  const results = await Promise.all([deploy.reachDeployment(d.id, "U1"), deploy.reachDeployment(d.id, "U1")]);
+  assert.deepEqual(
+    results.map((r) => r.status),
+    ["ok", "ok"],
+  );
+  assert.equal((await deployStore.get(d.id))?.appliedVersion, 1);
+  assert.equal(harness.applies, 3);
 });

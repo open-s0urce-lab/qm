@@ -171,11 +171,11 @@ test("a reconcile-capable provider receives each version's git bundle and marks 
   assert.equal((await deployStore.get(d.id))!.appliedVersion, 2);
 });
 
-test("applied version is marked only after endpoint metadata is persisted", async () => {
+test("failed activation leaves the endpoint and applied version unset", async () => {
   const baseStore = createDeployStore(testDeployBackings());
   const deployStore: DeployStore = {
     ...baseStore,
-    setEndpoint: async () => {
+    setAppliedVersion: async () => {
       throw new Error("endpoint write failed");
     },
   };
@@ -204,6 +204,7 @@ test("applied version is marked only after endpoint metadata is persisted", asyn
   );
   const [d] = await baseStore.list();
   assert.equal(d!.appliedVersion, undefined);
+  assert.equal(d!.endpoint, null);
 });
 
 test("a failed redeploy does not move the hosted git current ref", async () => {

@@ -5,7 +5,8 @@ import { commitShaSchema } from "../util/ids.ts";
 import { isDnsName } from "../../plugins/chassis/src/dns-label.ts";
 
 export interface DeploySettings {
-  deployProvider: "docker" | "aws" | "fly" | "porter" | "e2b" | "render";
+  kubernetesDeploy?: { namespace: string; image: string };
+  deployProvider: "kubernetes" | "docker" | "aws" | "fly" | "porter" | "e2b" | "render";
   deployAppsDomain?: string;
   deployAppsSessionSecret?: string;
   deployAppsLoginUrl?: string;
@@ -297,17 +298,27 @@ export function deploySettings(env: NodeJS.ProcessEnv, publicUrl: string | undef
   if (
     deployProvider !== "aws" &&
     deployProvider !== "docker" &&
+    deployProvider !== "kubernetes" &&
     deployProvider !== "fly" &&
     deployProvider !== "porter" &&
     deployProvider !== "e2b" &&
     deployProvider !== "render"
   ) {
     throw new Error(
-      `DEPLOY_PROVIDER=${JSON.stringify(deployProvider)} is not recognized (expected aws, docker, fly, porter, e2b, or render)`,
+      `DEPLOY_PROVIDER=${JSON.stringify(deployProvider)} is not recognized (expected aws, docker, kubernetes, fly, porter, e2b, or render)`,
     );
+  }
+  const namespace = env.KUBERNETES_DEPLOY_NAMESPACE ?? "";
+  const image = env.KUBERNETES_DEPLOY_IMAGE ?? "";
+  if (deployProvider === "kubernetes") {
+    if (!/^[a-z][a-z0-9-]{0,61}[a-z0-9]$/.test(namespace))
+      throw new Error("Set KUBERNETES_DEPLOY_NAMESPACE to a dedicated namespace");
+    if (!/^[a-z0-9./:_-]+@sha256:[a-f0-9]{64}$/.test(image))
+      throw new Error("Pin KUBERNETES_DEPLOY_IMAGE by sha256 digest");
   }
   return {
     deployProvider,
+    ...(deployProvider === "kubernetes" ? { kubernetesDeploy: { namespace, image } } : {}),
     ...deployAppsEnv(env, publicUrl),
     renderDeploy: renderDeployEnv(env),
     porterDeploy: porterDeployEnv(env),
