@@ -47,7 +47,7 @@ test("Pi and MCP security overrides are materialized by the root lockfile", () =
 
   assert.ok(lockedVersions(packages, "brace-expansion").every((version) => versionAtLeast(version, "5.0.12")));
   assert.deepEqual(lockedVersions(packages, "fast-uri").sort(), ["3.1.9", "4.2.3"]);
-  assert.deepEqual(lockedVersions(packages, "hono"), ["4.13.18"]);
+  assert.deepEqual(lockedVersions(packages, "hono"), ["4.13.26"]);
   assert.deepEqual(lockedVersions(packages, "protobufjs"), ["7.6.6"]);
   assert.deepEqual(lockedVersions(packages, "undici").sort(), ["7.30.5", "8.12.3"]);
   const openSandboxManifest = new URL("../node_modules/@alibaba-group/opensandbox/package.json", import.meta.url);
