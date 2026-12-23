@@ -1,0 +1,38 @@
+fullnameOverride: qm
+publicUrl: https://qm.ai-tax.ru
+
+ingress:
+  enabled: false
+
+auth:
+  enabled: false
+
+envFrom:
+  - secretRef:
+      name: qm-runtime
+
+services:
+  core:
+    imageRef: ghcr.io/open-s0urce-lab/qm/core@sha256:924684e7ca48e783f65491e3c8188a37b9e5d2eb18ce53ea54c893152b2c2824
+    replicas: 1
+    persistence:
+      enabled: true
+      storageClass: longhorn
+      size: 10Gi
+    env:
+      SANDBOX_BACKEND: opensandbox
+      OPENSANDBOX_URL: http://opensandbox-server.opensandbox-system.svc
+      OPENSANDBOX_NAMESPACE: qm-home-lab
+      OPENSANDBOX_IMAGE: ghcr.io/open-s0urce-lab/qm/sandbox-base@sha256:40aeba096bbec29cb580c86546895e6b61483f47609a63b688d4e654efff6425
+      OPENSANDBOX_ALLOWED_EGRESS: qm.ai-tax.ru,github.com
+      OIDC_CLIENT_ID: qm
+      OIDC_ISSUER: https://auth.ai-tax.ru/realms/dev
+      OIDC_AUTH_ENDPOINT: https://auth.ai-tax.ru/realms/dev/protocol/openid-connect/auth
+      OIDC_TOKEN_ENDPOINT: https://auth.ai-tax.ru/realms/dev/protocol/openid-connect/token
+      OIDC_USERINFO_ENDPOINT: https://auth.ai-tax.ru/realms/dev/protocol/openid-connect/userinfo
+      OIDC_JWKS_URI: https://auth.ai-tax.ru/realms/dev/protocol/openid-connect/certs
+      OIDC_SCOPES: openid profile email
+      OIDC_PRINCIPAL_CLAIM: email
+      PRIVATE_NETWORK_ALLOWED_ORIGINS: http://gpustack-server-cluster-ip.gpustack.svc:30080
+  egress-proxy:
+    enabled: false
