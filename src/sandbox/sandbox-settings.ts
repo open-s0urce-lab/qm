@@ -17,7 +17,7 @@ export interface SandboxSettings {
   agent37Sandbox: Agent37SandboxEnv;
   openSandbox?: Pick<
     OpenSandboxOptions,
-    "url" | "apiKey" | "image" | "namespace" | "allowedEgress" | "defaultTimeoutSec"
+    "url" | "apiKey" | "image" | "namespace" | "allowedEgress" | "egressProxyUrl" | "defaultTimeoutSec"
   >;
   superserveSandbox: SuperserveSandboxEnv;
   e2bSandbox: E2bSandboxEnv;
@@ -583,6 +583,7 @@ export function sandboxSettings(env: NodeJS.ProcessEnv): SandboxSettings {
       image: env.OPENSANDBOX_IMAGE?.trim(),
       namespace: env.OPENSANDBOX_NAMESPACE?.trim() || undefined,
       allowedEgress: csvList(env.OPENSANDBOX_ALLOWED_EGRESS),
+      ...egressProxyFor(env, "opensandbox"),
       ...optNum(env, "SANDBOX_TIMEOUT_SEC", "defaultTimeoutSec"),
     },
     superserveSandbox: superserveSandboxEnv(env),

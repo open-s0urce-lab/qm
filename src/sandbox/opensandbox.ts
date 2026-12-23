@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { posix } from "node:path";
 import {
   ConnectionConfig,
   Sandbox as OpenSandbox,
   SandboxApiException,
   SandboxManager,
+  type NetworkPolicy,
+  type NetworkRule,
 } from "@alibaba-group/opensandbox";
 import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import type { CredentialPathSpec } from "../credentials/resident-paths.ts";
@@ -32,6 +35,7 @@ export interface OpenSandboxOptions {
   image?: string;
   namespace?: string;
   allowedEgress?: string[];
+  egressProxyUrl?: string;
   defaultTimeoutSec?: number;
   advisoryLock: AdvisoryLock;
   credentialPaths?: CredentialPathSpec[];
@@ -47,6 +51,19 @@ export interface OpenSandboxOptions {
 
 function missing(error: unknown): boolean {
   return error instanceof SandboxApiException && error.statusCode === 404;
+}
+
+function egressProxyRule(egressProxyUrl: string): NetworkRule {
+  const url = new URL(egressProxyUrl);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`opensandbox egress proxy ${egressProxyUrl}: EGRESS_PROXY_URL must be an http or https URL`);
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (isIP(host)) {
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    return { action: "allow", target: host, ports: [port] };
+  }
+  return { action: "allow", target: host };
 }
 
 export function createOpenSandbox(opts: OpenSandboxOptions): Sandbox {
@@ -82,6 +99,13 @@ export function createOpenSandbox(opts: OpenSandboxOptions): Sandbox {
       .slice(0, 63);
   const locked = <T>(name: string, action: () => Promise<T>) =>
     opts.advisoryLock.withLock(`opensandbox:${name}`, action);
+  const proxyRule = opts.egressProxyUrl ? egressProxyRule(opts.egressProxyUrl) : undefined;
+  const networkPolicy: NetworkPolicy = {
+    defaultAction: "deny",
+    egress: proxyRule
+      ? [proxyRule]
+      : (opts.allowedEgress ?? []).map((target): NetworkRule => ({ action: "allow", target })),
+  };
 
   async function find(name: string) {
     const { items } = await manager.listSandboxInfos({ metadata: { [METADATA_KEY]: name }, pageSize: 2 });
@@ -104,12 +128,26 @@ export function createOpenSandbox(opts: OpenSandboxOptions): Sandbox {
     return OpenSandbox.connect({ sandboxId: id, connectionConfig, skipHealthCheck, readyTimeoutSeconds: 180 });
   }
 
+  async function enforceProxyPolicy(id: string, sandbox: OpenSandbox): Promise<void> {
+    if (!proxyRule) return;
+    const policy = await sandbox.getEgressPolicy();
+    if (policy.defaultAction === "allow")
+      throw new Error(
+        `OpenSandbox computer ${id} allows egress by default; recreate it before enabling the egress proxy`,
+      );
+    const stale = new Set<string>();
+    for (const rule of policy.egress ?? []) stale.add(typeof rule.target === "string" ? rule.target : "");
+    if (stale.size) await sandbox.deleteEgressRules([...stale]);
+    await sandbox.patchEgressRules([proxyRule]);
+  }
+
   async function ensure(name: string, scratch: boolean, onStatus?: (text: string) => void) {
     return locked(name, async () => {
       const existing = await find(name);
       if (existing && !scratch) {
         try {
           const sandbox = await connect(existing.id, false);
+          await enforceProxyPolicy(existing.id, sandbox);
           await sandbox.close();
           return { coldStart: false };
         } catch (error) {
@@ -125,10 +163,7 @@ export function createOpenSandbox(opts: OpenSandboxOptions): Sandbox {
         env: { HOME },
         entrypoint: ["sleep", "infinity"],
         metadata: { [METADATA_KEY]: name },
-        networkPolicy: {
-          defaultAction: "deny",
-          egress: (opts.allowedEgress ?? []).map((target) => ({ action: "allow", target })),
-        },
+        networkPolicy,
         secureAccess: true,
         timeoutSeconds: scratch ? SCRATCH_TTL_SEC : null,
         readyTimeoutSeconds: 180,
@@ -210,6 +245,7 @@ export function createOpenSandbox(opts: OpenSandboxOptions): Sandbox {
     homeDir: HOME,
     defaultTimeoutSec,
     credentialPaths,
+    egressProxyUrl: opts.egressProxyUrl,
     exec,
     writeAbsBytes,
     readAbsBytes,
@@ -234,7 +270,7 @@ export function createOpenSandbox(opts: OpenSandboxOptions): Sandbox {
       backend: BACKEND,
       writablePersistence: "resident_disk",
       processSessions: true,
-      egressEnforcement: "none",
+      egressEnforcement: opts.egressProxyUrl ? "domain" : "none",
       spec: { os: "Linux", cpus: 2, memoryMb: 4096, homeDir: HOME, workdir: base.workspaceDir, tools: opts.extraTools },
     },
     provision: base.provision,

@@ -36,11 +36,31 @@ test("OpenSandbox configuration selects the backend and requires an image", () =
   );
 });
 
+test("OpenSandbox configuration routes enforced egress through the QM egress proxy unless exempt", () => {
+  const env = {
+    SANDBOX_BACKEND: "opensandbox",
+    OPENSANDBOX_URL: "http://opensandbox.test",
+    OPENSANDBOX_API_KEY: "test-key",
+    OPENSANDBOX_IMAGE: "qm-tools:v1",
+    OPENSANDBOX_ALLOWED_EGRESS: "core.test",
+    EGRESS_PROXY_URL: "http://qm-egress-proxy.qm.svc:48080",
+  };
+  assert.equal(sandboxSettings(env).openSandbox?.egressProxyUrl, "http://qm-egress-proxy.qm.svc:48080");
+  assert.equal(
+    sandboxSettings({ ...env, EGRESS_PROXY_EXEMPT_BACKENDS: "opensandbox" }).openSandbox?.egressProxyUrl,
+    undefined,
+  );
+});
+
 test("OpenSandbox provisions, rediscovers, executes, transfers files and deletes across Core instances", async (t) => {
   const machines = new Map<
     string,
     { id: string; createdAt: string; status: { state: string }; metadata: Record<string, string> }
   >();
+  const policies = new Map<string, { defaultAction?: string; egress: Array<{ action: string; target?: string }> }>();
+  const commands: string[] = [];
+  const policyOf = (name: string) =>
+    policies.get([...machines.values()].find((record) => record.metadata["qm-computer"] === name)!.id);
   let nextId = 0;
   let uploaded = false;
   const failures: unknown[] = [];
@@ -69,10 +89,6 @@ test("OpenSandbox provisions, rediscovers, executes, transfers files and deletes
         const body = JSON.parse((await read(req)).toString());
         assert.equal(body.image.uri, "qm-tools:v1");
         assert.equal(body.secureAccess, true);
-        assert.deepEqual(body.networkPolicy, {
-          defaultAction: "deny",
-          egress: [{ action: "allow", target: "core.test" }],
-        });
         const record = {
           id: `box-${++nextId}`,
           createdAt: new Date().toISOString(),
@@ -80,6 +96,7 @@ test("OpenSandbox provisions, rediscovers, executes, transfers files and deletes
           metadata: body.metadata,
         };
         machines.set(record.id, record);
+        policies.set(record.id, body.networkPolicy);
         return reply(res, 202, record);
       }
       if (pathname === "/v1/sandboxes") {
@@ -108,10 +125,21 @@ test("OpenSandbox provisions, rediscovers, executes, transfers files and deletes
       res.writeHead(200).end();
       return;
     }
+    if (pathname === "/policy") {
+      const policy = policies.get(String(req.headers["x-sandbox-route"]))!;
+      if (req.method === "GET") return reply(res, 200, { policy });
+      const body = JSON.parse((await read(req)).toString());
+      if (req.method === "PATCH") policy.egress = body as typeof policy.egress;
+      if (req.method === "DELETE")
+        policy.egress = policy.egress.filter((rule) => !(body as string[]).includes(rule.target ?? ""));
+      res.writeHead(204).end();
+      return;
+    }
     if (pathname === "/command") {
       const body = JSON.parse((await read(req)).toString());
       assert.equal(body.argv[0], "/bin/bash");
       const script = body.argv[2];
+      commands.push(script);
       let events: unknown[] = [{ type: "execution_complete", execution_time: 1 }];
       if (script.includes("exit 17")) {
         events = [
@@ -160,6 +188,10 @@ test("OpenSandbox provisions, rediscovers, executes, transfers files and deletes
   const first = createOpenSandbox(opts);
   const resident = await first.provision("user:owner");
   assert.equal(resident.coldStart, true);
+  assert.deepEqual(policyOf(resident.id), {
+    defaultAction: "deny",
+    egress: [{ action: "allow", target: "core.test" }],
+  });
   await first.teardown(resident);
   assert.equal(machines.size, 1);
 
@@ -186,6 +218,25 @@ test("OpenSandbox provisions, rediscovers, executes, transfers files and deletes
   assert.notEqual(scratch.id, resident.id);
   await restarted.teardown(scratch);
   assert.equal(machines.size, 1);
+
+  const proxied = createOpenSandbox({ ...opts, egressProxyUrl: "http://qm-egress-proxy.qm.svc:48080" });
+  assert.equal(proxied.profile.egressEnforcement, "domain");
+  const attached = await proxied.provision("user:owner", { egressToken: "egress-token" });
+  assert.equal(attached.coldStart, false);
+  assert.deepEqual(policyOf(attached.id), {
+    defaultAction: "deny",
+    egress: [{ action: "allow", target: "qm-egress-proxy.qm.svc" }],
+  });
+  commands.length = 0;
+  await proxied.run(attached, "echo hi");
+  assert.ok(commands.some((script) => script.includes("x:egress-token@qm-egress-proxy.qm.svc:48080")));
+  const fresh = await proxied.provision("org:fresh", { egressToken: "egress-token" });
+  assert.equal(fresh.coldStart, true);
+  assert.deepEqual(policyOf(fresh.id), {
+    defaultAction: "deny",
+    egress: [{ action: "allow", target: "qm-egress-proxy.qm.svc" }],
+  });
+  await proxied.destroyScope!("org:fresh");
   await restarted.destroyScope!("user:owner");
   await restarted.destroyScope!("user:owner");
   assert.equal(machines.size, 0);
